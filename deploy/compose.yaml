@@ -25,23 +25,15 @@ services:
 
   # Argus's Zigbee network ([zigbee] in argus.toml, docs/zigbee.md). Off
   # unless COMPOSE_PROFILES=zigbee is in .env.
-  mosquitto:
-    image: eclipse-mosquitto:2
-    container_name: argus-mosquitto
-    profiles: [zigbee]
-    restart: unless-stopped
-    user: "1000:1000"
-    network_mode: host   # 127.0.0.1:1884 only (mosquitto.conf)
-    volumes:
-      - ./mosquitto.conf:/mosquitto/config/mosquitto.conf:ro
-      - ${ARGUS_DATA}/mosquitto:/mosquitto/data
   zigbee2mqtt:
     image: koenkk/zigbee2mqtt:2.14.3
     container_name: argus-zigbee2mqtt
     profiles: [zigbee]
     restart: unless-stopped
     user: "1000:1000"
-    network_mode: host   # reaches the coordinator on the LAN; web page on 127.0.0.1:8099
+    # Reaches the coordinator on the LAN and Argus's MQTT broker on
+    # 127.0.0.1:1884; its web page is on 127.0.0.1:8099.
+    network_mode: host
     environment:
       TZ: Australia/Perth
       # Argus writes configuration.yaml; never start the setup page (it
@@ -50,8 +42,6 @@ services:
     volumes:
       - ${ARGUS_DATA}/zigbee2mqtt:/app/data
     depends_on:
-      mosquitto:
-        condition: service_started
       argus:
         condition: service_healthy   # it has written configuration.yaml by then
     logging:

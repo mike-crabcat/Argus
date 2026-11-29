@@ -7,6 +7,7 @@ pub mod detect;
 pub mod devices;
 pub mod http;
 pub mod live;
+pub mod mqtt;
 pub mod plan;
 pub mod plan_agent;
 pub mod push;

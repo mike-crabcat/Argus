@@ -11,7 +11,6 @@ units=$HOME/.config/systemd/user
 mkdir -p "$dir" "$units"
 install -m 644 "$src/compose.yaml" "$dir/compose.yaml"
 install -m 755 "$src/argus-update.sh" "$dir/argus-update.sh"
-install -m 644 "$src/mosquitto.conf" "$dir/mosquitto.conf"
 if [ ! -f "$dir/.env" ]; then
   cat > "$dir/.env" <<ENV
 ARGUS_IMAGE=ghcr.io/mike-crabcat/argus:main
@@ -19,9 +18,9 @@ ARGUS_CONFIG=$HOME/.config/argus/argus.toml
 ARGUS_DATA=/mnt/data3/argus-data
 ENV
 fi
-# Data directories for the Zigbee sidecars (owned by this user, uid 1000).
+# Zigbee2MQTT's data directory (owned by this user, uid 1000).
 data=$(sed -n 's/^ARGUS_DATA=//p' "$dir/.env")
-if [ -n "$data" ]; then mkdir -p "$data/zigbee2mqtt" "$data/mosquitto"; fi
+if [ -n "$data" ]; then mkdir -p "$data/zigbee2mqtt"; fi
 install -m 644 "$src/argus-update.service" "$units/argus-update.service"
 install -m 644 "$src/argus-update.timer" "$units/argus-update.timer"
 systemctl --user daemon-reload

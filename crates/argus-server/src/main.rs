@@ -109,7 +109,7 @@ async fn main() -> Result<()> {
 async fn zigbee_cli(cfg: &Config, cmd: ZigbeeCommand) -> Result<()> {
     use argus_server::zigbee::Zigbee;
     let zc = cfg.zigbee.as_ref().context("no [zigbee] section")?;
-    let (z, task) = Zigbee::connect(zc)?;
+    let (z, task) = Zigbee::connect(zc);
     // Retained messages (bridge state, devices) arrive right after connecting.
     let mut changes = z.changes();
     let wait = async {
@@ -129,8 +129,8 @@ async fn zigbee_cli(cfg: &Config, cmd: ZigbeeCommand) -> Result<()> {
         .is_err()
     {
         anyhow::bail!(
-            "no answer from Zigbee2MQTT on {} (is the broker up, and Zigbee2MQTT running?)",
-            zc.base_topic()
+            "no answer from Zigbee2MQTT through Argus's broker on {} (are Argus and Zigbee2MQTT running?)",
+            zc.broker
         );
     }
     match cmd {
@@ -382,12 +382,12 @@ async fn run(cfg: Config) -> Result<()> {
                     argus_server::zigbee::Prepared::Unchanged => {}
                 }
             }
-            let (z, task) = argus_server::zigbee::Zigbee::connect(zc)?;
+            let (z, tasks) = argus_server::zigbee::Zigbee::serve(zc, &cfg.storage.root).await?;
             info!(
                 coordinator = zc.coordinator.as_deref().unwrap_or("(set up by hand)"),
                 "zigbee: following Zigbee2MQTT"
             );
-            background.push(task);
+            background.extend(tasks);
             Some(z)
         }
         None => None,
