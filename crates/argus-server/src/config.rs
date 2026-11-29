@@ -22,6 +22,8 @@ pub struct Config {
     pub alerts: Option<AlertsConfig>,
     /// Argus's own object detection. Off without this section.
     pub detect: Option<DetectConfig>,
+    /// Argus's own Zigbee network, through Zigbee2MQTT. Off without it.
+    pub zigbee: Option<crate::zigbee::ZigbeeConfig>,
 }
 
 /// `[detect]`.
@@ -551,6 +553,9 @@ impl Config {
                     .parse::<Policy>()
                     .with_context(|| format!("camera {:?} stream {stream:?}", cam.name))?;
             }
+        }
+        if let Some(z) = &cfg.zigbee {
+            z.validate()?;
         }
         if let Some(s3) = &cfg.s3 {
             if s3.access_key_id.is_some() != s3.secret_access_key.is_some() {

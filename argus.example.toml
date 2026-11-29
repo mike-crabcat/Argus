@@ -144,3 +144,17 @@ summarize = true                     # let the agent summarise this camera's eve
 # [alerts.ntfy]
 # url = "https://ntfy.sh/your-secret-topic"
 # token_file = "/home/you/.config/argus/ntfy-token"   # for protected topics
+
+# Optional: Argus's own Zigbee network, on a network coordinator such as an
+# SMLIGHT SLZB-06MG26U (Ethernet), through Zigbee2MQTT and a private MQTT
+# broker that run next to Argus (deploy/compose.yaml, profile "zigbee").
+# Argus writes Zigbee2MQTT's configuration.yaml from this section, follows
+# every device's state, and pairs devices: `argus zigbee pair`, then
+# `argus zigbee status`. See docs/zigbee.md.
+# [zigbee]
+# coordinator = "tcp://192.168.100.60:6638"   # the coordinator's IP, port 6638
+# channel = 25                     # for a new network; keep clear of other Zigbee networks
+# mqtt = "mqtt://127.0.0.1:1884"   # the broker in deploy/
+# base_topic = "zigbee2mqtt"
+# frontend = "127.0.0.1:8099"      # Zigbee2MQTT's own web page (not 8080)
+# z2m_dir = "/var/lib/argus/zigbee2mqtt"   # default: <storage root>/zigbee2mqtt

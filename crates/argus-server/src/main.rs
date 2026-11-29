@@ -28,6 +28,9 @@ enum Command {
     /// Manage events (periods worth keeping at full resolution).
     #[command(subcommand)]
     Event(EventCommand),
+    /// Argus's Zigbee network: see who's on it, or let new devices join.
+    #[command(subcommand)]
+    Zigbee(ZigbeeCommand),
     /// Exit 0 if the server from this config answers /healthz (for Docker's
     /// HEALTHCHECK; the image has no curl).
     Healthcheck,
@@ -54,6 +57,19 @@ enum EventCommand {
         #[arg(long, default_value_t = 10)]
         seconds: u64,
     },
+}
+
+#[derive(Subcommand)]
+enum ZigbeeCommand {
+    /// The bridge and every device, from the broker.
+    Status,
+    /// Let new devices join for a while (put them in pairing mode now).
+    Pair {
+        #[arg(long, default_value_t = 120)]
+        seconds: u32,
+    },
+    /// Stop new devices joining.
+    StopPairing,
 }
 
 #[tokio::main]
@@ -86,7 +102,86 @@ async fn main() -> Result<()> {
             Ok(())
         }
         Command::Event(EventCommand::Watch { seconds }) => watch(&cfg, seconds).await,
+        Command::Zigbee(c) => zigbee_cli(&cfg, c).await,
     }
+}
+
+async fn zigbee_cli(cfg: &Config, cmd: ZigbeeCommand) -> Result<()> {
+    use argus_server::zigbee::Zigbee;
+    let zc = cfg.zigbee.as_ref().context("no [zigbee] section")?;
+    let (z, task) = Zigbee::connect(zc)?;
+    // Retained messages (bridge state, devices) arrive right after connecting.
+    let mut changes = z.changes();
+    let wait = async {
+        loop {
+            if changes.changed().await.is_err() {
+                return;
+            }
+            let b = z.bridge();
+            if b.online && b.version.is_some() {
+                tokio::time::sleep(Duration::from_millis(500)).await;
+                return;
+            }
+        }
+    };
+    if tokio::time::timeout(Duration::from_secs(5), wait)
+        .await
+        .is_err()
+    {
+        anyhow::bail!(
+            "no answer from Zigbee2MQTT on {} (is the broker up, and Zigbee2MQTT running?)",
+            zc.base_topic()
+        );
+    }
+    match cmd {
+        ZigbeeCommand::Status => {
+            let b = z.bridge();
+            println!(
+                "Zigbee2MQTT {} on channel {}, pairing {}",
+                b.version.as_deref().unwrap_or("?"),
+                b.channel.map_or("?".into(), |c| c.to_string()),
+                if b.permit_join { "on" } else { "off" },
+            );
+            let devices = z.devices();
+            if devices.is_empty() {
+                println!("no devices yet: run `argus zigbee pair`, then put one in pairing mode");
+            }
+            for d in devices {
+                println!(
+                    "{}  {:<24} {} {} ({}){}",
+                    d.ieee,
+                    d.name,
+                    d.vendor.as_deref().unwrap_or("?"),
+                    d.model.as_deref().unwrap_or("?"),
+                    match d.available {
+                        Some(true) => "online",
+                        Some(false) => "offline",
+                        None => "unknown",
+                    },
+                    if d.interview_completed {
+                        ""
+                    } else {
+                        ", still pairing"
+                    },
+                );
+            }
+        }
+        ZigbeeCommand::Pair { seconds } => {
+            z.permit_join(seconds)?;
+            println!(
+                "pairing on for {}s; watch with `argus zigbee status`",
+                seconds.min(254)
+            );
+        }
+        ZigbeeCommand::StopPairing => {
+            z.permit_join(0)?;
+            println!("pairing off");
+        }
+    }
+    // Let the request go out before the connection drops.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    task.abort();
+    Ok(())
 }
 
 async fn watch(cfg: &Config, seconds: u64) -> Result<()> {
@@ -272,6 +367,31 @@ async fn run(cfg: Config) -> Result<()> {
     }
 
     let mut background = Vec::new();
+    let zigbee = match &cfg.zigbee {
+        Some(zc) => {
+            if zc.coordinator.is_some() {
+                let dir = zc.z2m_dir(&cfg.storage.root);
+                match argus_server::zigbee::prepare_z2m(&dir, zc)? {
+                    argus_server::zigbee::Prepared::Written => {
+                        info!(dir = %dir.display(), "zigbee: wrote Zigbee2MQTT's configuration")
+                    }
+                    argus_server::zigbee::Prepared::Updated => warn!(
+                        dir = %dir.display(),
+                        "zigbee: coordinator address changed; restart Zigbee2MQTT to use it"
+                    ),
+                    argus_server::zigbee::Prepared::Unchanged => {}
+                }
+            }
+            let (z, task) = argus_server::zigbee::Zigbee::connect(zc)?;
+            info!(
+                coordinator = zc.coordinator.as_deref().unwrap_or("(set up by hand)"),
+                "zigbee: following Zigbee2MQTT"
+            );
+            background.push(task);
+            Some(z)
+        }
+        None => None,
+    };
     if let Some(h) = &cfg.http {
         let listener = tokio::net::TcpListener::bind(h.listen)
             .await
@@ -330,6 +450,7 @@ async fn run(cfg: Config) -> Result<()> {
                 .map(|a| Arc::new(argus_server::agent::AgentHandle::new(a, &cfg.storage.root))),
             alerts: Some(alerts.clone()),
             snapshots: Some(Arc::new(snapshots.clone())),
+            zigbee: zigbee.clone(),
             public_url: h
                 .public_url
                 .as_deref()
