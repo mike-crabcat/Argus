@@ -30,6 +30,7 @@
 //!   alert rules and the daily brief (see [`crate::alerts_api`]).
 //! * `GET /api/agent/status`: whether a model is set up; spending for the
 //!   main token.
+//! * `/api/zigbee/...`: Argus's Zigbee network (see [`crate::zigbee`]).
 //! * Anything else: static files from `[http] web_root` (the browser app),
 //!   if configured. These need no token; the API does.
 //!
@@ -91,6 +92,8 @@ pub struct AppState {
     /// calibration). None, or a camera missing: no snapshots.
     pub snapshots:
         Option<Arc<std::collections::HashMap<String, Arc<dyn crate::stills::StillSource>>>>,
+    /// Argus's Zigbee network. None disables the zigbee routes.
+    pub zigbee: Option<Arc<crate::zigbee::Zigbee>>,
 }
 
 /// Who made a request, set by the auth middleware.
@@ -213,6 +216,19 @@ pub fn router(state: AppState) -> Router {
             axum::routing::post(crate::plan_agent::import),
         )
         .route("/api/plan/ask", axum::routing::post(crate::plan_agent::ask))
+        .route("/api/zigbee", get(crate::zigbee::http::status))
+        .route(
+            "/api/zigbee/permit_join",
+            axum::routing::post(crate::zigbee::http::permit_join),
+        )
+        .route(
+            "/api/zigbee/devices/{ieee}",
+            axum::routing::put(crate::zigbee::http::rename).delete(crate::zigbee::http::remove),
+        )
+        .route(
+            "/api/zigbee/devices/{ieee}/set",
+            axum::routing::post(crate::zigbee::http::set),
+        )
         .layer(middleware::from_fn_with_state(state.clone(), auth));
     api.route("/healthz", get(healthz))
         .fallback(static_file)

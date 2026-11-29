@@ -19,3 +19,4 @@ pub mod stills;
 pub mod summaries;
 pub mod timearg;
 pub mod triggers;
+pub mod zigbee;

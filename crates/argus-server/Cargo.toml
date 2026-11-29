@@ -38,6 +38,7 @@ futures.workspace = true
 getrandom.workspace = true
 object_store.workspace = true
 reqwest.workspace = true
+rumqttc = { version = "0.25", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

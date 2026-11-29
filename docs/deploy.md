@@ -29,6 +29,7 @@ Results go to `~/argus-deploy/deploy.log`, one line per deploy:
 | Viewer | `http://127.0.0.1:8080/?token=…` (token in the config and in `~/.config/argus/token`) |
 | Deploy files | `~/argus-deploy/` (`compose.yaml`, `.env`, `argus-update.sh`, `deploy.log`) |
 | Timer | `systemctl --user status argus-update.timer` |
+| Zigbee (optional) | `argus-mosquitto` and `argus-zigbee2mqtt`, with `COMPOSE_PROFILES=zigbee` in `.env` (see [`zigbee.md`](zigbee.md)) |
 
 The image is a slim Debian with the `argus` binary and the browser app
 (`/usr/share/argus/web`), running as uid 1000. Its `HEALTHCHECK` runs
