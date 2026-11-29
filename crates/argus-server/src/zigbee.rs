@@ -157,6 +157,18 @@ pub fn prepare_z2m(dir: &Path, cfg: &ZigbeeConfig) -> Result<Prepared> {
             cfg.channel
         );
     }
+    let ours = format!("mqtt://{}:{}", cfg.broker.ip(), cfg.broker.port());
+    let server = yaml_value(&text, "mqtt", "server").map(|v| v.1);
+    let adapter = yaml_value(&text, "serial", "adapter").map(|v| v.1);
+    if server.as_deref() != Some(ours.as_str()) || adapter.as_deref() != Some("ember") {
+        warn!(
+            file = %path.display(),
+            server = server.as_deref().unwrap_or("(none)"),
+            adapter = adapter.as_deref().unwrap_or("(none)"),
+            "Zigbee2MQTT's configuration.yaml wasn't written by Argus (wrong broker or adapter); \
+             move it aside and restart Argus to write a fresh one"
+        );
+    }
     match set_yaml_value(&text, "serial", "port", coordinator) {
         Some(new) => {
             write_atomic(&path, &new)?;
@@ -360,37 +372,66 @@ impl Zigbee {
         (z, rx)
     }
 
-    /// Starts Argus's MQTT broker for Zigbee2MQTT and follows it. The
-    /// tasks run the broker and pass Argus's requests to Zigbee2MQTT.
-    pub async fn serve(
-        cfg: &ZigbeeConfig,
-        storage_root: &Path,
-    ) -> Result<(Arc<Zigbee>, Vec<tokio::task::JoinHandle<()>>)> {
-        let listener = tokio::net::TcpListener::bind(cfg.broker)
-            .await
-            .with_context(|| {
-                format!(
-                    "[zigbee] MQTT broker on {} (is another broker, e.g. Mosquitto, still running?)",
-                    cfg.broker
-                )
-            })?;
+    /// Starts Argus's MQTT broker for Zigbee2MQTT and follows it.
+    ///
+    /// The broker and the requests to Zigbee2MQTT run on a thread and
+    /// runtime of their own, so nothing else in Argus can hold them up: on
+    /// a busy machine, the main runtime once kept Zigbee2MQTT's CONNECT
+    /// waiting for minutes after a restart, and Zigbee2MQTT gives up after
+    /// 30 seconds.
+    pub fn serve(cfg: &ZigbeeConfig, storage_root: &Path) -> Result<Arc<Zigbee>> {
         let broker = crate::mqtt::Broker::open(Some(crate::mqtt::store_path(storage_root)))?;
         let (z, mut rx) = Zigbee::detached(&cfg.base_topic);
         {
             let z = z.clone();
             broker.subscribe_local(&format!("{}/#", cfg.base_topic), move |t, p| z.handle(t, p));
         }
-        let forward = {
-            let broker = broker.clone();
-            tokio::spawn(async move {
-                while let Some(m) = rx.recv().await {
-                    broker.publish(&m.topic, bytes::Bytes::from(m.payload), false);
-                }
+        let addr = cfg.broker;
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<std::io::Result<()>>();
+        std::thread::Builder::new()
+            .name("mqtt-broker".into())
+            .spawn(move || {
+                let rt = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt,
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e));
+                        return;
+                    }
+                };
+                rt.block_on(async move {
+                    let listener = match tokio::net::TcpListener::bind(addr).await {
+                        Ok(l) => {
+                            let _ = ready_tx.send(Ok(()));
+                            l
+                        }
+                        Err(e) => {
+                            let _ = ready_tx.send(Err(e));
+                            return;
+                        }
+                    };
+                    let b = broker.clone();
+                    tokio::spawn(async move {
+                        while let Some(m) = rx.recv().await {
+                            b.publish(&m.topic, bytes::Bytes::from(m.payload), false);
+                        }
+                    });
+                    broker.serve(listener).await;
+                });
             })
-        };
-        info!(listen = %cfg.broker, "zigbee: MQTT broker for Zigbee2MQTT");
-        let serve = tokio::spawn(broker.serve(listener));
-        Ok((z, vec![serve, forward]))
+            .context("starting the MQTT broker thread")?;
+        ready_rx
+            .recv()
+            .context("the MQTT broker thread stopped")?
+            .with_context(|| {
+                format!(
+                    "[zigbee] MQTT broker on {addr} (is another broker, e.g. Mosquitto, still running?)"
+                )
+            })?;
+        info!(listen = %addr, "zigbee: MQTT broker for Zigbee2MQTT");
+        Ok(z)
     }
 
     /// Follows a running Argus's broker as an MQTT client (for the CLI).

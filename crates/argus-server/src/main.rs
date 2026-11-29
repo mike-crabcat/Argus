@@ -382,12 +382,11 @@ async fn run(cfg: Config) -> Result<()> {
                     argus_server::zigbee::Prepared::Unchanged => {}
                 }
             }
-            let (z, tasks) = argus_server::zigbee::Zigbee::serve(zc, &cfg.storage.root).await?;
+            let z = argus_server::zigbee::Zigbee::serve(zc, &cfg.storage.root)?;
             info!(
                 coordinator = zc.coordinator.as_deref().unwrap_or("(set up by hand)"),
                 "zigbee: following Zigbee2MQTT"
             );
-            background.extend(tasks);
             Some(z)
         }
         None => None,

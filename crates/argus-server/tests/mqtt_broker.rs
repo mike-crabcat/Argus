@@ -138,3 +138,41 @@ async fn zigbee2mqtt_through_argus() {
         r#"{"state":"OFF"}"#
     );
 }
+
+#[tokio::test]
+async fn serve_runs_its_own_broker() {
+    let dir = tempfile::tempdir().unwrap();
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let cfg: argus_server::zigbee::ZigbeeConfig =
+        toml::from_str(&format!(r#"broker = "127.0.0.1:{port}""#)).unwrap();
+    let z = Zigbee::serve(&cfg, dir.path()).unwrap();
+    // A second one on the same port fails with a clear error.
+    let err = Zigbee::serve(&cfg, dir.path()).err().unwrap();
+    assert!(format!("{err:#}").contains("still running"), "{err:#}");
+
+    let (c, mut ev) = client("zigbee2mqtt", port, None);
+    c.subscribe("zigbee2mqtt/bridge/request/#", QoS::AtMostOnce)
+        .await
+        .unwrap();
+    c.publish(
+        "zigbee2mqtt/bridge/state",
+        QoS::AtLeastOnce,
+        true,
+        r#"{"state":"online"}"#,
+    )
+    .await
+    .unwrap();
+    let got =
+        tokio::spawn(
+            async move { next_on(&mut ev, "zigbee2mqtt/bridge/request/permit_join").await },
+        );
+    until(|| z.bridge().online).await;
+    // Requests go out from the broker's own thread.
+    tokio::time::sleep(Duration::from_millis(100)).await; // SUBACK first
+    z.permit_join(0).unwrap();
+    assert_eq!(got.await.unwrap(), r#"{"time":0}"#);
+}

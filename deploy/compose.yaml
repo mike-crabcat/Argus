@@ -41,6 +41,16 @@ services:
       Z2M_ONBOARD_NO_SERVER: "1"
     volumes:
       - ${ARGUS_DATA}/zigbee2mqtt:/app/data
+    # Start only once Argus has written configuration.yaml from [zigbee]:
+    # without it, Zigbee2MQTT writes a default of its own (wrong broker,
+    # channel 11, no adapter). The image's own entrypoint and command follow.
+    entrypoint:
+      - /bin/sh
+      - -c
+      - >-
+        until [ -s /app/data/configuration.yaml ]; do
+        echo "waiting for Argus to write configuration.yaml ([zigbee] in argus.toml)"; sleep 10;
+        done; exec docker-entrypoint.sh /sbin/tini -- node index.js
     depends_on:
       argus:
         condition: service_healthy   # it has written configuration.yaml by then
