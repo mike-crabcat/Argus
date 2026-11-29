@@ -5,15 +5,18 @@ Zigbee network or Home Assistant in the house. Devices join it fresh.
 
 ```text
 SLZB-06MG26U ──Ethernet, tcp :6638──▶ Zigbee2MQTT ──MQTT 127.0.0.1:1884──▶ Argus
- (coordinator)                         (sidecar)        (Mosquitto)
+ (coordinator)                         (sidecar)                    (its own broker)
 ```
 
 - **Coordinator:** an SMLIGHT SLZB-06MG26U (EFR32MG26, EmberZNet firmware),
   on PoE. It runs the Zigbee radio and exposes it as a TCP socket.
 - **Zigbee2MQTT:** drives the coordinator, and knows how to talk to
   thousands of device models. It runs as a container next to Argus.
-- **Mosquitto:** a private broker on `127.0.0.1:1884`, used only by Argus and
-  Zigbee2MQTT. It's not on 1883, so it never clashes with another broker.
+- **Argus's MQTT broker:** Zigbee2MQTT only speaks MQTT, so Argus runs a
+  small broker of its own on `127.0.0.1:1884` (loopback only, no login; not
+  1883, so it never clashes with another broker). It keeps retained
+  messages in `<storage root>/zigbee/retained.json`, so it knows the device
+  list again after a restart. There is no separate broker to run.
 - **Argus:** writes Zigbee2MQTT's `configuration.yaml` from `[zigbee]`. It
   keeps every device's state and availability, and sends pairing, rename,
   remove and set requests.
@@ -56,7 +59,7 @@ other software.
 2. In `~/argus-deploy/.env`, add `COMPOSE_PROFILES=zigbee`. Then:
 
    ```sh
-   deploy/install.sh   # mosquitto.conf, data directories
+   deploy/install.sh   # compose.yaml, Zigbee2MQTT's data directory
    docker compose --project-directory ~/argus-deploy --env-file ~/argus-deploy/.env up -d
    ```
 

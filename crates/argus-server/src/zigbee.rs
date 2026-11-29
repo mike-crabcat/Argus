@@ -1,13 +1,14 @@
 //! Zigbee, through Zigbee2MQTT.
 //!
 //! Argus owns its own Zigbee network: a network coordinator (an SMLIGHT
-//! SLZB-06MG26U on Ethernet) driven by a Zigbee2MQTT sidecar, which talks
-//! to Argus over a private MQTT broker (see `deploy/compose.yaml`). Argus:
+//! SLZB-06MG26U on Ethernet) driven by a Zigbee2MQTT sidecar (see
+//! `deploy/compose.yaml`), which connects to the MQTT broker inside Argus
+//! ([`crate::mqtt`]) on loopback. Argus:
 //!
 //! * writes Zigbee2MQTT's `configuration.yaml` from `[zigbee]`, so the
 //!   coordinator's address lives in `argus.toml` only ([`prepare_z2m`]);
-//! * keeps a live list of devices, their state and availability from the
-//!   broker ([`Zigbee`]);
+//! * keeps a live list of devices, their state and availability from what
+//!   Zigbee2MQTT publishes ([`Zigbee`]);
 //! * sends pairing, rename, remove and set requests back.
 //!
 //! Nothing here talks to any other Zigbee network or to Home Assistant:
@@ -32,17 +33,17 @@ use tokio::sync::mpsc;
 use tracing::{debug, info, warn};
 
 /// `[zigbee]`.
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ZigbeeConfig {
     /// The coordinator's Zigbee socket, `tcp://IP:6638`. When set, Argus
     /// writes Zigbee2MQTT's configuration for it. Without it, Argus only
     /// reads the broker (Zigbee2MQTT set up by hand).
     pub coordinator: Option<String>,
-    /// The broker Zigbee2MQTT and Argus share, `mqtt://host:port`
-    /// (optionally `mqtt://user:password@host:port`).
-    #[serde(default = "default_mqtt")]
-    pub mqtt: String,
+    /// Where Argus's MQTT broker listens, for Zigbee2MQTT. Loopback only:
+    /// it has no login.
+    #[serde(default = "default_broker")]
+    pub broker: std::net::SocketAddr,
     #[serde(default = "default_base_topic")]
     pub base_topic: String,
     /// The Zigbee channel (11-26) for a new network. Keep it clear of any
@@ -57,21 +58,8 @@ pub struct ZigbeeConfig {
     pub frontend: std::net::SocketAddr,
 }
 
-impl std::fmt::Debug for ZigbeeConfig {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("ZigbeeConfig")
-            .field("coordinator", &self.coordinator)
-            .field("mqtt", &redact(&self.mqtt))
-            .field("base_topic", &self.base_topic)
-            .field("channel", &self.channel)
-            .field("z2m_dir", &self.z2m_dir)
-            .field("frontend", &self.frontend)
-            .finish()
-    }
-}
-
-fn default_mqtt() -> String {
-    "mqtt://127.0.0.1:1884".into()
+fn default_broker() -> std::net::SocketAddr {
+    ([127, 0, 0, 1], 1884).into()
 }
 fn default_base_topic() -> String {
     "zigbee2mqtt".into()
@@ -83,31 +71,14 @@ fn default_frontend() -> std::net::SocketAddr {
     ([127, 0, 0, 1], 8099).into()
 }
 
-/// A broker URL without its password, for logs.
-fn redact(url: &str) -> String {
-    match url::Url::parse(url) {
-        Ok(mut u) if u.password().is_some() => {
-            let _ = u.set_password(Some("***"));
-            u.to_string()
-        }
-        _ => url.to_owned(),
-    }
-}
-
-/// The broker's address and login, from `mqtt://[user:pass@]host[:port]`.
-#[derive(Clone)]
-pub struct Broker {
-    pub host: String,
-    pub port: u16,
-    pub login: Option<(String, String)>,
-}
-
 impl ZigbeeConfig {
     pub fn validate(&self) -> Result<()> {
         if let Some(c) = &self.coordinator {
             coordinator_addr(c)?;
         }
-        self.broker()?;
+        if !self.broker.ip().is_loopback() {
+            bail!("[zigbee] broker must listen on loopback (127.0.0.1): it has no login");
+        }
         if !(11..=26).contains(&self.channel) {
             bail!("[zigbee] channel must be 11 to 26");
         }
@@ -119,27 +90,6 @@ impl ZigbeeConfig {
             bail!("[zigbee] frontend can't use port 8080 (Argus uses it); the default is 8099");
         }
         Ok(())
-    }
-
-    pub fn broker(&self) -> Result<Broker> {
-        let u = url::Url::parse(&self.mqtt)
-            .with_context(|| format!("[zigbee] mqtt {:?}", redact(&self.mqtt)))?;
-        if u.scheme() != "mqtt" {
-            bail!("[zigbee] mqtt must be an mqtt:// URL");
-        }
-        let host = u
-            .host_str()
-            .context("[zigbee] mqtt has no host")?
-            .to_owned();
-        let login = match (u.username(), u.password()) {
-            ("", None) => None,
-            (user, pass) => Some((user.to_owned(), pass.unwrap_or("").to_owned())),
-        };
-        Ok(Broker {
-            host,
-            port: u.port().unwrap_or(1883),
-            login,
-        })
     }
 
     pub fn base_topic(&self) -> &str {
@@ -224,7 +174,6 @@ fn write_atomic(path: &Path, text: &str) -> Result<()> {
 
 /// A new Zigbee2MQTT configuration for Argus's network.
 pub fn z2m_yaml(cfg: &ZigbeeConfig, coordinator: &str) -> Result<String> {
-    let broker = cfg.broker()?;
     Ok(format!(
         "# Written by Argus from [zigbee] in argus.toml. Zigbee2MQTT adds the
 # network keys below on its first start: back this file up after that.
@@ -234,7 +183,7 @@ homeassistant:
 mqtt:
   base_topic: {base}
   server: mqtt://{mhost}:{mport}
-{login}serial:
+serial:
   port: {coordinator}
   adapter: ember
 advanced:
@@ -254,21 +203,12 @@ frontend:
   port: {fport}
 ",
         base = cfg.base_topic,
-        mhost = broker.host,
-        mport = broker.port,
-        login = match &broker.login {
-            Some((u, p)) => format!("  user: {}\n  password: {}\n", yaml_str(u), yaml_str(p)),
-            None => String::new(),
-        },
+        mhost = cfg.broker.ip(),
+        mport = cfg.broker.port(),
         channel = cfg.channel,
         fhost = cfg.frontend.ip(),
         fport = cfg.frontend.port(),
     ))
-}
-
-/// A YAML double-quoted string.
-fn yaml_str(s: &str) -> String {
-    serde_json::to_string(s).unwrap_or_default()
 }
 
 /// The value of `key` directly under the top-level `section` of a simple
@@ -420,13 +360,44 @@ impl Zigbee {
         (z, rx)
     }
 
-    /// Connects to the broker and keeps the view up to date, reconnecting
-    /// as needed, for as long as the returned task runs.
-    pub fn connect(cfg: &ZigbeeConfig) -> Result<(Arc<Zigbee>, tokio::task::JoinHandle<()>)> {
-        let broker = cfg.broker()?;
+    /// Starts Argus's MQTT broker for Zigbee2MQTT and follows it. The
+    /// tasks run the broker and pass Argus's requests to Zigbee2MQTT.
+    pub async fn serve(
+        cfg: &ZigbeeConfig,
+        storage_root: &Path,
+    ) -> Result<(Arc<Zigbee>, Vec<tokio::task::JoinHandle<()>>)> {
+        let listener = tokio::net::TcpListener::bind(cfg.broker)
+            .await
+            .with_context(|| {
+                format!(
+                    "[zigbee] MQTT broker on {} (is another broker, e.g. Mosquitto, still running?)",
+                    cfg.broker
+                )
+            })?;
+        let broker = crate::mqtt::Broker::open(Some(crate::mqtt::store_path(storage_root)))?;
+        let (z, mut rx) = Zigbee::detached(&cfg.base_topic);
+        {
+            let z = z.clone();
+            broker.subscribe_local(&format!("{}/#", cfg.base_topic), move |t, p| z.handle(t, p));
+        }
+        let forward = {
+            let broker = broker.clone();
+            tokio::spawn(async move {
+                while let Some(m) = rx.recv().await {
+                    broker.publish(&m.topic, bytes::Bytes::from(m.payload), false);
+                }
+            })
+        };
+        info!(listen = %cfg.broker, "zigbee: MQTT broker for Zigbee2MQTT");
+        let serve = tokio::spawn(broker.serve(listener));
+        Ok((z, vec![serve, forward]))
+    }
+
+    /// Follows a running Argus's broker as an MQTT client (for the CLI).
+    pub fn connect(cfg: &ZigbeeConfig) -> (Arc<Zigbee>, tokio::task::JoinHandle<()>) {
         let (z, rx) = Zigbee::detached(&cfg.base_topic);
-        let task = tokio::spawn(run_mqtt(z.clone(), broker, rx));
-        Ok((z, task))
+        let task = tokio::spawn(run_mqtt(z.clone(), cfg.broker, rx));
+        (z, task)
     }
 
     pub fn base_topic(&self) -> &str {
@@ -684,16 +655,17 @@ fn handle_bridge(st: &mut State, topic: &str, payload: &[u8]) -> bool {
     }
 }
 
-async fn run_mqtt(z: Arc<Zigbee>, broker: Broker, mut out: mpsc::UnboundedReceiver<Outgoing>) {
+async fn run_mqtt(
+    z: Arc<Zigbee>,
+    broker: std::net::SocketAddr,
+    mut out: mpsc::UnboundedReceiver<Outgoing>,
+) {
     use rumqttc::{AsyncClient, Event, MqttOptions, Packet, QoS};
     let id = format!("argus-{}", std::process::id());
-    let mut opts = MqttOptions::new(id, broker.host.clone(), broker.port);
+    let mut opts = MqttOptions::new(id, broker.ip().to_string(), broker.port());
     opts.set_keep_alive(Duration::from_secs(30));
     // The device list (with every model's exposes) can be large.
     opts.set_max_packet_size(16 << 20, 1 << 20);
-    if let Some((u, p)) = &broker.login {
-        opts.set_credentials(u, p);
-    }
     let (client, mut events) = AsyncClient::new(opts, 64);
     let sub = format!("{}/#", z.base);
     let sender = client.clone();
@@ -711,7 +683,7 @@ async fn run_mqtt(z: Arc<Zigbee>, broker: Broker, mut out: mpsc::UnboundedReceiv
     loop {
         match events.poll().await {
             Ok(Event::Incoming(Packet::ConnAck(_))) => {
-                info!(broker = %format!("{}:{}", broker.host, broker.port), "zigbee: connected to MQTT");
+                debug!(%broker, "zigbee: connected to MQTT");
                 connected = true;
                 if let Err(e) = client.subscribe(&sub, QoS::AtLeastOnce).await {
                     warn!("zigbee: subscribing: {e}");
@@ -870,20 +842,17 @@ mod tests {
         let c = cfg(r#"coordinator = "tcp://192.168.100.60:6638""#);
         c.validate().unwrap();
         assert_eq!(c.channel, 25);
-        assert_eq!(c.broker().unwrap().port, 1884);
+        assert_eq!(c.broker.port(), 1884);
         for bad in [
             r#"coordinator = "192.168.100.60:6638""#,
             r#"coordinator = "tcp://192.168.100.60""#,
             "channel = 27",
             r#"base_topic = "z2m/#""#,
-            r#"mqtt = "http://x""#,
+            r#"broker = "0.0.0.0:1884""#,
             r#"frontend = "127.0.0.1:8080""#,
         ] {
             assert!(cfg(bad).validate().is_err(), "{bad}");
         }
-        let c = cfg(r#"mqtt = "mqtt://u:secret@broker:1883""#);
-        assert!(!format!("{c:?}").contains("secret"));
-        assert_eq!(c.broker().unwrap().login.unwrap().1, "secret");
     }
 
     #[test]
