@@ -14,7 +14,9 @@
 //! Nothing here talks to any other Zigbee network or to Home Assistant:
 //! Zigbee2MQTT's Home Assistant discovery is off.
 //!
-//! HTTP (see [`http`]): `GET /api/zigbee` lists the bridge and devices;
+//! HTTP (see [`http`]): `GET /api/zigbee` lists the bridge, devices,
+//! recent joins and the last failed request (`?after=V` waits up to 25 s
+//! for something newer than version `V`, for the app's live panel);
 //! `POST /api/zigbee/permit_join` (`{"seconds": N}`, 0 to stop),
 //! `PUT /api/zigbee/devices/{ieee}` (`{"name": ...}`),
 //! `DELETE /api/zigbee/devices/{ieee}` (`?force=1`) and
@@ -316,9 +318,43 @@ pub struct Device {
     pub available: Option<bool>,
 }
 
+/// A device that joined recently, followed through its interview, so the
+/// app can show new devices as they arrive.
+#[derive(Clone, Debug, Serialize)]
+pub struct Join {
+    pub ieee: String,
+    pub name: String,
+    /// "joined", "interviewing", "paired", "failed" or "left".
+    pub status: String,
+    pub model: Option<String>,
+    pub vendor: Option<String>,
+    pub description: Option<String>,
+    pub supported: Option<bool>,
+    /// When it first joined, Unix ms.
+    pub joined_ms: i64,
+    /// When the status last changed, Unix ms.
+    pub updated_ms: i64,
+}
+
+/// A request Zigbee2MQTT refused, e.g. removing a device that didn't
+/// answer.
+#[derive(Clone, Debug, Serialize)]
+pub struct Failure {
+    /// "device/remove", "device/rename", "permit_join", ...
+    pub request: String,
+    pub error: String,
+    pub at_ms: i64,
+}
+
+/// How many recent joins are kept.
+const JOINS_KEPT: usize = 32;
+
 #[derive(Default)]
 struct State {
     bridge: Bridge,
+    /// Newest first.
+    joins: Vec<Join>,
+    last_failure: Option<Failure>,
     devices: BTreeMap<String, Device>, // by IEEE address
     /// States for names not in the device list yet (retained messages
     /// can arrive before `bridge/devices`).
@@ -468,6 +504,29 @@ impl Zigbee {
 
     pub fn device(&self, ieee: &str) -> Option<Device> {
         self.state.lock().unwrap().devices.get(ieee).cloned()
+    }
+
+    /// Devices that joined recently, newest first.
+    pub fn joins(&self) -> Vec<Join> {
+        self.state.lock().unwrap().joins.clone()
+    }
+
+    /// The last request Zigbee2MQTT refused.
+    pub fn last_failure(&self) -> Option<Failure> {
+        self.state.lock().unwrap().last_failure.clone()
+    }
+
+    /// The change counter now (see [`Zigbee::changes`]).
+    pub fn version(&self) -> u64 {
+        *self.changes.borrow()
+    }
+
+    /// Waits until the change counter isn't `after`, or `limit` passes.
+    /// Returns the counter then.
+    pub async fn wait_change(&self, after: u64, limit: Duration) -> u64 {
+        let mut rx = self.changes.subscribe();
+        let _ = tokio::time::timeout(limit, rx.wait_for(|v| *v != after)).await;
+        self.version()
     }
 
     /// One message from the broker.
@@ -673,27 +732,108 @@ fn handle_bridge(st: &mut State, topic: &str, payload: &[u8]) -> bool {
             true
         }
         "event" => {
-            if let Ok(v) = serde_json::from_slice::<Value>(payload) {
-                let data = &v["data"];
-                info!(
-                    event = v["type"].as_str().unwrap_or("?"),
-                    device = data["friendly_name"].as_str().unwrap_or(""),
-                    status = data["status"].as_str().unwrap_or(""),
-                    "zigbee"
-                );
-            }
-            false
+            let Ok(v) = serde_json::from_slice::<Value>(payload) else {
+                return false;
+            };
+            let data = &v["data"];
+            let kind = v["type"].as_str().unwrap_or("?");
+            info!(
+                event = kind,
+                device = data["friendly_name"].as_str().unwrap_or(""),
+                status = data["status"].as_str().unwrap_or(""),
+                "zigbee"
+            );
+            track_join(st, kind, data, now_ms())
         }
         t if t.starts_with("response/") => {
-            if let Ok(v) = serde_json::from_slice::<Value>(payload)
-                && v["status"] == "error"
-            {
-                warn!(request = &t["response/".len()..], error = %v["error"], "zigbee: request failed");
+            let Ok(v) = serde_json::from_slice::<Value>(payload) else {
+                return false;
+            };
+            let request = t["response/".len()..].to_owned();
+            if v["status"] != "error" {
+                // The same request worked this time: the failure is over.
+                let over = st
+                    .last_failure
+                    .as_ref()
+                    .is_some_and(|f| f.request == request);
+                if over {
+                    st.last_failure = None;
+                }
+                return over;
             }
-            false
+            let error = match &v["error"] {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            warn!(%request, %error, "zigbee: request failed");
+            st.last_failure = Some(Failure {
+                request,
+                error,
+                at_ms: now_ms(),
+            });
+            true
         }
         _ => false,
     }
+}
+
+/// Follows a device through `bridge/event`: joined, interviewed, left.
+fn track_join(st: &mut State, kind: &str, data: &Value, now: i64) -> bool {
+    let Some(ieee) = data["ieee_address"].as_str() else {
+        return false;
+    };
+    let status = match (kind, data["status"].as_str()) {
+        ("device_joined", _) => "joined",
+        ("device_interview", Some("started")) => "interviewing",
+        ("device_interview", Some("successful")) => "paired",
+        ("device_interview", Some("failed")) => "failed",
+        ("device_leave", _) => "left",
+        // device_announce: a known device waking up; not news.
+        _ => return false,
+    };
+    let name = data["friendly_name"].as_str().unwrap_or(ieee).to_owned();
+    let i = match st.joins.iter().position(|j| j.ieee == ieee) {
+        Some(i) => i,
+        // Only a join (or an interview) starts a new entry; a known device
+        // leaving isn't a new device.
+        None if status == "left" => return false,
+        None => {
+            st.joins.insert(
+                0,
+                Join {
+                    ieee: ieee.to_owned(),
+                    name: name.clone(),
+                    status: String::new(),
+                    model: None,
+                    vendor: None,
+                    description: None,
+                    supported: None,
+                    joined_ms: now,
+                    updated_ms: now,
+                },
+            );
+            st.joins.truncate(JOINS_KEPT);
+            0
+        }
+    };
+    let j = &mut st.joins[i];
+    // A rejoin during an interview doesn't set it back.
+    if !(status == "joined" && j.status == "interviewing") {
+        j.status = status.to_owned();
+    }
+    j.name = name;
+    j.updated_ms = now;
+    let def = &data["definition"];
+    let s = |v: &Value| v.as_str().map(String::from);
+    if def.is_object() {
+        j.model = s(&def["model"]).or(j.model.take());
+        j.vendor = s(&def["vendor"]).or(j.vendor.take());
+        j.description = s(&def["description"]).or(j.description.take());
+    }
+    if let Some(b) = data["supported"].as_bool() {
+        j.supported = Some(b);
+    }
+    true
 }
 
 async fn run_mqtt(
@@ -798,11 +938,33 @@ pub mod http {
         }
     }
 
-    pub async fn status(State(st): State<AppState>) -> Response {
-        match zigbee(&st) {
-            Ok(z) => Json(json!({ "bridge": z.bridge(), "devices": z.devices() })).into_response(),
-            Err(r) => r.into_response(),
-        }
+    #[derive(Deserialize)]
+    pub struct StatusQuery {
+        /// Wait for a version newer than this one.
+        after: Option<u64>,
+    }
+
+    /// The longest `?after=` waits before answering anyway.
+    const LONG_POLL: std::time::Duration = std::time::Duration::from_secs(25);
+
+    pub async fn status(State(st): State<AppState>, Query(q): Query<StatusQuery>) -> Response {
+        let z = match zigbee(&st) {
+            Ok(z) => z.clone(),
+            Err(r) => return r.into_response(),
+        };
+        let version = match q.after {
+            Some(after) => z.wait_change(after, LONG_POLL).await,
+            None => z.version(),
+        };
+        Json(json!({
+            "version": version,
+            "now_ms": super::now_ms(),
+            "bridge": z.bridge(),
+            "devices": z.devices(),
+            "joins": z.joins(),
+            "last_failure": z.last_failure(),
+        }))
+        .into_response()
     }
 
     #[derive(Deserialize)]
@@ -992,5 +1154,91 @@ mod tests {
             out.try_recv().unwrap().payload,
             r#"{"from":"0xa1","to":"Kitchen light"}"#
         );
+    }
+
+    #[test]
+    fn follows_new_devices_through_pairing() {
+        let (z, _out) = Zigbee::detached("zigbee2mqtt");
+        let v0 = z.version();
+        let ev = |kind: &str, data: &str| {
+            z.handle(
+                "zigbee2mqtt/bridge/event",
+                format!(r#"{{"type":"{kind}","data":{data}}}"#).as_bytes(),
+            );
+        };
+        // A known device waking up isn't news.
+        ev(
+            "device_announce",
+            r#"{"ieee_address":"0xa1","friendly_name":"door"}"#,
+        );
+        ev(
+            "device_leave",
+            r#"{"ieee_address":"0xa1","friendly_name":"door"}"#,
+        );
+        assert!(z.joins().is_empty());
+
+        ev(
+            "device_joined",
+            r#"{"ieee_address":"0xb2","friendly_name":"0xb2"}"#,
+        );
+        assert!(z.version() > v0);
+        assert_eq!(z.joins()[0].status, "joined");
+        ev(
+            "device_interview",
+            r#"{"ieee_address":"0xb2","friendly_name":"0xb2","status":"started"}"#,
+        );
+        // Devices often rejoin mid-interview.
+        ev(
+            "device_joined",
+            r#"{"ieee_address":"0xb2","friendly_name":"0xb2"}"#,
+        );
+        assert_eq!(z.joins()[0].status, "interviewing");
+        ev(
+            "device_interview",
+            r#"{"ieee_address":"0xb2","friendly_name":"0xb2","status":"successful",
+                "supported":true,"definition":{"model":"SNZB-02","vendor":"SONOFF",
+                "description":"Temperature and humidity sensor"}}"#,
+        );
+        ev(
+            "device_joined",
+            r#"{"ieee_address":"0xc3","friendly_name":"0xc3"}"#,
+        );
+        let j = z.joins();
+        assert_eq!(j.len(), 2);
+        assert_eq!(j[0].ieee, "0xc3", "newest first");
+        assert_eq!(j[1].status, "paired");
+        assert_eq!(j[1].vendor.as_deref(), Some("SONOFF"));
+        assert_eq!(j[1].supported, Some(true));
+
+        z.handle(
+            "zigbee2mqtt/bridge/response/device/remove",
+            br#"{"status":"error","error":"Failed to remove 0xc3 (timeout)","data":{}}"#,
+        );
+        let f = z.last_failure().unwrap();
+        assert_eq!(f.request, "device/remove");
+        assert!(f.error.contains("timeout"));
+        z.handle(
+            "zigbee2mqtt/bridge/response/permit_join",
+            br#"{"status":"ok","data":{"time":0}}"#,
+        );
+        assert!(z.last_failure().is_some(), "a different request");
+        z.handle(
+            "zigbee2mqtt/bridge/response/device/remove",
+            br#"{"status":"ok","data":{"id":"0xc3","force":true}}"#,
+        );
+        assert!(z.last_failure().is_none());
+    }
+
+    #[tokio::test]
+    async fn waits_for_a_change() {
+        let (z, _out) = Zigbee::detached("zigbee2mqtt");
+        let v = z.version();
+        assert_eq!(z.wait_change(v, Duration::from_millis(20)).await, v);
+        let z2 = z.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            z2.handle("zigbee2mqtt/bridge/state", br#"{"state":"online"}"#);
+        });
+        assert!(z.wait_change(v, Duration::from_secs(5)).await > v);
     }
 }

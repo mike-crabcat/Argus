@@ -98,4 +98,29 @@ async fn zigbee_api() {
         .await
         .unwrap();
     assert_eq!(r.status(), 404);
+
+    // The app's live panel: ?after= waits for the next change.
+    let v = list["version"].as_u64().unwrap();
+    assert!(list["now_ms"].as_i64().unwrap() > 0);
+    assert_eq!(list["joins"], json!([]));
+    let z2 = z.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        z2.handle(
+            "zigbee2mqtt/bridge/event",
+            br#"{"type":"device_joined","data":{"ieee_address":"0xb2","friendly_name":"0xb2"}}"#,
+        );
+    });
+    let next: Value = c
+        .get(format!("{base}/api/zigbee?after={v}"))
+        .bearer_auth(&phone)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(next["version"].as_u64().unwrap() > v);
+    assert_eq!(next["joins"][0]["ieee"], "0xb2");
+    assert_eq!(next["joins"][0]["status"], "joined");
 }

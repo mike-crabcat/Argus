@@ -79,6 +79,14 @@ other software.
 
 ## Pairing a device
 
+In the app (main token): **Zigbee** in the top bar, then **Start pairing**.
+The network stays open for about four minutes, with a countdown; new
+devices appear under "New devices" as they join and are interviewed, with
+a **Name it** button once they're paired. Each paired device has **Rename**
+and **Remove** (and **Force remove** if it doesn't answer).
+
+From the command line:
+
 ```sh
 docker exec argus argus -c /etc/argus/argus.toml zigbee pair --seconds 120
 ```
@@ -96,8 +104,12 @@ updates). Reach it from another machine with
 
 ## API
 
-- `GET /api/zigbee`: the bridge (online, pairing, version, channel) and
-  every device, with its latest state and availability.
+- `GET /api/zigbee`: the bridge (online, pairing, version, channel),
+  every device with its latest state and availability, recent joins
+  (`joined`, `interviewing`, `paired`, `failed`, `left`), the last request
+  Zigbee2MQTT refused, a `version` and the server's `now_ms`.
+  `?after=VERSION` waits up to 25 s for a newer version (the app's panel
+  long-polls this way).
 - `POST /api/zigbee/permit_join` `{"seconds": 120}` (0 stops pairing).
 - `PUT /api/zigbee/devices/{ieee}` `{"name": "Laundry door"}`.
 - `DELETE /api/zigbee/devices/{ieee}` (`?force=1` for a device that's gone).
