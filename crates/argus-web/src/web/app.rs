@@ -17,6 +17,7 @@ use super::replay::Replay;
 use super::search::{Search, SearchAction};
 use super::theme::{self, ACCENT, ALERT, BG, LINE, SURFACE, TEXT, TEXT_2, TEXT_3};
 use super::tile::{Status, Tile};
+use super::zigbee::Zigbee;
 use super::{
     UNAUTHORIZED, get_text, now_ms, now_us, page_token, store_token, stored_token,
     strip_token_from_url,
@@ -87,6 +88,8 @@ pub struct App {
     phones: Phones,
     /// Whether `phones` knows our role for the current sign-in.
     phones_loaded: bool,
+    /// Argus's Zigbee network: pairing and devices (admin only).
+    zigbee: Zigbee,
 }
 
 impl App {
@@ -137,6 +140,7 @@ impl App {
             bar_buttons: Vec::new(),
             phones: Phones::default(),
             phones_loaded: false,
+            zigbee: Zigbee::default(),
         }
     }
 
@@ -206,6 +210,7 @@ impl App {
         self.tiles.clear();
         self.focus = None;
         self.phones.forget();
+        self.zigbee.forget();
         self.map = None;
         self.phones_loaded = false;
         *self.cameras.borrow_mut() = Cameras::NeedToken(None);
@@ -445,6 +450,7 @@ impl App {
                 "qr_rect": self.phones.qr_rect.map(|r| [r.min.x, r.min.y, r.width(), r.height()]),
                 "buttons": super::phones::buttons(),
             },
+            "zigbee": self.zigbee.stats(),
         })
         .to_string();
         if let Some(w) = web_sys::window() {
@@ -642,6 +648,7 @@ impl App {
                     self.alerts.open = false;
                 } else {
                     self.search.open = false;
+                    self.zigbee.close();
                     self.alerts.show(self.token.clone(), ui.ctx());
                 }
             }
@@ -702,6 +709,29 @@ impl App {
                 if resp.hovered() { TEXT } else { TEXT_2 },
             );
             left = phones_r.left();
+        }
+        // Zigbee (admin only, when the server has it): pairing and devices.
+        if self.phones.is_admin()
+            && self.zigbee.available()
+            && loaded
+            && left - 82.0 > title.right() + 8.0
+        {
+            let zr = pill(left - 8.0, if self.zigbee.pairing() { 82.0 } else { 70.0 });
+            self.bar_buttons.push((
+                "zigbee".into(),
+                [zr.min.x, zr.min.y, zr.width(), zr.height()],
+            ));
+            let open = self.zigbee.is_open();
+            if super::zigbee::bar_pill(ui, zr, id.with("zigbee"), open, self.zigbee.pairing()) {
+                if open {
+                    self.zigbee.close();
+                } else {
+                    self.search.open = false;
+                    self.alerts.open = false;
+                    self.zigbee.show(self.token.clone(), ui.ctx());
+                }
+            }
+            left = zr.left();
         }
         // On narrow screens (phones) the less useful labels give way.
         let min_x = title.right() + 12.0;
@@ -1155,6 +1185,7 @@ impl eframe::App for App {
         if !self.phones_loaded && matches!(*self.cameras.borrow(), Cameras::Loaded(_)) {
             self.phones_loaded = true;
             self.phones.load(self.token.clone(), ctx);
+            self.zigbee.probe(self.token.clone(), ctx);
         }
 
         egui::Panel::top("bar")
@@ -1302,6 +1333,23 @@ impl eframe::App for App {
                 self.alerts.open = false;
                 self.start_replay(ctx, &rs, t_ms);
                 self.set_focus(names.iter().position(|n| *n == camera));
+            }
+        }
+        if self.zigbee.is_open() {
+            if self.search.open || self.alerts.open {
+                self.zigbee.close();
+            } else {
+                let c = ctx.content_rect();
+                let w = c.width().min(super::zigbee::WIDTH);
+                let panel = Rect::from_min_max(pos2(c.right() - w, c.top() + 44.0), c.max);
+                let token = self.token.clone();
+                egui::Area::new(egui::Id::unique("argus-zigbee"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(panel.min)
+                    .show(ctx, |ui| {
+                        ui.set_min_size(panel.size());
+                        self.zigbee.ui(ui, panel, token);
+                    });
             }
         }
         if self.search.open {

@@ -8,6 +8,7 @@ mod replay;
 mod search;
 mod theme;
 mod tile;
+mod zigbee;
 
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;
@@ -328,6 +329,16 @@ pub(crate) fn pick_image(on_file: impl Fn(web_sys::File) + 'static) {
     input.set_onchange(Some(cb.as_ref().unchecked_ref()));
     cb.forget();
     input.click();
+}
+
+/// Waits `ms` milliseconds.
+pub(crate) async fn sleep_ms(ms: i32) {
+    let p = js_sys::Promise::new(&mut |resolve, _| {
+        let _ = web_sys::window()
+            .unwrap()
+            .set_timeout_with_callback_and_timeout_and_arguments_0(&resolve, ms);
+    });
+    let _ = JsFuture::from(p).await;
 }
 
 /// The page's origin, e.g. `http://127.0.0.1:8080`.

@@ -396,14 +396,32 @@ fn warning(ui: &mut egui::Ui) {
 }
 
 #[derive(PartialEq)]
-enum Kind {
+pub(super) enum Kind {
     Primary,
     Plain,
     Danger,
 }
 
-/// A pill button in the app's style.
+/// A pill button in the app's style, remembered for scripts.
 fn pill(ui: &mut egui::Ui, label: &str, kind: Kind, enabled: bool) -> egui::Response {
+    let resp = draw_pill(ui, label, kind, enabled);
+    let rect = resp.rect;
+    BUTTONS.with(|b| {
+        b.borrow_mut().push((
+            label.to_owned(),
+            [rect.min.x, rect.min.y, rect.width(), rect.height()],
+        ))
+    });
+    resp
+}
+
+/// A pill button in the app's style.
+pub(super) fn draw_pill(
+    ui: &mut egui::Ui,
+    label: &str,
+    kind: Kind,
+    enabled: bool,
+) -> egui::Response {
     let g = ui
         .painter()
         .layout_no_wrap(label.into(), theme::regular(13.0), TEXT);
@@ -416,12 +434,6 @@ fn pill(ui: &mut egui::Ui, label: &str, kind: Kind, enabled: bool) -> egui::Resp
             Sense::hover()
         },
     );
-    BUTTONS.with(|b| {
-        b.borrow_mut().push((
-            label.to_owned(),
-            [rect.min.x, rect.min.y, rect.width(), rect.height()],
-        ))
-    });
     let hot = enabled && resp.hovered();
     let (fill, border, text) = match (kind, enabled, hot) {
         (_, false, _) => (SURFACE, LINE, TEXT_3),
