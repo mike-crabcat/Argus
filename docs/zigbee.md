@@ -60,12 +60,14 @@ other software.
 
    ```sh
    deploy/install.sh   # compose.yaml, Zigbee2MQTT's data directory
+   docker restart argus   # it reads argus.toml only when it starts
    docker compose --project-directory ~/argus-deploy --env-file ~/argus-deploy/.env up -d
    ```
 
-   Argus starts first and writes
-   `<storage root>/zigbee2mqtt/configuration.yaml`. Then Zigbee2MQTT
-   starts, creates the network and adds its keys to that file. **Back the
+   (`compose up` doesn't restart a running Argus for a changed
+   `argus.toml`, hence the restart.) Argus writes
+   `<storage root>/zigbee2mqtt/configuration.yaml`. Zigbee2MQTT waits
+   for that file (its log says so until it's there), then starts, creates the network and adds its keys to that file. **Back the
    file up** after this first start: without the keys, every device has to
    be paired again.
 
