@@ -108,6 +108,58 @@ pub struct ServerInfo {
     pub public_url: Option<String>,
 }
 
+/// `POST /api/pair`: a code for this signed-out app to show.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+pub struct PairStart {
+    pub code: String,
+    pub secret: String,
+    pub expires_ms: i64,
+}
+
+/// `GET /api/pair/{secret}`: still waiting, or approved with a token.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+#[serde(tag = "state", rename_all = "lowercase")]
+pub enum PairPoll {
+    Waiting { expires_ms: i64 },
+    Approved { token: String },
+}
+
+/// A default device name from the browser's user agent: "iPhone", "iPad",
+/// "Android phone", and so on.
+pub fn device_hint(user_agent: &str) -> &'static str {
+    let ua = user_agent.to_ascii_lowercase();
+    if ua.contains("iphone") {
+        "iPhone"
+    } else if ua.contains("ipad") {
+        "iPad"
+    } else if ua.contains("android") {
+        if ua.contains("mobile") {
+            "Android phone"
+        } else {
+            "Android tablet"
+        }
+    } else if ua.contains("macintosh") {
+        // iPads ask for desktop sites as "Macintosh"; either way, Apple.
+        "Mac or iPad"
+    } else if ua.contains("windows") {
+        "Windows PC"
+    } else if ua.contains("linux") || ua.contains("cros") {
+        "Computer"
+    } else {
+        "Phone"
+    }
+}
+
+/// "9 min", "45 s": how long until `expires_ms`.
+pub fn time_left(now_ms: f64, expires_ms: f64) -> String {
+    let s = ((expires_ms - now_ms) / 1000.0).max(0.0);
+    if s >= 60.0 {
+        format!("{} min", (s / 60.0).ceil())
+    } else {
+        format!("{} s", s.ceil())
+    }
+}
+
 /// A camera as `/api/cameras` describes it.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
 pub struct Camera {
@@ -208,6 +260,33 @@ mod tests {
         assert!((21..=57).contains(&w), "version too large: {w}");
         // Finder pattern: the top-left corner is dark, ringed by light.
         assert!(m[0] && m[6] && !m[7] && m[6 * w]);
+    }
+
+    #[test]
+    fn pairing_messages_and_hints() {
+        let p: PairStart =
+            serde_json::from_str(r#"{"code":"ABCD-EFGH","secret":"s3","expires_ms":600000}"#)
+                .unwrap();
+        assert_eq!(p.code, "ABCD-EFGH");
+        assert_eq!(
+            serde_json::from_str::<PairPoll>(r#"{"state":"waiting","expires_ms":5}"#).unwrap(),
+            PairPoll::Waiting { expires_ms: 5 }
+        );
+        assert_eq!(
+            serde_json::from_str::<PairPoll>(r#"{"state":"approved","token":"t"}"#).unwrap(),
+            PairPoll::Approved { token: "t".into() }
+        );
+        let iphone = "Mozilla/5.0 (iPhone; CPU iPhone OS 26_1 like Mac OS X) AppleWebKit/605.1.15";
+        assert_eq!(device_hint(iphone), "iPhone");
+        assert_eq!(
+            device_hint("Mozilla/5.0 (Linux; Android 15; Pixel 9) Mobile Safari"),
+            "Android phone"
+        );
+        assert_eq!(device_hint(""), "Phone");
+        assert_eq!(time_left(0.0, 600_000.0), "10 min");
+        assert_eq!(time_left(0.0, 61_000.0), "2 min");
+        assert_eq!(time_left(0.0, 9_500.0), "10 s");
+        assert_eq!(time_left(10.0, 0.0), "0 s");
     }
 
     #[test]

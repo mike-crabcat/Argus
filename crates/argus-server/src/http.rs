@@ -20,6 +20,12 @@
 //!   configured `public_url`, for the viewer.
 //! * `GET /api/devices`, `POST /api/devices` (`{"name": ...}`),
 //!   `DELETE /api/devices/{id}`: phones added by QR code (main token only).
+//! * `POST /api/devices/pair` (`{"code": ..., "name": ...}`): approves the
+//!   app showing that pairing code (main token only).
+//! * `POST /api/pair` (`{"name": ...}`), `GET /api/pair/{secret}`: a
+//!   signed-out app gets a pairing code to show, then asks until it is
+//!   approved and collects its token. No token needed (see
+//!   [`crate::devices`]).
 //! * `GET /api/plan`, `PUT /api/plan`, `POST /api/plan/commands`,
 //!   `POST /api/plan/assets`, `GET /api/plan/assets/{id}`: the floor plan
 //!   (see [`crate::plan`] and docs/plan-commands.md).
@@ -167,6 +173,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/info", get(info))
         .route("/api/devices", get(list_devices).post(create_device))
         .route("/api/devices/{id}", axum::routing::delete(revoke_device))
+        .route("/api/devices/pair", axum::routing::post(approve_pairing))
         .route(
             "/api/plan",
             get(crate::plan::get_plan).put(crate::plan::put_plan),
@@ -230,7 +237,12 @@ pub fn router(state: AppState) -> Router {
             axum::routing::post(crate::zigbee::http::set),
         )
         .layer(middleware::from_fn_with_state(state.clone(), auth));
-    api.route("/healthz", get(healthz))
+    // Signing in by code happens before the app has a token.
+    let pairing = Router::new()
+        .route("/api/pair", axum::routing::post(start_pairing))
+        .route("/api/pair/{secret}", get(poll_pairing));
+    api.merge(pairing)
+        .route("/healthz", get(healthz))
         .fallback(static_file)
         .with_state(state)
 }
@@ -418,6 +430,85 @@ async fn revoke_device(
         }
         Ok(false) => StatusCode::NOT_FOUND.into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+#[derive(serde::Deserialize, Default)]
+struct PairRequest {
+    #[serde(default)]
+    name: String,
+}
+
+/// A pairing code for a signed-out app to show. Needs no token.
+async fn start_pairing(State(st): State<AppState>, body: Option<Json<PairRequest>>) -> Response {
+    let Some(d) = &st.devices else {
+        return (StatusCode::NOT_FOUND, "devices are not enabled").into_response();
+    };
+    let body = body.map(|b| b.0).unwrap_or_default();
+    match d.start_pairing(&body.name, now_ms()) {
+        Ok(p) => (
+            StatusCode::CREATED,
+            [(header::CACHE_CONTROL, "no-store")],
+            Json(json!(p)),
+        )
+            .into_response(),
+        Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+/// Whether the app holding `secret` was approved; if so, its token (once).
+async fn poll_pairing(State(st): State<AppState>, Path(secret): Path<String>) -> Response {
+    use crate::devices::PairState;
+    let Some(d) = &st.devices else {
+        return (StatusCode::NOT_FOUND, "devices are not enabled").into_response();
+    };
+    let body = match d.poll_pairing(&secret, now_ms()) {
+        PairState::Waiting { expires_ms } => {
+            json!({ "state": "waiting", "expires_ms": expires_ms })
+        }
+        PairState::Approved { token } => {
+            info!("paired device collected its token");
+            json!({ "state": "approved", "token": token })
+        }
+        PairState::Gone => {
+            return (
+                StatusCode::NOT_FOUND,
+                "no such pairing code; ask for a new one",
+            )
+                .into_response();
+        }
+    };
+    ([(header::CACHE_CONTROL, "no-store")], Json(body)).into_response()
+}
+
+#[derive(serde::Deserialize)]
+struct Approve {
+    code: String,
+    #[serde(default)]
+    name: String,
+}
+
+/// Approves the app showing `code`, adding it as a device.
+async fn approve_pairing(
+    State(st): State<AppState>,
+    axum::Extension(role): axum::Extension<Role>,
+    Json(body): Json<Approve>,
+) -> Response {
+    let d = match devices_for(&st, role) {
+        Ok(d) => d,
+        Err(r) => return r.into_response(),
+    };
+    match d.approve_pairing(&body.code, &body.name, now_ms()) {
+        Ok(Some(device)) => {
+            info!(id = %device.id, name = %device.name, "device added by pairing code");
+            (StatusCode::CREATED, Json(json!({ "device": device }))).into_response()
+        }
+        Ok(None) => (
+            StatusCode::NOT_FOUND,
+            "No app is showing that code. Check it, or get a new one.",
+        )
+            .into_response(),
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     }
 }
 

@@ -4,6 +4,10 @@
 //!
 //! The new token lives only in the QR shown here. Done (or closing the
 //! panel) drops it; the server keeps only its hash.
+//!
+//! An app that can't use the QR link (an iPhone Home Screen app keeps its
+//! storage apart from Safari) shows a code instead; typing it here signs
+//! that app in, and its token never passes through this page.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -42,6 +46,8 @@ struct State {
     devices: Vec<Device>,
     pairing: Option<Pairing>,
     error: Option<String>,
+    /// "Signed in Mike's iPhone.", after a code was approved.
+    notice: Option<String>,
     busy: bool,
 }
 
@@ -50,6 +56,8 @@ pub struct Phones {
     state: Rc<RefCell<State>>,
     pub open: bool,
     name_input: String,
+    /// A code shown by a signed-out app.
+    code_input: String,
     /// Where the QR code was drawn last frame (CSS pixels), for scripts.
     pub qr_rect: Option<Rect>,
     /// Put the cursor in the name field on the next frame.
@@ -74,6 +82,7 @@ impl Phones {
         *self.state.borrow_mut() = State::default();
         self.open = false;
         self.name_input.clear();
+        self.code_input.clear();
     }
 
     pub fn is_admin(&self) -> bool {
@@ -112,6 +121,7 @@ impl Phones {
     pub fn show(&mut self, token: Option<String>, ctx: &egui::Context) {
         self.open = true;
         self.focus_name = true;
+        self.state.borrow_mut().notice = None;
         self.refresh(token, ctx);
     }
 
@@ -170,6 +180,43 @@ impl Phones {
             }
             ctx2.request_repaint();
         });
+        self.name_input.clear();
+    }
+
+    /// Signs in the app showing the typed code, named as typed above (or
+    /// as the app calls itself).
+    fn approve(&mut self, token: Option<String>, ctx: &egui::Context) {
+        let code = self.code_input.trim().to_owned();
+        if code.is_empty() || self.state.borrow().busy {
+            return;
+        }
+        {
+            let mut s = self.state.borrow_mut();
+            s.busy = true;
+            s.error = None;
+            s.notice = None;
+        }
+        let (st, ctx) = (self.state.clone(), ctx.clone());
+        let body = serde_json::json!({ "code": code, "name": self.name_input.trim() }).to_string();
+        wasm_bindgen_futures::spawn_local(async move {
+            let r = request("POST", "/api/devices/pair", Some(&body), token.as_deref()).await;
+            let mut s = st.borrow_mut();
+            s.busy = false;
+            match r.and_then(|b| {
+                serde_json::from_str::<serde_json::Value>(&b).map_err(|e| e.to_string())
+            }) {
+                Ok(v) => match serde_json::from_value::<Device>(v["device"].clone()) {
+                    Ok(d) => {
+                        s.notice = Some(format!("Signed in {}. It opens in a moment.", d.name));
+                        s.devices.push(d);
+                    }
+                    Err(_) => s.error = Some("The server's answer made no sense.".into()),
+                },
+                Err(e) => s.error = Some(describe(e)),
+            }
+            ctx.request_repaint();
+        });
+        self.code_input.clear();
         self.name_input.clear();
     }
 
@@ -347,7 +394,42 @@ impl Phones {
             }
         });
         if add {
-            self.create(token, ui.ctx());
+            self.create(token.clone(), ui.ctx());
+        }
+        ui.add_space(6.0);
+        ui.label(
+            egui::RichText::new(
+                "Using the app from a phone's Home Screen? It shows a code: enter it here.",
+            )
+            .font(theme::regular(12.5))
+            .color(TEXT_2),
+        );
+        let mut approve = false;
+        ui.horizontal(|ui| {
+            let button_w = 104.0;
+            let edit = ui.add(
+                egui::TextEdit::singleline(&mut self.code_input)
+                    .hint_text("Code, e.g. ABCD-EFGH")
+                    .char_limit(12)
+                    .font(theme::mono(13.5))
+                    .margin(vec2(14.0, 8.0))
+                    .desired_width(ui.available_width() - button_w - 8.0),
+            );
+            let ready = self.code_input.trim().len() >= 8 && !busy;
+            let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if pill(ui, "Sign in", Kind::Primary, ready).clicked() || (ready && enter) {
+                approve = true;
+            }
+        });
+        if approve {
+            self.approve(token, ui.ctx());
+        }
+        if let Some(n) = self.state.borrow().notice.clone() {
+            ui.label(
+                egui::RichText::new(n)
+                    .font(theme::regular(12.5))
+                    .color(ACCENT),
+            );
         }
         if self.base().1 {
             warning(ui);

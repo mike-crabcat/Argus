@@ -63,6 +63,24 @@ impl Server {
             .unwrap()
     }
 
+    async fn poll_pairing(&self, secret: &str) -> reqwest::Response {
+        self.client
+            .get(format!("{}/api/pair/{secret}", self.base))
+            .send()
+            .await
+            .unwrap()
+    }
+
+    async fn approve(&self, code: &str, token: &str) -> reqwest::Response {
+        self.client
+            .post(format!("{}/api/devices/pair", self.base))
+            .bearer_auth(token)
+            .json(&json!({ "code": code, "name": "" }))
+            .send()
+            .await
+            .unwrap()
+    }
+
     async fn revoke(&self, id: &str, token: &str) -> reqwest::Response {
         self.client
             .delete(format!("{}/api/devices/{id}", self.base))
@@ -163,4 +181,46 @@ async fn live_websocket_accepts_device_token() {
     assert!(end.is_ok(), "stream still open after revoke");
     let info: Value = s.get("/api/info", TOKEN).await.json().await.unwrap();
     assert!(info["public_url"].is_null());
+}
+
+#[tokio::test]
+async fn signed_out_app_pairs_by_code() {
+    let s = server(None).await;
+
+    // A signed-out app asks for a code: no token needed.
+    let r = s
+        .client
+        .post(format!("{}/api/pair", s.base))
+        .json(&json!({ "name": "iPhone" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 201);
+    let start: Value = r.json().await.unwrap();
+    let code = start["code"].as_str().unwrap().to_owned();
+    let secret = start["secret"].as_str().unwrap().to_owned();
+    let r = s.poll_pairing(&secret).await;
+    assert_eq!(r.status(), 200);
+    let v: Value = r.json().await.unwrap();
+    assert_eq!(v["state"], "waiting");
+    assert!(v.get("token").is_none());
+    assert_eq!(s.poll_pairing("wrong").await.status(), 404);
+
+    // Only the main token approves, and only a real code.
+    let other: Value = s.add("other", TOKEN).await.json().await.unwrap();
+    let device_token = other["token"].as_str().unwrap();
+    assert_eq!(s.approve(&code, device_token).await.status(), 403);
+    assert_eq!(s.approve("ZZZZ-ZZZZ", TOKEN).await.status(), 404);
+    let r = s.approve(&code.to_lowercase(), TOKEN).await;
+    assert_eq!(r.status(), 201);
+    let added: Value = r.json().await.unwrap();
+    assert_eq!(added["device"]["name"], "iPhone");
+    assert!(added.get("token").is_none(), "token goes to the app only");
+
+    // The app collects its token, once, and it works.
+    let v: Value = s.poll_pairing(&secret).await.json().await.unwrap();
+    assert_eq!(v["state"], "approved");
+    let token = v["token"].as_str().unwrap();
+    assert_eq!(s.get("/api/cameras", token).await.status(), 200);
+    assert_eq!(s.poll_pairing(&secret).await.status(), 404);
 }
