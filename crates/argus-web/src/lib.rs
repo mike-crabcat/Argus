@@ -11,6 +11,7 @@
 
 pub mod layout;
 pub mod plandoc;
+pub mod spend;
 pub mod stats;
 pub mod zigbee;
 
