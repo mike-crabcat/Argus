@@ -1,0 +1,21 @@
+[package]
+name = "argus-sensors"
+description = "Home sensors for Argus: readings normalised from Zigbee2MQTT, how fresh they are, and their history."
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+
+[features]
+# The SQLite reading history (the server; not the browser app).
+store = ["dep:rusqlite", "dep:anyhow"]
+
+[dependencies]
+anyhow = { workspace = true, optional = true }
+rusqlite = { workspace = true, optional = true }
+serde.workspace = true
+serde_json.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

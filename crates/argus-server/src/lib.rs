@@ -16,8 +16,17 @@ pub mod reolink;
 pub mod replay;
 pub mod s3;
 pub mod search;
+pub mod sensors;
 pub mod stills;
 pub mod summaries;
 pub mod timearg;
 pub mod triggers;
 pub mod zigbee;
+
+/// Now, Unix ms.
+pub fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}

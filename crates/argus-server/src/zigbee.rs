@@ -171,12 +171,23 @@ pub fn prepare_z2m(dir: &Path, cfg: &ZigbeeConfig) -> Result<Prepared> {
              move it aside and restart Argus to write a fresh one"
         );
     }
-    match set_yaml_value(&text, "serial", "port", coordinator) {
-        Some(new) => {
-            write_atomic(&path, &new)?;
-            Ok(Prepared::Updated)
-        }
-        None => Ok(Prepared::Unchanged),
+    let mut text = text;
+    let mut changed = false;
+    if let Some(new) = set_yaml_value(&text, "serial", "port", coordinator) {
+        text = new;
+        changed = true;
+    }
+    // Sensor readings carry the time the device was heard, so a state
+    // replayed at start-up keeps its real age (see crate::sensors).
+    if let Some(new) = add_yaml_value(&text, "advanced", "last_seen", "epoch") {
+        text = new;
+        changed = true;
+    }
+    if changed {
+        write_atomic(&path, &text)?;
+        Ok(Prepared::Updated)
+    } else {
+        Ok(Prepared::Unchanged)
     }
 }
 
@@ -191,7 +202,7 @@ pub fn z2m_yaml(cfg: &ZigbeeConfig, coordinator: &str) -> Result<String> {
     Ok(format!(
         "# Written by Argus from [zigbee] in argus.toml. Zigbee2MQTT adds the
 # network keys below on its first start: back this file up after that.
-# Argus only ever changes serial.port here.
+# Argus only ever changes serial.port here, and adds advanced.last_seen.
 homeassistant:
   enabled: false
 mqtt:
@@ -207,6 +218,7 @@ advanced:
   ext_pan_id: GENERATE
   log_level: info
   cache_state: true
+  last_seen: epoch
 device_options:
   retain: true
 availability:
@@ -276,6 +288,29 @@ fn set_yaml_value(text: &str, section: &str, key: &str, value: &str) -> Option<S
         }
     }
     Some(out)
+}
+
+/// `text` with `key: value` added at the top of the top-level `section`,
+/// or None if the key is already there (whatever its value) or there is
+/// no such section.
+fn add_yaml_value(text: &str, section: &str, key: &str, value: &str) -> Option<String> {
+    if yaml_value(text, section, key).is_some() {
+        return None;
+    }
+    let header = format!("{section}:");
+    let mut out = String::with_capacity(text.len() + key.len() + value.len() + 8);
+    let mut done = false;
+    for line in text.split_inclusive('\n') {
+        out.push_str(line);
+        if !done && line.trim_end() == header {
+            if !line.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(&format!("  {key}: {value}\n"));
+            done = true;
+        }
+    }
+    done.then_some(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -1087,6 +1122,28 @@ mod tests {
             "8099",
             "frontend's port, not serial's"
         );
+    }
+
+    #[test]
+    fn adds_last_seen_to_an_older_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let c = cfg(r#"coordinator = "tcp://192.168.100.60:6638""#);
+        let path = dir.path().join("configuration.yaml");
+        let old = z2m_yaml(&c, "tcp://192.168.100.60:6638")
+            .unwrap()
+            .replace("  last_seen: epoch\n", "");
+        std::fs::write(&path, &old).unwrap();
+        assert_eq!(prepare_z2m(dir.path(), &c).unwrap(), Prepared::Updated);
+        let after = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            yaml_value(&after, "advanced", "last_seen").unwrap().1,
+            "epoch"
+        );
+        assert_eq!(yaml_value(&after, "advanced", "channel").unwrap().1, "25");
+        assert_eq!(prepare_z2m(dir.path(), &c).unwrap(), Prepared::Unchanged);
+        // A value someone chose is left alone.
+        let iso = after.replace("last_seen: epoch", "last_seen: ISO_8601");
+        assert_eq!(add_yaml_value(&iso, "advanced", "last_seen", "epoch"), None);
     }
 
     #[test]

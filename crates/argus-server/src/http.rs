@@ -37,6 +37,7 @@
 //! * `GET /api/agent/status`: whether a model is set up; spending for the
 //!   main token.
 //! * `/api/zigbee/...`: Argus's Zigbee network (see [`crate::zigbee`]).
+//! * `/api/sensors/...`: sensor readings and history (see [`crate::sensors`]).
 //! * Anything else: static files from `[http] web_root` (the browser app),
 //!   if configured. These need no token; the API does.
 //!
@@ -100,6 +101,8 @@ pub struct AppState {
         Option<Arc<std::collections::HashMap<String, Arc<dyn crate::stills::StillSource>>>>,
     /// Argus's Zigbee network. None disables the zigbee routes.
     pub zigbee: Option<Arc<crate::zigbee::Zigbee>>,
+    /// Sensor readings and history (with Zigbee).
+    pub sensors: Option<Arc<crate::sensors::Sensors>>,
 }
 
 /// Who made a request, set by the auth middleware.
@@ -223,6 +226,11 @@ pub fn router(state: AppState) -> Router {
             axum::routing::post(crate::plan_agent::import),
         )
         .route("/api/plan/ask", axum::routing::post(crate::plan_agent::ask))
+        .route("/api/sensors", get(crate::sensors::http::list))
+        .route(
+            "/api/sensors/{ieee}/history",
+            get(crate::sensors::http::history),
+        )
         .route("/api/zigbee", get(crate::zigbee::http::status))
         .route(
             "/api/zigbee/permit_join",

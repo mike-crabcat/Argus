@@ -377,7 +377,7 @@ async fn run(cfg: Config) -> Result<()> {
                     }
                     argus_server::zigbee::Prepared::Updated => warn!(
                         dir = %dir.display(),
-                        "zigbee: coordinator address changed; restart Zigbee2MQTT to use it"
+                        "zigbee: updated Zigbee2MQTT's configuration; restart Zigbee2MQTT to use it"
                     ),
                     argus_server::zigbee::Prepared::Unchanged => {}
                 }
@@ -388,6 +388,15 @@ async fn run(cfg: Config) -> Result<()> {
                 "zigbee: following Zigbee2MQTT"
             );
             Some(z)
+        }
+        None => None,
+    };
+    let sensors = match &zigbee {
+        Some(z) => {
+            let scfg = cfg.sensors.clone().unwrap_or_default();
+            let s = argus_server::sensors::Sensors::open(z.clone(), &cfg.storage.root, scfg)?;
+            background.push(s.spawn());
+            Some(s)
         }
         None => None,
     };
@@ -450,6 +459,7 @@ async fn run(cfg: Config) -> Result<()> {
             alerts: Some(alerts.clone()),
             snapshots: Some(Arc::new(snapshots.clone())),
             zigbee: zigbee.clone(),
+            sensors: sensors.clone(),
             public_url: h
                 .public_url
                 .as_deref()
