@@ -24,6 +24,8 @@ pub struct Config {
     pub detect: Option<DetectConfig>,
     /// Argus's own Zigbee network, through Zigbee2MQTT. Off without it.
     pub zigbee: Option<crate::zigbee::ZigbeeConfig>,
+    /// How sensor readings are judged and kept (with `[zigbee]`).
+    pub sensors: Option<crate::sensors::SensorsConfig>,
 }
 
 /// `[detect]`.
@@ -556,6 +558,9 @@ impl Config {
         }
         if let Some(z) = &cfg.zigbee {
             z.validate()?;
+        }
+        if let Some(s) = &cfg.sensors {
+            s.validate()?;
         }
         if let Some(s3) = &cfg.s3 {
             if s3.access_key_id.is_some() != s3.secret_access_key.is_some() {

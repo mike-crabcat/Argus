@@ -241,6 +241,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "argus-sensors"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tempfile",
+]
+
+[[package]]
 name = "argus-server"
 version = "0.1.0"
 dependencies = [
@@ -252,6 +263,7 @@ dependencies = [
  "argus-media",
  "argus-plan",
  "argus-proto",
+ "argus-sensors",
  "argus-store",
  "axum",
  "base64 0.22.1",

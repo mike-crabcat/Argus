@@ -158,3 +158,12 @@ summarize = true                     # let the agent summarise this camera's eve
 # base_topic = "zigbee2mqtt"
 # frontend = "127.0.0.1:8099"      # Zigbee2MQTT's own web page (not 8080)
 # z2m_dir = "/var/lib/argus/zigbee2mqtt"   # default: <storage root>/zigbee2mqtt
+
+# Sensor readings (with [zigbee]); optional, these are the defaults.
+# [sensors]
+# stale_minutes = 75
+# offline_hours = 6
+# keep_days = 90
+# cold_below = 19.0    # the map tints rooms outside 19-25 °C
+# warm_above = 25.0
+# hot_above = 30.0

@@ -36,6 +36,7 @@ async fn zigbee_api() {
         alerts: None,
         snapshots: None,
         zigbee: Some(z.clone()),
+        sensors: None,
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());

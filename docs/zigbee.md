@@ -115,11 +115,42 @@ updates). Reach it from another machine with
 - `DELETE /api/zigbee/devices/{ieee}` (`?force=1` for a device that's gone).
 - `POST /api/zigbee/devices/{ieee}/set`, for example `{"state": "ON"}`.
 
+Sensor readings (see [Sensors](#sensors)):
+
+- `GET /api/sensors`: every device with what it can report (`kinds`),
+  its latest reading in fixed units (°C, %, hPa, W; contacts, motion,
+  leaks and switches as true or false), when it was heard (`updated_ms`)
+  and its `status` (`fresh`, `stale`, `offline` or `unknown`), plus the
+  thresholds and the comfort band. `?after=VERSION` long-polls like
+  `/api/zigbee`.
+- `GET /api/sensors/{ieee}/history?kind=temperature&hours=24` (or `from`
+  and `to` in Unix ms): `points` as `[ms, value]`, oldest first.
+
 Any token can read. Changes need the main token.
+
+## Sensors
+
+Argus keeps every device's latest reading and a history of each value in
+`sensors.db` under the storage root. A value is written when it changes,
+and every 15 minutes while it doesn't. History older than `keep_days` is
+deleted daily. The floor-plan map uses this to show room temperatures.
+
+```toml
+# Optional; these are the defaults.
+[sensors]
+stale_minutes = 75   # older readings show grey with their age
+offline_hours = 6    # older readings show as offline
+keep_days = 90
+cold_below = 19.0    # rooms outside 19-25 °C are tinted on the map
+warm_above = 25.0
+hot_above = 30.0     # hot rather than warm
+```
 
 ## What Argus changes in Zigbee2MQTT's file
 
 Argus writes the file only if it isn't there. After that, it changes only
-`serial.port`, when `[zigbee] coordinator` changes (then restart the
-`argus-zigbee2mqtt` container). Everything else in the file belongs to
-Zigbee2MQTT. Its Home Assistant discovery is off.
+`serial.port`, when `[zigbee] coordinator` changes, and adds
+`advanced.last_seen: epoch` if the file has no `last_seen`, so each
+reading carries the time the device was heard. Restart the
+`argus-zigbee2mqtt` container after either. Everything else in the file
+belongs to Zigbee2MQTT. Its Home Assistant discovery is off.
