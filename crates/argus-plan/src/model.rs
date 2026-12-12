@@ -1,4 +1,5 @@
-//! The plan: levels holding walls, openings, rooms, dimensions and cameras.
+//! The plan: levels holding walls, openings, rooms, dimensions, cameras
+//! and sensors.
 //! All lengths are millimetres; see [`crate::geom`] for axes and angles.
 
 use schemars::JsonSchema;
@@ -61,6 +62,8 @@ pub struct Level {
     pub dimensions: Vec<Dimension>,
     #[serde(default)]
     pub cameras: Vec<CameraPlacement>,
+    #[serde(default)]
+    pub sensors: Vec<SensorPlacement>,
     #[serde(default)]
     pub background: Option<Background>,
 }
@@ -172,6 +175,21 @@ pub struct CameraPlacement {
     pub calibration: Option<crate::calib::Calibration>,
 }
 
+/// A sensor (a Zigbee device) placed on the plan. Which room it is in
+/// isn't stored: it's whichever room's outline holds `at`
+/// ([`Level::room_at`]), so moving walls never leaves it in the wrong one.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct SensorPlacement {
+    pub id: Id,
+    /// The device's IEEE address (e.g. "0x00158d0001a2b3c4"), so renaming
+    /// it doesn't unplace it. One placement per device.
+    pub device: String,
+    pub at: Point,
+    /// A name for the map instead of the device's own.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+}
+
 /// An image under a level (a scanned plan or a site photo), placed by its
 /// scale, offset and rotation.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -199,6 +217,7 @@ pub enum Entity {
     Room(Room),
     Dimension(Dimension),
     Camera(CameraPlacement),
+    Sensor(SensorPlacement),
 }
 
 impl Entity {
@@ -210,6 +229,7 @@ impl Entity {
             Entity::Room(e) => e.id,
             Entity::Dimension(e) => e.id,
             Entity::Camera(e) => e.id,
+            Entity::Sensor(e) => e.id,
         }
     }
 }
@@ -251,6 +271,16 @@ impl Plan {
             .any(|l| l.id == id || l.entity(id).is_some())
     }
 
+    /// The placement of device `device` (IEEE address), on any level.
+    pub fn sensor_of(&self, device: &str) -> Option<(&Level, &SensorPlacement)> {
+        self.levels.iter().find_map(|l| {
+            l.sensors
+                .iter()
+                .find(|s| s.device == device)
+                .map(|s| (l, s))
+        })
+    }
+
     /// The level holding entity `id`.
     pub fn level_of(&self, id: Id) -> Option<&Level> {
         self.levels.iter().find(|l| l.entity(id).is_some())
@@ -268,6 +298,7 @@ impl Level {
             rooms: Vec::new(),
             dimensions: Vec::new(),
             cameras: Vec::new(),
+            sensors: Vec::new(),
             background: None,
         }
     }
@@ -290,6 +321,21 @@ impl Level {
     pub fn camera(&self, id: Id) -> Option<&CameraPlacement> {
         self.cameras.iter().find(|c| c.id == id)
     }
+    pub fn sensor(&self, id: Id) -> Option<&SensorPlacement> {
+        self.sensors.iter().find(|s| s.id == id)
+    }
+
+    /// The room whose outline holds `p` (the smallest, if outlines nest).
+    pub fn room_at(&self, p: Point) -> Option<&Room> {
+        self.rooms
+            .iter()
+            .filter_map(|r| {
+                let poly = crate::rooms::room_polygon(self, r)?;
+                crate::geom::contains(&poly, p).then(|| (crate::geom::signed_area(&poly).abs(), r))
+            })
+            .min_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|x| x.1)
+    }
 
     pub fn entity(&self, id: Id) -> Option<Entity> {
         self.node(id)
@@ -300,6 +346,7 @@ impl Level {
             .or_else(|| self.room(id).cloned().map(Entity::Room))
             .or_else(|| self.dimension(id).cloned().map(Entity::Dimension))
             .or_else(|| self.camera(id).cloned().map(Entity::Camera))
+            .or_else(|| self.sensor(id).cloned().map(Entity::Sensor))
     }
 
     /// A wall's end points.

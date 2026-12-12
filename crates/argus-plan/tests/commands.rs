@@ -247,6 +247,7 @@ fn some_id(r: &mut Rng, l: &Level) -> Id {
     ids.extend(l.rooms.iter().map(|e| e.id));
     ids.extend(l.dimensions.iter().map(|e| e.id));
     ids.extend(l.cameras.iter().map(|e| e.id));
+    ids.extend(l.sensors.iter().map(|e| e.id));
     if ids.is_empty() || r.below(20) == 0 {
         return Id(r.next() % 1000); // sometimes a missing one
     }
@@ -264,7 +265,7 @@ fn random_command(r: &mut Rng, p: &Plan) -> Command {
             End::At(r.point())
         }
     };
-    match r.below(17) {
+    match r.below(18) {
         0..=2 => Command::AddWall {
             level,
             id: None,
@@ -384,6 +385,14 @@ fn random_command(r: &mut Rng, p: &Plan) -> Command {
                 level,
                 name: "Upstairs".into(),
             },
+        },
+        17 => Command::PlaceSensor {
+            level,
+            id: None,
+            // A few devices, so some are refused as already placed.
+            device: ["0xa1", "0xb2", "0xc3", " "][r.below(4)].into(),
+            at: r.point(),
+            label: (r.below(3) == 0).then(|| "Office".into()),
         },
         _ => Command::SetBackground {
             level,
@@ -602,4 +611,98 @@ fn calibrations_set_undo_and_refuse_bad_pairs() {
     })
     .unwrap();
     assert!(p.levels[0].cameras[0].calibration.is_none());
+}
+
+#[test]
+fn sensors_are_placed_once_and_know_their_room() {
+    let mut p = demo_house();
+    let lv = level(&p);
+    let room = p.levels[0].rooms[0].clone();
+    let place = |device: &str, at: Point| Command::PlaceSensor {
+        level: lv,
+        id: None,
+        device: device.into(),
+        at,
+        label: None,
+    };
+    let inv = p.apply(&place("0x00158d0001", room.at)).unwrap();
+    let s = p.levels[0].sensors[0].clone();
+    assert_eq!(p.levels[0].room_at(s.at).map(|r| r.id), Some(room.id));
+    assert_eq!(p.sensor_of("0x00158d0001").unwrap().1.id, s.id);
+    // Once per device, on any level.
+    p.apply(&Command::AddLevel {
+        id: None,
+        name: "Upstairs".into(),
+    })
+    .unwrap();
+    let up = p.levels[1].id;
+    let again = Command::PlaceSensor {
+        level: up,
+        id: None,
+        device: "0x00158d0001".into(),
+        at: pt(0.0, 0.0),
+        label: None,
+    };
+    assert!(p.apply(&again).is_err());
+    assert!(p.apply(&place("", room.at)).is_err());
+    // Moving and relabelling.
+    p.apply(&Command::MoveEntities {
+        level: lv,
+        ids: vec![s.id],
+        by: pt(-100_000.0, 0.0),
+    })
+    .unwrap();
+    let moved = p.levels[0].sensor(s.id).unwrap().clone();
+    assert!(p.levels[0].room_at(moved.at).is_none(), "outside the house");
+    let mut relabelled = moved.clone();
+    relabelled.label = Some("Patio".into());
+    p.apply(&Command::UpdateEntity {
+        level: lv,
+        entity: Entity::Sensor(relabelled),
+    })
+    .unwrap();
+    assert_eq!(p.levels[0].sensors[0].label.as_deref(), Some("Patio"));
+    let mut blank = p.levels[0].sensors[0].clone();
+    blank.label = Some("  ".into());
+    assert!(
+        p.apply(&Command::UpdateEntity {
+            level: lv,
+            entity: Entity::Sensor(blank),
+        })
+        .is_err()
+    );
+    // A whole plan with a device twice is refused.
+    let mut twice = p.clone();
+    let mut copy = twice.levels[0].sensors[0].clone();
+    copy.id = Id(9_999);
+    twice.levels[1].sensors.push(copy);
+    assert!(twice.check().is_err());
+    // Deleting and undoing.
+    p.apply(&Command::DeleteEntity {
+        level: lv,
+        id: s.id,
+    })
+    .unwrap();
+    assert!(p.levels[0].sensors.is_empty());
+    assert!(p.apply(&inv).is_err(), "already gone");
+}
+
+#[test]
+fn sensors_snap_to_the_near_wall_face() {
+    let mut p = Plan::default();
+    add_wall(&mut p, pt(0.0, 0.0), pt(4000.0, 0.0)).unwrap();
+    let l = &p.levels[0];
+    let wall = l.walls[0].id;
+    // 200 mm above a 100 mm wall: onto its upper face, inset 40 mm.
+    let s = snap::sensor_spot(l, pt(1000.0, 200.0), 300.0);
+    assert_eq!(s.wall, Some(wall));
+    assert!((s.at.x - 1000.0).abs() < 1e-6 && (s.at.y - 90.0).abs() < 1e-6);
+    // Below it: the lower face, never the far side.
+    let s = snap::sensor_spot(l, pt(1000.0, -20.0), 300.0);
+    assert!((s.at.y + 90.0).abs() < 1e-6);
+    // Far away, or past the wall's end: where it was dropped.
+    let s = snap::sensor_spot(l, pt(1000.0, 1000.0), 300.0);
+    assert_eq!(s.wall, None);
+    assert_eq!(s.at, pt(1000.0, 1000.0));
+    assert_eq!(snap::sensor_spot(l, pt(4500.0, 10.0), 300.0).wall, None);
 }

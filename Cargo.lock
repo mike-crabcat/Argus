@@ -316,6 +316,7 @@ version = "0.1.0"
 dependencies = [
  "argus-plan",
  "argus-proto",
+ "argus-sensors",
  "eframe",
  "js-sys",
  "qrcode",
