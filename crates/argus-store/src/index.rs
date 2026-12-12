@@ -61,6 +61,9 @@ CREATE TABLE IF NOT EXISTS chunk (
     gop_index   BLOB NOT NULL
 );
 CREATE INDEX IF NOT EXISTS chunk_by_time ON chunk (camera, stream, start_ms);
+-- Local chunks by age: eviction and "oldest local recording" lookups.
+CREATE INDEX IF NOT EXISTS chunk_by_tier ON chunk (tier, start_ms);
+CREATE INDEX IF NOT EXISTS chunk_by_camera_tier ON chunk (camera, tier, start_ms);
 -- Things worth keeping at full resolution: manual marks now, camera motion
 -- and AI triggers and Argus's own detections later.
 CREATE TABLE IF NOT EXISTS event (

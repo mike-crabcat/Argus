@@ -386,4 +386,21 @@ mod tests {
         );
         assert_eq!(fts_query("  ", " AND "), None);
     }
+
+    /// Stills expiry asks this for every camera each eviction pass: it must
+    /// use an index, not walk every chunk the camera ever recorded.
+    #[test]
+    fn oldest_local_uses_an_index() {
+        let i = Index::open_in_memory().unwrap();
+        let plan: String = i
+            .conn
+            .query_row(
+                "EXPLAIN QUERY PLAN SELECT MIN(start_ms) FROM chunk \
+                 WHERE camera = 'door' AND tier = 'local'",
+                [],
+                |r| r.get(3),
+            )
+            .unwrap();
+        assert!(plan.contains("chunk_by_camera_tier"), "{plan}");
+    }
 }

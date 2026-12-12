@@ -568,10 +568,11 @@ async fn run(cfg: Config) -> Result<()> {
         background.push(tokio::spawn(async move {
             loop {
                 let (index, root, cfg) = (index.clone(), root.clone(), cfg.clone());
+                // Each step takes the index lock on its own, so recorders and
+                // the web UI wait for one step at most, never the whole pass.
                 let res = tokio::task::spawn_blocking(move || {
-                    let index = index.lock().unwrap();
                     let ev = upload::evict(
-                        &index,
+                        &index.lock().unwrap(),
                         &root,
                         budget,
                         |c, s| cfg.policy(c, s),
@@ -585,7 +586,7 @@ async fn run(cfg: Config) -> Result<()> {
                     }
                     // Detection tracks: kept 30 days (they're small).
                     let month_ago = upload::now_ms() - 30 * 86_400_000;
-                    if let Err(e) = index.expire_tracks(month_ago) {
+                    if let Err(e) = index.lock().unwrap().expire_tracks(month_ago) {
                         warn!("expiring detection tracks: {e:#}");
                     }
                     ev
