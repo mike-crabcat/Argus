@@ -160,21 +160,44 @@ impl StillStore {
     /// Deletes stills of events whose recording is no longer on local disk
     /// (older than the camera's oldest local chunk), and of events that are
     /// gone. Returns how many events lost their stills.
-    pub fn expire(&self, index: &Index) -> Result<usize> {
-        let mut gone = 0;
-        for id in self.events() {
-            let stale = match index.event(id)? {
-                None => true,
-                Some(e) => index
-                    .oldest_local_ms(&e.camera)?
-                    .is_some_and(|oldest| e.end_ms < oldest),
-            };
-            if stale {
-                self.remove(id)?;
-                gone += 1;
-            }
+    ///
+    /// The index is locked once, briefly, to decide; folders are removed
+    /// after it is released, so recorders and the web UI aren't held up.
+    /// Each camera's oldest local chunk is looked up once, not per event.
+    pub fn expire(&self, index: &Mutex<Index>) -> Result<usize> {
+        let ids = self.events();
+        if ids.is_empty() {
+            return Ok(0);
         }
-        Ok(gone)
+        let stale = {
+            let index = index.lock().unwrap_or_else(|e| e.into_inner());
+            let mut oldest = std::collections::HashMap::<String, Option<i64>>::new();
+            let mut stale = Vec::new();
+            for id in ids {
+                let gone = match index.event(id)? {
+                    None => true,
+                    Some(e) => {
+                        let o = match oldest.get(&e.camera) {
+                            Some(o) => *o,
+                            None => {
+                                let o = index.oldest_local_ms(&e.camera)?;
+                                oldest.insert(e.camera.clone(), o);
+                                o
+                            }
+                        };
+                        o.is_some_and(|o| e.end_ms < o)
+                    }
+                };
+                if gone {
+                    stale.push(id);
+                }
+            }
+            stale
+        };
+        for &id in &stale {
+            self.remove(id)?;
+        }
+        Ok(stale.len())
     }
 }
 
@@ -287,7 +310,7 @@ mod tests {
             })
             .unwrap();
         assert_eq!(
-            store.expire(&index).unwrap(),
+            store.expire(&Mutex::new(index)).unwrap(),
             2,
             "old door event and the unknown 999"
         );
