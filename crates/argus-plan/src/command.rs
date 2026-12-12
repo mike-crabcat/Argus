@@ -132,8 +132,20 @@ pub enum Command {
         range: f64,
         mount_height: f64,
     },
+    /// Places a sensor (a Zigbee device, by IEEE address) on the plan. Each
+    /// device can be placed once.
+    PlaceSensor {
+        level: Id,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<Id>,
+        device: String,
+        at: Point,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        label: Option<String>,
+    },
     /// Replaces an entity with new values (same id and type): any field of
-    /// a wall, opening, room, dimension or camera, or a node's position.
+    /// a wall, opening, room, dimension, camera or sensor, or a node's
+    /// position.
     UpdateEntity {
         level: Id,
         entity: Entity,
@@ -145,7 +157,7 @@ pub enum Command {
         id: Id,
     },
     /// Moves entities by `by`: nodes, walls (their nodes), rooms,
-    /// dimensions and cameras. Openings stay in their walls.
+    /// dimensions, cameras and sensors. Openings stay in their walls.
     MoveEntities {
         level: Id,
         ids: Vec<Id>,
@@ -230,6 +242,30 @@ fn camera_fields(
     }
     if !(range > 0.0 && range.is_finite()) {
         return invalid("range must be positive");
+    }
+    Ok(())
+}
+
+/// A sensor's fields, and that no other placement (than `except`) has its
+/// device.
+fn sensor_fields(
+    plan: &Plan,
+    device: &str,
+    at: Point,
+    label: Option<&str>,
+    except: Option<Id>,
+) -> Result<(), PlanError> {
+    point(at, "sensor position")?;
+    if device.trim().is_empty() {
+        return invalid("which device? (its IEEE address)");
+    }
+    if label.is_some_and(|l| l.trim().is_empty()) {
+        return invalid("a label can't be blank (leave it out to use the device's name)");
+    }
+    if let Some((_, s)) = plan.sensor_of(device.trim())
+        && Some(s.id) != except
+    {
+        return invalid(format!("that device is already on the plan ({})", s.id));
     }
     Ok(())
 }
@@ -606,6 +642,24 @@ impl Plan {
                 });
                 Ok(C::DeleteEntity { level: *level, id })
             }
+            C::PlaceSensor {
+                level,
+                id,
+                device,
+                at,
+                label,
+            } => {
+                sensor_fields(self, device, *at, label.as_deref(), None)?;
+                self.lvl(*level)?;
+                let id = self.fresh(*id)?;
+                self.lvl_mut(*level)?.sensors.push(SensorPlacement {
+                    id,
+                    device: device.trim().to_owned(),
+                    at: *at,
+                    label: label.as_ref().map(|l| l.trim().to_owned()),
+                });
+                Ok(C::DeleteEntity { level: *level, id })
+            }
             C::UpdateEntity { level, entity } => self.update(*level, entity),
             C::SetCalibration {
                 level,
@@ -661,6 +715,10 @@ impl Plan {
                         Entity::Camera(_) => {
                             let c = l.cameras.iter_mut().find(|c| c.id == *id).unwrap();
                             c.at = c.at + *by;
+                        }
+                        Entity::Sensor(_) => {
+                            let s = l.sensors.iter_mut().find(|s| s.id == *id).unwrap();
+                            s.at = s.at + *by;
                         }
                     }
                 }
@@ -816,6 +874,9 @@ impl Plan {
             Entity::Camera(c) => {
                 camera_fields(c.fov, c.range, c.heading, c.mount_height, c.at)?;
             }
+            Entity::Sensor(s) => {
+                sensor_fields(self, &s.device, s.at, s.label.as_deref(), Some(s.id))?;
+            }
         }
         let l = self.lvl_mut(level)?;
         fn put<T: Clone>(v: &mut [T], id: Id, f: impl Fn(&T) -> Id, new: &T) {
@@ -830,6 +891,7 @@ impl Plan {
             Entity::Room(r) => put(&mut l.rooms, r.id, |x| x.id, r),
             Entity::Dimension(d) => put(&mut l.dimensions, d.id, |x| x.id, d),
             Entity::Camera(c) => put(&mut l.cameras, c.id, |x| x.id, c),
+            Entity::Sensor(s) => put(&mut l.sensors, s.id, |x| x.id, s),
         }
         Ok(Command::UpdateEntity { level, entity: old })
     }
@@ -846,6 +908,7 @@ impl Plan {
             Entity::Room(_) => l.rooms.retain(|r| r.id != id),
             Entity::Dimension(_) => l.dimensions.retain(|d| d.id != id),
             Entity::Camera(_) => l.cameras.retain(|c| c.id != id),
+            Entity::Sensor(_) => l.sensors.retain(|s| s.id != id),
         }
         if !walls.is_empty() || is_node {
             l.walls.retain(|w| !walls.contains(&w.id));
@@ -882,6 +945,7 @@ impl Plan {
         ids.extend(level.rooms.iter().map(|e| e.id));
         ids.extend(level.dimensions.iter().map(|e| e.id));
         ids.extend(level.cameras.iter().map(|e| e.id));
+        ids.extend(level.sensors.iter().map(|e| e.id));
         let mut sorted = ids.clone();
         sorted.sort();
         if let Some(w) = sorted.windows(2).find(|w| w[0] == w[1]) {
@@ -911,6 +975,18 @@ impl Plan {
                 return invalid(format!("opening {} is in no wall", o.id));
             }
         }
+        for (i, s) in level.sensors.iter().enumerate() {
+            point(s.at, "sensor position")?;
+            let twice = level.sensors[..i].iter().any(|o| o.device == s.device)
+                || self
+                    .levels
+                    .iter()
+                    .filter(|l| Some(l.id) != replacing && l.id != level.id)
+                    .any(|l| l.sensors.iter().any(|o| o.device == s.device));
+            if twice {
+                return invalid(format!("device {} is placed twice", s.device));
+            }
+        }
         if let Some(max) = ids.iter().map(|i| i.0).max() {
             self.next_id = self.next_id.max(max + 1);
         }
@@ -935,7 +1011,8 @@ fn explicit_ids(cmd: &Command, out: &mut Vec<u64>) {
         | C::AddOpening { id, .. }
         | C::AddRoom { id, .. }
         | C::AddDimension { id, .. }
-        | C::PlaceCamera { id, .. } => out.extend(id.map(|i| i.0)),
+        | C::PlaceCamera { id, .. }
+        | C::PlaceSensor { id, .. } => out.extend(id.map(|i| i.0)),
         C::SplitWall { node, new_wall, .. } => out.extend(node.iter().chain(new_wall).map(|i| i.0)),
         _ => {}
     }

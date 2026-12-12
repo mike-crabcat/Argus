@@ -103,5 +103,20 @@ pub fn validate(p: &Plan) -> Vec<Issue> {
             });
         }
     }
+    let mut devices: Vec<(&str, Id)> = p
+        .levels
+        .iter()
+        .flat_map(|l| l.sensors.iter().map(|s| (s.device.as_str(), s.id)))
+        .collect();
+    devices.sort();
+    for w in devices.windows(2) {
+        if w[0].0 == w[1].0 {
+            out.push(Issue {
+                level: p.level_of(w[1].1).map_or(Id(0), |l| l.id),
+                ids: vec![w[0].1, w[1].1],
+                message: format!("device {} is placed twice", w[0].0),
+            });
+        }
+    }
     out
 }

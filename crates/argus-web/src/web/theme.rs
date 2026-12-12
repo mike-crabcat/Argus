@@ -12,6 +12,10 @@ pub const TEXT_2: Color32 = Color32::from_rgb(0x8E, 0x8E, 0x96);
 pub const TEXT_3: Color32 = Color32::from_rgb(0x5C, 0x5C, 0x64);
 pub const ACCENT: Color32 = Color32::from_rgb(0x8A, 0xB4, 0xF8);
 pub const ALERT: Color32 = Color32::from_rgb(0xEF, 0x6F, 0x6C);
+/// Room tints on the map's temperature layer (rooms only, never marks).
+pub const TEMP_COLD: Color32 = Color32::from_rgb(0x5B, 0x8B, 0xD0);
+pub const TEMP_WARM: Color32 = Color32::from_rgb(0xD9, 0xA6, 0x57);
+pub const TEMP_HOT: Color32 = Color32::from_rgb(0xE0, 0x7A, 0x5F);
 
 pub const TILE_RADIUS: u8 = 10;
 pub const PILL_RADIUS: u8 = 22;

@@ -11,19 +11,23 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use argus_plan::outline::{camera_cone, opening_frame};
-use argus_plan::snap::{SnapKind, SnapOptions, snap};
+use argus_plan::snap::{SensorSpot, SnapKind, SnapOptions, sensor_spot, snap};
 use argus_plan::{
     Background, Command, End, Entity, Hinge, Id, Level, OpeningKind, Plan, Point, Side, Swing,
     Versioned, pt,
 };
+use argus_sensors::{Freshness, Tint};
 use eframe::egui::{
     self, Align2, Color32, CornerRadius, Mesh, Pos2, Rect, Sense, Shape, Stroke, StrokeKind, pos2,
     vec2,
 };
 
-use super::theme::{self, ACCENT, ALERT, BG, LINE, SURFACE, TEXT, TEXT_2, TEXT_3};
-use super::{fetch_image, now_ms, pick_image, send};
+use super::theme::{
+    self, ACCENT, ALERT, BG, LINE, SURFACE, TEMP_COLD, TEMP_HOT, TEMP_WARM, TEXT, TEXT_2, TEXT_3,
+};
+use super::{fetch_image, now_ms, now_us, pick_image, send, sleep_ms};
 use crate::plandoc::{self, Doc, EventList, MapEvent, View, fmt_len};
+use crate::sensormap::{self, Layer, SensorList};
 
 /// What a tap on the map asks the app to do.
 #[derive(Clone, Debug, PartialEq)]
@@ -101,6 +105,12 @@ enum Msg {
     },
     SnapshotFailed(String),
     Tracks(Vec<paths::TrackPath>),
+    /// `/api/sensors`, as it changes.
+    Sensors(SensorList),
+    /// The server has no sensors (no Zigbee).
+    NoSensors,
+    /// A sensor's history for the reading card: device, kind, points.
+    History(String, String, Vec<(i64, f64)>),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,12 +122,13 @@ pub enum Tool {
     Room,
     Dimension,
     Camera,
+    Sensor,
     Pan,
     Scale,
 }
 
 impl Tool {
-    const BAR: [(Tool, &'static str, egui::Key); 8] = [
+    const BAR: [(Tool, &'static str, egui::Key); 9] = [
         (Tool::Select, "Select", egui::Key::V),
         (Tool::Wall, "Wall", egui::Key::W),
         (Tool::Door, "Door", egui::Key::D),
@@ -125,6 +136,7 @@ impl Tool {
         (Tool::Room, "Room", egui::Key::R),
         (Tool::Dimension, "Dimension", egui::Key::M),
         (Tool::Camera, "Camera", egui::Key::C),
+        (Tool::Sensor, "Sensor", egui::Key::S),
         (Tool::Pan, "Pan", egui::Key::H),
     ];
     fn name(self) -> &'static str {
@@ -162,7 +174,34 @@ enum Drag {
 /// What the pointer would do in a draw tool, for the preview.
 enum Hint {
     Snap(argus_plan::snap::Snapped),
-    Opening { wall: Id, offset: f64, side: Side },
+    Opening {
+        wall: Id,
+        offset: f64,
+        side: Side,
+    },
+    /// Where a sensor would go, and which device.
+    Sensor(SensorSpot, String),
+}
+
+/// A device's history for the card: (device, kind, `[ms, value]` points).
+type History = (String, String, Vec<(i64, f64)>);
+
+/// The reading card open on the map.
+#[derive(Clone, Debug, PartialEq)]
+struct Card {
+    /// The device it shows (its history line).
+    ieee: String,
+    /// The room it was opened on, if any.
+    room: Option<Id>,
+}
+
+/// How a room is labelled on the map's sensor layer.
+struct RoomShow {
+    tint: Option<Color32>,
+    main: String,
+    main_col: Color32,
+    sub: String,
+    sub_col: Color32,
 }
 
 pub struct PlanView {
@@ -218,6 +257,27 @@ pub struct PlanView {
     live: bool,
     /// Paths drawn last frame: (screen points, index in tracks).
     path_hits: Vec<(Vec<Pos2>, usize)>,
+    /// `/api/sensors` (None until loaded, or without Zigbee).
+    sensors: Option<SensorList>,
+    /// The server has no sensors.
+    no_sensors: bool,
+    /// The server's clock minus ours, ms.
+    sensors_offset_ms: f64,
+    /// The device the Sensor tool places next (IEEE address).
+    sensor_pick: Option<String>,
+    /// A device being dragged from the side panel onto the plan.
+    drag_device: Option<String>,
+    /// What the map shows on rooms; None for nothing.
+    layer: Option<Layer>,
+    /// The layer was chosen by hand (else it follows what's placed).
+    layer_chosen: bool,
+    card: Option<Card>,
+    /// The card's history: (device, kind, points).
+    history: Option<History>,
+    /// Sensor rows in the side panel last frame, for scripts.
+    sensor_rows: Vec<(String, [f32; 4])>,
+    /// Where the reading card was drawn last frame.
+    card_rect: Option<Rect>,
 }
 
 fn sp(v: &View, p: Point) -> Pos2 {
@@ -276,9 +336,99 @@ impl PlanView {
             tracks_ms: f64::NEG_INFINITY,
             live: false,
             path_hits: Vec::new(),
+            sensors: None,
+            no_sensors: false,
+            sensors_offset_ms: 0.0,
+            sensor_pick: None,
+            drag_device: None,
+            layer: None,
+            layer_chosen: false,
+            card: None,
+            history: None,
+            sensor_rows: Vec::new(),
+            card_rect: None,
         };
         v.load(ctx);
+        v.follow_sensors(ctx);
         v
+    }
+
+    /// Follows `/api/sensors` (a long poll) for as long as the view lives.
+    fn follow_sensors(&mut self, ctx: &egui::Context) {
+        let weak = Rc::downgrade(&self.inbox);
+        let (token, ctx) = (self.token.clone(), ctx.clone());
+        wasm_bindgen_futures::spawn_local(async move {
+            let mut after: Option<u64> = None;
+            let mut failures: i32 = 0;
+            loop {
+                let path = match after {
+                    Some(v) => format!("/api/sensors?after={v}"),
+                    None => "/api/sensors".to_string(),
+                };
+                let r = send("GET", &path, None, None, token.as_deref()).await;
+                let Some(inbox) = weak.upgrade() else { return };
+                match r {
+                    Ok((200, body)) => match serde_json::from_str::<SensorList>(&body) {
+                        Ok(list) => {
+                            failures = 0;
+                            after = Some(list.version);
+                            inbox.borrow_mut().push(Msg::Sensors(list));
+                            ctx.request_repaint();
+                        }
+                        Err(_) => failures += 1,
+                    },
+                    Ok((404, _)) => {
+                        inbox.borrow_mut().push(Msg::NoSensors);
+                        ctx.request_repaint();
+                        return;
+                    }
+                    _ => failures += 1,
+                }
+                drop(inbox);
+                sleep_ms(if failures > 0 {
+                    (2000 * failures).min(30_000)
+                } else {
+                    250
+                })
+                .await;
+            }
+        });
+    }
+
+    /// Fetches the last 24 hours of `kind` from `ieee` for the card.
+    fn fetch_history(&mut self, ctx: &egui::Context, ieee: &str, kind: &str) {
+        if self
+            .history
+            .as_ref()
+            .is_some_and(|h| h.0 == ieee && h.1 == kind)
+        {
+            return;
+        }
+        self.history = Some((ieee.to_owned(), kind.to_owned(), Vec::new()));
+        let path = format!("/api/sensors/{ieee}/history?kind={kind}&hours=24");
+        let (inbox, token, ctx) = (self.inbox.clone(), self.token.clone(), ctx.clone());
+        let (ieee, kind) = (ieee.to_owned(), kind.to_owned());
+        wasm_bindgen_futures::spawn_local(async move {
+            if let Ok((200, body)) = send("GET", &path, None, None, token.as_deref()).await
+                && let Ok(v) = serde_json::from_str::<serde_json::Value>(&body)
+            {
+                let pts: Vec<(i64, f64)> = v["points"]
+                    .as_array()
+                    .map(|a| {
+                        a.iter()
+                            .filter_map(|p| Some((p[0].as_i64()?, p[1].as_f64()?)))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                inbox.borrow_mut().push(Msg::History(ieee, kind, pts));
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    /// The server's clock now, Unix ms.
+    fn server_now(&self) -> f64 {
+        now_us() as f64 / 1000.0 + self.sensors_offset_ms
     }
 
     fn load(&mut self, ctx: &egui::Context) {
@@ -392,6 +542,23 @@ impl PlanView {
                     }
                 }
                 Msg::Tracks(t) => self.tracks = t,
+                Msg::Sensors(list) => {
+                    self.sensors_offset_ms = list.now_ms as f64 - now_us() as f64 / 1000.0;
+                    self.sensors = Some(list);
+                }
+                Msg::NoSensors => {
+                    self.no_sensors = true;
+                    self.sensors = None;
+                }
+                Msg::History(ieee, kind, pts) => {
+                    if self
+                        .history
+                        .as_ref()
+                        .is_some_and(|h| h.0 == ieee && h.1 == kind)
+                    {
+                        self.history = Some((ieee, kind, pts));
+                    }
+                }
                 Msg::SnapshotFailed(e) => {
                     if let Some(k) = &mut self.calib {
                         k.snap = calib::Snap::Failed(e);
@@ -557,6 +724,24 @@ impl PlanView {
     pub fn stats(&self) -> serde_json::Value {
         let d = self.doc.as_ref();
         let l = self.level();
+        let sensors_stats = serde_json::json!({
+            "loaded": self.sensors.is_some(),
+            "devices": self.sensors.as_ref().map_or(0, |s| s.sensors.len()),
+            "placed": l.map_or(0, |l| l.sensors.len()),
+            "layer": self.layer.map(|x| x.label()),
+            "pick": self.sensor_pick,
+            "dragging": self.drag_device,
+            "card": self.card.as_ref().map(|c| c.ieee.clone()),
+            "rows": self.sensor_rows,
+            "on_screen": self.level().zip(self.view).map(|(l, v)| l.sensors.iter().map(|s| {
+                let p = sp(&v, s.at);
+                serde_json::json!({ "device": s.device, "x": p.x, "y": p.y })
+            }).collect::<Vec<_>>()),
+            "rooms_on_screen": self.level().zip(self.view).map(|(l, v)| l.rooms.iter().map(|r| {
+                let p = sp(&v, r.at);
+                serde_json::json!({ "room": r.name, "x": p.x, "y": p.y })
+            }).collect::<Vec<_>>()),
+        });
         serde_json::json!({
             "loaded": d.is_some(),
             "error": self.error,
@@ -609,6 +794,7 @@ impl PlanView {
                 "image": k.image_rect.map(|r| [r.min.x, r.min.y, r.width(), r.height()]),
             })),
             "headings": l.map(|l| l.cameras.iter().map(|c| (c.camera.clone(), c.heading)).collect::<std::collections::BTreeMap<_, _>>()),
+            "sensors": sensors_stats,
         })
     }
 
@@ -646,6 +832,7 @@ impl PlanView {
             self.camera_pick = cameras.first().cloned().unwrap_or_default();
         }
         self.ensure_bg(&ctx);
+        self.auto_layer();
         if self.editing && !self.agent_asked {
             self.agent_asked = true;
             self.fetch_agent_status(&ctx);
@@ -701,6 +888,24 @@ impl PlanView {
         self.bar_ui(ui, bar, admin && wide);
         if let Some(r) = props {
             self.props_ui(ui, r, cameras);
+        }
+        // A device dragged from the side panel lands where it's let go.
+        if let Some(dev) = self.drag_device.clone() {
+            let (released, pos) = ctx.input(|i| (i.pointer.any_released(), i.pointer.latest_pos()));
+            if released {
+                self.drag_device = None;
+                if let (Some(pos), Some(view)) = (pos, self.view)
+                    && self.editing
+                    && self.canvas.contains(pos)
+                {
+                    let r = self.sensor_radius();
+                    if let Some(spot) = self.level().map(|l| sensor_spot(l, wp(&view, pos), r)) {
+                        self.place_sensor(dev, spot.at);
+                    }
+                }
+            } else {
+                ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+            }
         }
         if self.editing {
             self.draft_bar(ui, canvas);
@@ -794,7 +999,15 @@ impl PlanView {
             .level()
             .and_then(|l| plandoc::bounds(l, false))
             .unwrap_or((pt(-2000.0, -2000.0), pt(18000.0, 13000.0)));
-        let margin = (r.width().min(r.height()) * 0.08).max(if self.editing { 40.0 } else { 90.0 });
+        // Phones get the plan as large as fits.
+        let floor = if self.editing {
+            40.0
+        } else if r.width() < 640.0 {
+            24.0
+        } else {
+            90.0
+        };
+        let margin = (r.width().min(r.height()) * 0.08).max(floor);
         self.view = Some(View::fit(
             lo,
             hi,
@@ -846,7 +1059,16 @@ impl PlanView {
         if !self.editing {
             p.vline(x, (cy - 10.0)..=(cy + 10.0), Stroke::new(1.0, LINE));
             x += 12.0;
-            for (i, (name, _)) in WINDOWS.iter().enumerate() {
+            // Narrow (a phone): one pill that cycles the windows.
+            let narrow = bar.width() < 640.0;
+            let shown: Vec<usize> = if narrow {
+                vec![self.window]
+            } else {
+                (0..WINDOWS.len()).collect()
+            };
+            for i in shown {
+                let name = WINDOWS[i].0;
+                let next = if narrow { (i + 1) % WINDOWS.len() } else { i };
                 if pill(
                     ui,
                     &p,
@@ -857,8 +1079,9 @@ impl PlanView {
                     id.with(("win", i)),
                 )
                 .clicked()
-                    && self.window != i
+                    && self.window != next
                 {
+                    let i = next;
                     self.window = i;
                     self.events_ms = f64::NEG_INFINITY;
                     self.events.clear();
@@ -870,6 +1093,56 @@ impl PlanView {
                 self.live = !self.live;
                 self.tracks_ms = f64::NEG_INFINITY;
                 self.tracks.clear();
+            }
+            if self.has_sensor_layers() {
+                x += 6.0;
+                p.vline(x, (cy - 10.0)..=(cy + 10.0), Stroke::new(1.0, LINE));
+                x += 12.0;
+                if bar.width() < 640.0 {
+                    // Narrow: one pill cycling temperature, humidity, off.
+                    let label = self.layer.map_or("Climate", |l| match l {
+                        Layer::Temperature => "Temp",
+                        Layer::Humidity => "Humidity",
+                    });
+                    if pill(
+                        ui,
+                        &p,
+                        &mut x,
+                        cy,
+                        label,
+                        self.layer.is_some(),
+                        id.with("layer"),
+                    )
+                    .clicked()
+                    {
+                        self.layer = match self.layer {
+                            None => Some(Layer::Temperature),
+                            Some(Layer::Temperature) => Some(Layer::Humidity),
+                            Some(Layer::Humidity) => None,
+                        };
+                        self.layer_chosen = true;
+                        self.card = None;
+                    }
+                } else {
+                    for layer in [Layer::Temperature, Layer::Humidity] {
+                        let on = self.layer == Some(layer);
+                        if pill(
+                            ui,
+                            &p,
+                            &mut x,
+                            cy,
+                            layer.label(),
+                            on,
+                            id.with(layer.label()),
+                        )
+                        .clicked()
+                        {
+                            self.layer = if on { None } else { Some(layer) };
+                            self.layer_chosen = true;
+                            self.card = None;
+                        }
+                    }
+                }
             }
         }
         if self.editing {
@@ -1180,9 +1453,28 @@ impl PlanView {
 
         // What a draw tool would do here.
         let mut hint: Option<Hint> = None;
+        // A device dragged from the side panel: the canvas isn't hovered
+        // (the panel row has the pointer), so follow the pointer itself.
+        let drag_world = self
+            .drag_device
+            .as_ref()
+            .and_then(|_| ctx.input(|i| i.pointer.latest_pos()))
+            .filter(|p| canvas.contains(*p))
+            .map(|p| wp(&view, p));
+        let hint_world = if self.drag_device.is_some() {
+            drag_world
+        } else {
+            world
+        };
+        let radius = self.sensor_radius();
         if self.editing && !panning && !calibrating {
-            if let (Some(w), Some(l)) = (world, self.level()) {
+            if let (Some(w), Some(l)) = (hint_world, self.level()) {
                 hint = match self.tool {
+                    Tool::Sensor => self
+                        .drag_device
+                        .clone()
+                        .or_else(|| self.sensor_pick.clone())
+                        .map(|d| Hint::Sensor(sensor_spot(l, w, radius), d)),
                     Tool::Wall | Tool::Dimension | Tool::Room | Tool::Camera | Tool::Scale => {
                         let from = match self.tool {
                             Tool::Wall => self.chain.map(|c| c.1),
@@ -1236,7 +1528,15 @@ impl PlanView {
             let drafted = self.doc.as_ref().map(|d| d.draft_ids()).unwrap_or_default();
             let mut hot = self.sel.clone();
             hot.extend(drafted);
-            draw_level(&p, &view, l, &hot, hover, self.editing);
+            let shows = if self.editing {
+                HashMap::new()
+            } else {
+                self.room_shows(l)
+            };
+            // Camera cones' blue would read as "cold" under room tints.
+            let cones = self.editing || self.layer.is_none();
+            draw_level(&p, &view, l, &hot, hover, self.editing, &shows, cones);
+            self.draw_sensors(&p, &view, l, &hot, hover);
             self.draw_calib_plan(&p, &view);
         }
         if !self.editing
@@ -1248,10 +1548,14 @@ impl PlanView {
             self.draw_paths(&p, &view, l.id);
             if resp.clicked()
                 && let Some(at) = resp.interact_pointer_pos()
+                && !self.card_rect.is_some_and(|r| r.contains(at))
                 && !self.tap_path(at)
             {
                 self.map_tap(&view, l, at);
             }
+            self.draw_card(&p, canvas);
+        } else {
+            self.card_rect = None;
         }
         if let Some(Drag::Box { start }) = &self.drag
             && let Some(cur) = pointer
@@ -1426,7 +1730,644 @@ impl PlanView {
             })
         {
             self.action = Some(MapAction::Live(c.camera.clone()));
+            return;
         }
+        // A sensor, or a room showing a reading: its card.
+        if let Some(s) = l
+            .sensors
+            .iter()
+            .filter(|s| sp(view, s.at).distance(at) < 16.0)
+            .min_by(|a, b| {
+                sp(view, a.at)
+                    .distance(at)
+                    .total_cmp(&sp(view, b.at).distance(at))
+            })
+        {
+            self.card = Some(Card {
+                ieee: s.device.clone(),
+                room: l.room_at(s.at).map(|r| r.id),
+            });
+            return;
+        }
+        if let (Some(layer), Some(list)) = (self.layer, &self.sensors)
+            && let Some(room) = l.room_at(wp(view, at))
+            && let Some(s) = l.sensors.iter().find(|s| {
+                l.room_at(s.at).is_some_and(|r| r.id == room.id)
+                    && list.get(&s.device).is_some_and(|d| d.can(layer.kind()))
+            })
+        {
+            self.card = Some(Card {
+                ieee: s.device.clone(),
+                room: Some(room.id),
+            });
+            return;
+        }
+        self.card = None;
+    }
+
+    /// Without a choice by hand, the map shows temperatures once any
+    /// thermometer is placed.
+    fn auto_layer(&mut self) {
+        if self.layer_chosen {
+            return;
+        }
+        self.layer = self.placed_can("temperature").then_some(Layer::Temperature);
+    }
+
+    /// Whether any placed device can report `kind`.
+    fn placed_can(&self, kind: &str) -> bool {
+        let (Some(d), Some(list)) = (&self.doc, &self.sensors) else {
+            return false;
+        };
+        d.plan.levels.iter().any(|l| {
+            l.sensors
+                .iter()
+                .any(|s| list.get(&s.device).is_some_and(|x| x.can(kind)))
+        })
+    }
+
+    fn has_sensor_layers(&self) -> bool {
+        self.placed_can("temperature") || self.placed_can("humidity")
+    }
+
+    /// How far (mm) from a wall a sensor snaps onto its face.
+    fn sensor_radius(&self) -> f64 {
+        let scale = self.view.map_or(0.05, |v| v.scale) as f64;
+        (16.0 / scale).clamp(150.0, 600.0)
+    }
+
+    /// Places `device` at `at` (already snapped) and picks the next one.
+    fn place_sensor(&mut self, device: String, at: Point) {
+        let Some(id) = self.doc.as_ref().map(|d| Id(d.plan.next_id)) else {
+            return;
+        };
+        let level = self.level_id();
+        if self.exec(Command::PlaceSensor {
+            level,
+            id: Some(id),
+            device,
+            at,
+            label: None,
+        }) {
+            self.sel = vec![id];
+            self.sensor_pick = self.next_unplaced();
+        }
+    }
+
+    /// The first device not on the plan yet.
+    fn next_unplaced(&self) -> Option<String> {
+        let (d, list) = (self.doc.as_ref()?, self.sensors.as_ref()?);
+        sensormap::unplaced(&d.plan, list)
+            .first()
+            .map(|s| s.ieee.clone())
+    }
+
+    /// How each room with a sensor is labelled on the current layer.
+    fn room_shows(&self, l: &Level) -> HashMap<Id, RoomShow> {
+        let (Some(list), Some(layer)) = (&self.sensors, self.layer) else {
+            return HashMap::new();
+        };
+        let now = self.server_now();
+        let band = list.band;
+        sensormap::room_readings(l, list, layer)
+            .into_iter()
+            .map(|(id, rr)| {
+                let show = match (rr.status, rr.value) {
+                    (Freshness::Fresh, Some(v)) => RoomShow {
+                        tint: (layer == Layer::Temperature)
+                            .then(|| band.tint(v))
+                            .flatten()
+                            .map(tint_color),
+                        main: layer.fmt(v),
+                        main_col: TEXT,
+                        sub: rr
+                            .second
+                            .map(|s| match layer {
+                                Layer::Temperature => format!("{s:.0}% RH"),
+                                Layer::Humidity => sensormap::fmt_temp(s),
+                            })
+                            .unwrap_or_default(),
+                        sub_col: TEXT_3,
+                    },
+                    (Freshness::Stale, Some(v)) => RoomShow {
+                        tint: None,
+                        main: layer.fmt(v),
+                        main_col: TEXT_3,
+                        sub: rr
+                            .updated_ms
+                            .map(|t| crate::ago(now, t as f64))
+                            .unwrap_or_default(),
+                        sub_col: TEXT_3,
+                    },
+                    (Freshness::Offline, _) => RoomShow {
+                        tint: None,
+                        main: "—".into(),
+                        main_col: TEXT_3,
+                        sub: "offline".into(),
+                        sub_col: ALERT,
+                    },
+                    _ => RoomShow {
+                        tint: None,
+                        main: "—".into(),
+                        main_col: TEXT_3,
+                        sub: "no reading yet".into(),
+                        sub_col: TEXT_3,
+                    },
+                };
+                (id, show)
+            })
+            .collect()
+    }
+
+    /// Sensor markers: a ring where each device is, white when fresh,
+    /// dashed grey when stale, red when offline. Editing names them; the
+    /// map labels outdoor ones with their reading and others (doors,
+    /// motion, plugs) with their state.
+    fn draw_sensors(
+        &self,
+        p: &egui::Painter,
+        view: &View,
+        l: &Level,
+        hot: &[Id],
+        hover: Option<Id>,
+    ) {
+        for s in &l.sensors {
+            let info = self.sensors.as_ref().and_then(|x| x.get(&s.device));
+            let status = info.map_or(Freshness::Unknown, |i| i.status);
+            let lit = hot.contains(&s.id) || hover == Some(s.id);
+            let col = if lit {
+                ACCENT
+            } else {
+                match status {
+                    Freshness::Fresh => TEXT,
+                    Freshness::Offline => ALERT,
+                    _ => TEXT_3,
+                }
+            };
+            let at = sp(view, s.at);
+            draw_sensor_mark(p, at, col, status == Freshness::Stale && !lit);
+            // Labels go towards the middle of the room, away from its wall.
+            let room = l.room_at(s.at);
+            let (off, align) = match room {
+                Some(r) if s.at.x > r.at.x => (vec2(-11.0, 0.0), Align2::RIGHT_CENTER),
+                _ => (vec2(11.0, 0.0), Align2::LEFT_CENTER),
+            };
+            let name = s
+                .label
+                .clone()
+                .or_else(|| info.map(|i| i.name.clone()))
+                .unwrap_or_else(|| s.device.clone());
+            if self.editing {
+                p.text(at + off, align, name, theme::mono(10.5), TEXT_2);
+                continue;
+            }
+            let Some(info) = info else { continue };
+            let outdoor = room.is_none();
+            let reading = info.reading.as_ref();
+            let climate = match self.layer {
+                Some(layer) => reading
+                    .and_then(|r| r.get(layer.kind()))
+                    .map(|v| layer.fmt(v)),
+                None => None,
+            };
+            if outdoor && let Some(v) = climate {
+                let vcol = if status == Freshness::Fresh {
+                    TEXT
+                } else {
+                    TEXT_3
+                };
+                p.text(
+                    at + vec2(12.0, -2.0),
+                    Align2::LEFT_BOTTOM,
+                    name,
+                    theme::semibold(12.0),
+                    TEXT_2,
+                );
+                p.text(
+                    at + vec2(12.0, 0.0),
+                    Align2::LEFT_TOP,
+                    v,
+                    theme::mono(16.0),
+                    vcol,
+                );
+            } else if status == Freshness::Offline && climate.is_none() {
+                p.text(at + off, align, "offline", theme::mono(10.5), ALERT);
+            } else if let Some(word) = info.state_word() {
+                let wcol = if word == "leak" || word == "open" {
+                    TEXT
+                } else {
+                    TEXT_2
+                };
+                p.text(at + off, align, word, theme::mono(10.5), wcol);
+            }
+        }
+    }
+
+    /// The reading card for a tapped room or sensor, bottom right.
+    fn draw_card(&mut self, p: &egui::Painter, canvas: Rect) {
+        self.card_rect = None;
+        let Some(card) = self.card.clone() else {
+            return;
+        };
+        let Some(s) = self
+            .sensors
+            .as_ref()
+            .and_then(|x| x.get(&card.ieee))
+            .cloned()
+        else {
+            return;
+        };
+        let Some(l) = self.level().cloned() else {
+            return;
+        };
+        let band = self.sensors.as_ref().map(|x| x.band).unwrap_or_default();
+        let place = l.sensors.iter().find(|x| x.device == s.ieee);
+        let room = card.room.and_then(|id| l.room(id));
+        let title = room
+            .map(|r| r.name.clone())
+            .or_else(|| place.and_then(|x| x.label.clone()))
+            .unwrap_or_else(|| s.name.clone());
+        let others = room.map_or(0, |r| {
+            l.sensors
+                .iter()
+                .filter(|x| x.device != s.ieee && l.room_at(x.at).is_some_and(|y| y.id == r.id))
+                .count()
+        });
+        let kind = match self.layer {
+            Some(layer) if s.can(layer.kind()) => layer.kind(),
+            _ if s.can("temperature") => "temperature",
+            _ if s.can("humidity") => "humidity",
+            _ => "",
+        };
+        if !kind.is_empty() {
+            let ctx = p.ctx().clone();
+            self.fetch_history(&ctx, &s.ieee, kind);
+        }
+        let now = self.server_now();
+        let w = 330.0_f32.min(canvas.width() - 24.0);
+        let h = if kind.is_empty() { 150.0 } else { 292.0 };
+        let r = Rect::from_min_size(
+            pos2(canvas.right() - w - 16.0, canvas.bottom() - h - 16.0),
+            vec2(w, h),
+        );
+        self.card_rect = Some(r);
+        p.rect_filled(r, CornerRadius::same(10), BG);
+        p.rect_stroke(
+            r,
+            CornerRadius::same(10),
+            Stroke::new(1.0, LINE),
+            StrokeKind::Inside,
+        );
+        let x = r.left() + 18.0;
+        let right = r.right() - 18.0;
+        p.text(
+            pos2(x, r.top() + 18.0),
+            Align2::LEFT_TOP,
+            &title,
+            theme::semibold(13.5),
+            TEXT,
+        );
+        let mut sub = format!("{} · {}", s.name, s.model_line());
+        if others > 0 {
+            sub = format!("{sub} · +{others} more here");
+        }
+        let g = p.layout(sub, theme::regular(12.0), TEXT_3, w - 36.0);
+        p.galley(pos2(x, r.top() + 40.0), g, TEXT_3);
+        let fresh = s.status == Freshness::Fresh;
+        let reading = s.reading.clone().unwrap_or_default();
+        let top = r.top() + 66.0;
+        if !kind.is_empty() {
+            let big = reading.get(kind).map_or("—".to_string(), |v| match kind {
+                "temperature" => sensormap::fmt_temp(v),
+                _ => format!("{v:.0}%"),
+            });
+            p.text(
+                pos2(x, top),
+                Align2::LEFT_TOP,
+                big,
+                theme::mono(34.0),
+                if fresh { TEXT } else { TEXT_3 },
+            );
+            let mut y = top + 4.0;
+            for (k, v) in [
+                (
+                    "humidity",
+                    reading
+                        .humidity
+                        .filter(|_| kind != "humidity")
+                        .map(|v| format!("{v:.0}%")),
+                ),
+                (
+                    "temperature",
+                    reading
+                        .temperature
+                        .filter(|_| kind != "temperature")
+                        .map(sensormap::fmt_temp),
+                ),
+                ("pressure", reading.pressure.map(|v| format!("{v:.0} hPa"))),
+                ("battery", reading.battery.map(|v| format!("{v:.0}%"))),
+            ] {
+                let Some(v) = v else { continue };
+                p.text(
+                    pos2(x + 140.0, y),
+                    Align2::LEFT_TOP,
+                    k,
+                    theme::mono(11.0),
+                    TEXT_3,
+                );
+                p.text(
+                    pos2(right, y),
+                    Align2::RIGHT_TOP,
+                    v,
+                    theme::mono(11.0),
+                    TEXT_2,
+                );
+                y += 17.0;
+            }
+            // The last 24 hours.
+            let g = Rect::from_min_max(pos2(x, top + 84.0), pos2(right, top + 164.0));
+            let pts = self
+                .history
+                .as_ref()
+                .filter(|h| h.0 == s.ieee && h.1 == kind)
+                .map(|h| h.2.clone())
+                .unwrap_or_default();
+            p.hline(g.x_range(), g.bottom() + 0.5, Stroke::new(1.0, LINE));
+            let from = now - 86_400_000.0;
+            if pts.len() >= 2 {
+                let lo = pts.iter().map(|q| q.1).fold(f64::INFINITY, f64::min);
+                let hi = pts.iter().map(|q| q.1).fold(f64::NEG_INFINITY, f64::max);
+                let span = (hi - lo).max(1.0);
+                let (lo_v, hi_v) = (lo - span * 0.15, hi + span * 0.15);
+                let to_screen = |t: i64, v: f64| {
+                    let fx = ((t as f64 - from) / 86_400_000.0).clamp(0.0, 1.0) as f32;
+                    let fy = ((v - lo_v) / (hi_v - lo_v)) as f32;
+                    pos2(g.left() + fx * g.width(), g.bottom() - fy * g.height())
+                };
+                if kind == "temperature" && band.warm_above > lo_v && band.warm_above < hi_v {
+                    let y = to_screen(0, band.warm_above).y;
+                    p.add(Shape::dashed_line(
+                        &[pos2(g.left(), y), pos2(g.right(), y)],
+                        Stroke::new(1.0, LINE),
+                        2.0,
+                        3.0,
+                    ));
+                    p.text(
+                        pos2(g.right(), y - 3.0),
+                        Align2::RIGHT_BOTTOM,
+                        sensormap::fmt_temp(band.warm_above),
+                        theme::mono(10.0),
+                        TEXT_3,
+                    );
+                }
+                // Steps: a value holds until the next one.
+                let mut line: Vec<Pos2> = Vec::new();
+                for (i, q) in pts.iter().enumerate() {
+                    let at = to_screen(q.0, q.1);
+                    if i > 0 {
+                        line.push(pos2(at.x, line.last().unwrap().y));
+                    }
+                    line.push(at);
+                }
+                line.push(pos2(g.right(), line.last().unwrap().y));
+                p.add(Shape::line(line.clone(), Stroke::new(1.5, TEXT_2)));
+                p.circle_filled(*line.last().unwrap(), 3.0, TEXT);
+                let fmt = |v: f64| match kind {
+                    "temperature" => sensormap::fmt_temp(v),
+                    _ => format!("{v:.0}%"),
+                };
+                p.text(
+                    pos2(x, g.top() - 6.0),
+                    Align2::LEFT_BOTTOM,
+                    format!("24 h · low {} · high {}", fmt(lo), fmt(hi)),
+                    theme::mono(11.0),
+                    TEXT_3,
+                );
+            } else {
+                p.text(
+                    g.center(),
+                    Align2::CENTER_CENTER,
+                    "no history yet",
+                    theme::mono(11.0),
+                    TEXT_3,
+                );
+            }
+            p.text(
+                pos2(g.left(), g.bottom() + 6.0),
+                Align2::LEFT_TOP,
+                "24 h ago",
+                theme::mono(10.0),
+                TEXT_3,
+            );
+            p.text(
+                pos2(g.right(), g.bottom() + 6.0),
+                Align2::RIGHT_TOP,
+                "now",
+                theme::mono(10.0),
+                TEXT_3,
+            );
+        } else {
+            let g = p.layout(s.summary(), theme::mono(13.0), TEXT, w - 36.0);
+            p.galley(pos2(x, top), g, TEXT);
+        }
+        let (foot, fcol) = match (s.status, s.updated_ms) {
+            (Freshness::Offline, _) => ("offline".to_string(), ALERT),
+            (_, Some(t)) => (format!("updated {}", crate::ago(now, t as f64)), TEXT_3),
+            _ => ("no reading yet".to_string(), TEXT_3),
+        };
+        p.text(
+            pos2(x, r.bottom() - 16.0),
+            Align2::LEFT_BOTTOM,
+            foot,
+            theme::mono(11.0),
+            fcol,
+        );
+    }
+
+    /// The Sensor tool's side panel: devices to place, and those placed.
+    fn sensor_tool_props(&mut self, ui: &mut egui::Ui) {
+        heading(ui, "Sensor");
+        self.sensor_rows.clear();
+        let Some(list) = self.sensors.clone() else {
+            hint(
+                ui,
+                if self.no_sensors {
+                    "This server has no Zigbee network ([zigbee] in argus.toml)."
+                } else {
+                    "Loading devices…"
+                },
+            );
+            return;
+        };
+        hint(
+            ui,
+            "Drag a device onto the plan, or pick one and click. It snaps to a wall face when it's close to one.",
+        );
+        let plan = self
+            .doc
+            .as_ref()
+            .map(|d| d.plan.clone())
+            .unwrap_or_default();
+        let unplaced: Vec<sensormap::Sensor> = sensormap::unplaced(&plan, &list)
+            .into_iter()
+            .cloned()
+            .collect();
+        if self
+            .sensor_pick
+            .as_ref()
+            .is_none_or(|p| !unplaced.iter().any(|s| &s.ieee == p))
+        {
+            self.sensor_pick = unplaced.first().map(|s| s.ieee.clone());
+        }
+        ui.add_space(4.0);
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.label(
+                egui::RichText::new(format!("Not on the plan · {}", unplaced.len()))
+                    .font(theme::semibold(12.5))
+                    .color(TEXT),
+            );
+            if unplaced.is_empty() {
+                hint(
+                    ui,
+                    "Every device is placed. Pair more from the Zigbee panel.",
+                );
+            }
+            for s in &unplaced {
+                let w = ui.available_width();
+                let (rect, resp) = ui.allocate_exact_size(vec2(w, 58.0), Sense::click_and_drag());
+                let p = ui.painter();
+                let picked = self.sensor_pick.as_deref() == Some(s.ieee.as_str());
+                let dragging = self.drag_device.as_deref() == Some(s.ieee.as_str());
+                if picked || resp.hovered() {
+                    p.rect_filled(rect, CornerRadius::same(8), SURFACE);
+                }
+                p.rect_stroke(
+                    rect,
+                    CornerRadius::same(8),
+                    Stroke::new(1.0, if picked { ACCENT } else { LINE }),
+                    StrokeKind::Inside,
+                );
+                // A drag handle.
+                for dy in [-6.0, 0.0, 6.0] {
+                    for dx in [0.0, 5.0] {
+                        p.circle_filled(
+                            pos2(rect.left() + 12.0 + dx, rect.center().y + dy),
+                            1.3,
+                            TEXT_3,
+                        );
+                    }
+                }
+                let tx = rect.left() + 28.0;
+                let ncol = if dragging { TEXT_3 } else { TEXT };
+                p.text(
+                    pos2(tx, rect.top() + 8.0),
+                    Align2::LEFT_TOP,
+                    &s.name,
+                    theme::regular(13.0),
+                    ncol,
+                );
+                p.text(
+                    pos2(tx, rect.top() + 25.0),
+                    Align2::LEFT_TOP,
+                    s.model_line(),
+                    theme::regular(11.5),
+                    TEXT_3,
+                );
+                let sum = s.summary();
+                let g = p.layout_job(one_line(
+                    if sum.is_empty() {
+                        "no reading yet".into()
+                    } else {
+                        sum
+                    },
+                    theme::mono(10.5),
+                    TEXT_2,
+                    rect.right() - tx - 8.0,
+                ));
+                p.galley(pos2(tx, rect.top() + 41.0), g, TEXT_2);
+                self.sensor_rows.push((
+                    s.name.clone(),
+                    [rect.min.x, rect.min.y, rect.width(), rect.height()],
+                ));
+                if resp.drag_started() {
+                    self.drag_device = Some(s.ieee.clone());
+                    self.sensor_pick = Some(s.ieee.clone());
+                } else if resp.clicked() {
+                    self.sensor_pick = Some(s.ieee.clone());
+                }
+                if resp.hovered() && self.drag_device.is_none() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+                }
+            }
+            ui.add_space(8.0);
+            let placed: Vec<(Id, Id, String, String, String)> = plan
+                .levels
+                .iter()
+                .flat_map(|l| {
+                    l.sensors.iter().map(|s| {
+                        let info = list.get(&s.device);
+                        let name = s
+                            .label
+                            .clone()
+                            .or_else(|| info.map(|i| i.name.clone()))
+                            .unwrap_or_else(|| s.device.clone());
+                        let room = l.room_at(s.at).map_or("Outside".into(), |r| r.name.clone());
+                        let val = match info {
+                            Some(i) if i.status == Freshness::Offline => "offline".into(),
+                            Some(i) => i
+                                .reading
+                                .as_ref()
+                                .and_then(|r| r.temperature)
+                                .map(sensormap::fmt_temp)
+                                .or_else(|| i.state_word().map(String::from))
+                                .unwrap_or_default(),
+                            None => "not paired".into(),
+                        };
+                        (l.id, s.id, name, room, val)
+                    })
+                })
+                .collect();
+            ui.label(
+                egui::RichText::new(format!("On the plan · {}", placed.len()))
+                    .font(theme::semibold(12.5))
+                    .color(TEXT),
+            );
+            for (lid, sid, name, room, val) in placed {
+                let w = ui.available_width();
+                let (rect, resp) = ui.allocate_exact_size(vec2(w, 26.0), Sense::click());
+                let p = ui.painter();
+                if resp.hovered() {
+                    p.rect_filled(rect, CornerRadius::same(6), SURFACE);
+                }
+                p.text(
+                    pos2(rect.left() + 4.0, rect.center().y),
+                    Align2::LEFT_CENTER,
+                    &name,
+                    theme::regular(12.5),
+                    TEXT,
+                );
+                p.text(
+                    pos2(rect.left() + w * 0.55, rect.center().y),
+                    Align2::LEFT_CENTER,
+                    &room,
+                    theme::regular(11.5),
+                    TEXT_3,
+                );
+                let vcol = if val == "offline" { ALERT } else { TEXT_2 };
+                p.text(
+                    pos2(rect.right() - 4.0, rect.center().y),
+                    Align2::RIGHT_CENTER,
+                    &val,
+                    theme::mono(10.5),
+                    vcol,
+                );
+                if resp.clicked() {
+                    self.level = Some(lid);
+                    self.set_tool(Tool::Select);
+                    self.sel = vec![sid];
+                }
+            }
+        });
     }
 
     fn opening_hint(&self, l: &Level, w: Point, tol: f64) -> Option<Hint> {
@@ -1638,6 +2579,14 @@ impl PlanView {
                     }
                 }
             }
+            Tool::Sensor => {
+                if resp.clicked()
+                    && self.drag_device.is_none()
+                    && let Some(Hint::Sensor(spot, dev)) = hint
+                {
+                    self.place_sensor(dev.clone(), spot.at);
+                }
+            }
             Tool::Select => self.select_actions(resp, world, tol, shift),
             Tool::Pan => {}
         }
@@ -1720,16 +2669,30 @@ impl PlanView {
                         to: s.at,
                     })
                 }
-                None => {
-                    let g = self.snap_opts().grid;
-                    let d = w - *from;
-                    let by = pt((d.x / g).round() * g, (d.y / g).round() * g);
-                    (by.len() > 0.0).then(|| Command::MoveEntities {
-                        level,
-                        ids: ids.clone(),
-                        by,
-                    })
-                }
+                None => match (ids.as_slice(), ids.first().and_then(|i| l.sensor(*i))) {
+                    // One sensor: it snaps to wall faces as when placed.
+                    ([_], Some(s)) => {
+                        let mut s = s.clone();
+                        let spot = sensor_spot(&l, s.at + (w - *from), self.sensor_radius());
+                        (spot.at.dist(s.at) > 0.5).then(|| {
+                            s.at = spot.at;
+                            Command::UpdateEntity {
+                                level,
+                                entity: Entity::Sensor(s),
+                            }
+                        })
+                    }
+                    _ => {
+                        let g = self.snap_opts().grid;
+                        let d = w - *from;
+                        let by = pt((d.x / g).round() * g, (d.y / g).round() * g);
+                        (by.len() > 0.0).then(|| Command::MoveEntities {
+                            level,
+                            ids: ids.clone(),
+                            by,
+                        })
+                    }
+                },
             },
             Some(Drag::Heading { camera }) => l.camera(*camera).map(|c| {
                 let mut c = c.clone();
@@ -1891,6 +2854,60 @@ impl PlanView {
                 };
                 draw_opening(p, view, l, &o, ACCENT);
             }
+            Some(Hint::Sensor(spot, dev)) => {
+                let at = sp(view, spot.at);
+                if let Some(w) = spot.wall.and_then(|w| l.wall(w))
+                    && let Some((a, b)) = l.wall_ends(w)
+                {
+                    // A guide along the wall face it snapped to.
+                    let u = (b - a).scale(1.0 / a.dist(b).max(1.0));
+                    let half = 600.0;
+                    p.add(Shape::dashed_line(
+                        &[
+                            sp(view, spot.at - u.scale(half)),
+                            sp(view, spot.at + u.scale(half)),
+                        ],
+                        Stroke::new(1.0, ACCENT.gamma_multiply(0.7)),
+                        3.0,
+                        3.0,
+                    ));
+                }
+                draw_sensor_mark(p, at, ACCENT, false);
+                let name = self
+                    .sensors
+                    .as_ref()
+                    .and_then(|s| s.get(dev))
+                    .map_or(dev.clone(), |s| s.name.clone());
+                let place = l
+                    .room_at(spot.at)
+                    .map_or("outside".to_string(), |r| r.name.clone());
+                let g = p.layout_no_wrap(format!("{name} → {place}"), theme::regular(12.5), TEXT);
+                let r = Rect::from_min_size(at + vec2(16.0, -13.0), vec2(g.size().x + 26.0, 26.0));
+                p.rect_filled(r, CornerRadius::same(theme::PILL_RADIUS), SURFACE);
+                p.rect_stroke(
+                    r,
+                    CornerRadius::same(theme::PILL_RADIUS),
+                    Stroke::new(1.0, ACCENT),
+                    StrokeKind::Inside,
+                );
+                p.galley(
+                    pos2(r.left() + 13.0, r.center().y - g.size().y / 2.0),
+                    g,
+                    TEXT,
+                );
+                let note = if spot.wall.is_some() {
+                    "on the wall face"
+                } else {
+                    "free standing"
+                };
+                p.text(
+                    pos2(r.left(), r.bottom() + 6.0),
+                    Align2::LEFT_TOP,
+                    note,
+                    theme::mono(11.0),
+                    TEXT_2,
+                );
+            }
             None => {}
         }
     }
@@ -1944,6 +2961,7 @@ impl PlanView {
                             }
                         });
                 }
+                (0, Tool::Sensor) => self.sensor_tool_props(ui),
                 (0, Tool::Dimension) => {
                     heading(ui, "Dimension");
                     hint(ui, "Click two points.");
@@ -2634,6 +3652,57 @@ impl PlanView {
                     calibrate = Some(c.id);
                 }
             }
+            Entity::Sensor(s) => {
+                heading(ui, "Sensor");
+                let info = self
+                    .sensors
+                    .as_ref()
+                    .and_then(|x| x.get(&s.device))
+                    .cloned();
+                match &info {
+                    Some(i) => {
+                        ui.label(
+                            egui::RichText::new(&i.name)
+                                .font(theme::regular(13.5))
+                                .color(TEXT),
+                        );
+                        hint(ui, &i.model_line());
+                        let sum = i.summary();
+                        if !sum.is_empty() {
+                            ui.label(
+                                egui::RichText::new(sum)
+                                    .font(theme::mono(11.5))
+                                    .color(TEXT_2),
+                            );
+                        }
+                    }
+                    None => hint(
+                        ui,
+                        &format!("Device {} (not on the Zigbee network now)", s.device),
+                    ),
+                }
+                hint(
+                    ui,
+                    &match l.room_at(s.at) {
+                        Some(r) => format!("In {}.", r.name),
+                        None => "Outside every room: shown as an outdoor sensor.".into(),
+                    },
+                );
+                let mut label = s.label.clone().unwrap_or_default();
+                ui.label(
+                    egui::RichText::new("Label on the map")
+                        .font(theme::regular(12.5))
+                        .color(TEXT_2),
+                );
+                ui.add(
+                    egui::TextEdit::singleline(&mut label)
+                        .hint_text(info.as_ref().map_or("", |i| i.name.as_str()))
+                        .desired_width(ui.available_width()),
+                );
+                let t = label.trim();
+                s.label = (!t.is_empty()).then(|| t.to_owned());
+                hint(ui, "Drag it to move it; it snaps to a wall face nearby.");
+            }
             Entity::Node(n) => {
                 heading(ui, "Joint");
                 num(ui, "x", &mut n.at.x, -1e6..=1e6, " mm", 10.0);
@@ -2864,13 +3933,16 @@ fn fill_poly(p: &egui::Painter, v: &View, poly: &[Point], color: Color32) {
 }
 
 /// Draws a level: rooms, walls, openings, dimensions, cameras.
-pub fn draw_level(
+#[allow(clippy::too_many_arguments)]
+fn draw_level(
     p: &egui::Painter,
     v: &View,
     l: &Level,
     sel: &[Id],
     hover: Option<Id>,
     editing: bool,
+    shows: &HashMap<Id, RoomShow>,
+    cones: bool,
 ) {
     let hot = |id: Id| sel.contains(&id) || hover == Some(id);
     for r in &l.rooms {
@@ -2884,10 +3956,13 @@ pub fn draw_level(
                 ROOM
             };
             fill_poly(p, v, &poly, c);
+            if let Some(t) = shows.get(&r.id).and_then(|s| s.tint) {
+                fill_poly(p, v, &poly, t);
+            }
         }
     }
     // Camera cones under the walls.
-    for c in &l.cameras {
+    for c in l.cameras.iter().filter(|_| cones) {
         let cone = camera_cone(c, 24);
         let col = if hot(c.id) {
             ACCENT.gamma_multiply(0.20)
@@ -2955,7 +4030,30 @@ pub fn draw_level(
             theme::semibold(13.0),
             col,
         );
-        if let Some(poly) = argus_plan::rooms::room_polygon(l, r) {
+        if let Some(s) = shows.get(&r.id) {
+            // Small rooms (a phone) get the reading alone, smaller.
+            let small = argus_plan::rooms::room_polygon(l, r).is_some_and(|poly| {
+                let lo = poly.iter().map(|q| q.x).fold(f64::INFINITY, f64::min);
+                let hi = poly.iter().map(|q| q.x).fold(f64::NEG_INFINITY, f64::max);
+                ((hi - lo) as f32) * v.scale < 120.0
+            });
+            p.text(
+                at + vec2(0.0, 2.0),
+                Align2::CENTER_TOP,
+                &s.main,
+                theme::mono(if small { 14.0 } else { 19.0 }),
+                s.main_col,
+            );
+            if !s.sub.is_empty() && !small {
+                p.text(
+                    at + vec2(0.0, 26.0),
+                    Align2::CENTER_TOP,
+                    &s.sub,
+                    theme::mono(10.5),
+                    s.sub_col,
+                );
+            }
+        } else if let Some(poly) = argus_plan::rooms::room_polygon(l, r) {
             p.text(
                 at + vec2(0.0, 3.0),
                 Align2::CENTER_TOP,
@@ -3000,6 +4098,50 @@ pub fn draw_level(
             p.circle_filled(h, 5.0, ACCENT);
         }
     }
+}
+
+/// Text on one line, cut short with "…" past `width`.
+fn one_line(text: String, font: egui::FontId, color: Color32, width: f32) -> egui::text::LayoutJob {
+    let mut job =
+        egui::text::LayoutJob::single_section(text, egui::TextFormat::simple(font, color));
+    job.wrap = egui::text::TextWrapping {
+        max_width: width,
+        max_rows: 1,
+        break_anywhere: true,
+        overflow_character: Some('…'),
+    };
+    job
+}
+
+fn tint_color(t: Tint) -> Color32 {
+    match t {
+        Tint::Cold => TEMP_COLD,
+        Tint::Warm => TEMP_WARM,
+        Tint::Hot => TEMP_HOT,
+    }
+    .gamma_multiply(0.18)
+}
+
+/// A sensor's marker: a ring with a dot, dashed when its reading is stale.
+fn draw_sensor_mark(p: &egui::Painter, at: Pos2, col: Color32, dashed: bool) {
+    p.circle_filled(at, 6.5, BG);
+    if dashed {
+        let n = 10;
+        for i in 0..n {
+            let a0 = i as f32 / n as f32 * std::f32::consts::TAU;
+            let a1 = a0 + std::f32::consts::TAU / n as f32 * 0.55;
+            p.line_segment(
+                [
+                    at + vec2(a0.cos(), a0.sin()) * 6.5,
+                    at + vec2(a1.cos(), a1.sin()) * 6.5,
+                ],
+                Stroke::new(1.5, col),
+            );
+        }
+    } else {
+        p.circle_stroke(at, 6.5, Stroke::new(1.5, col));
+    }
+    p.circle_filled(at, 2.0, col);
 }
 
 fn draw_opening(p: &egui::Painter, v: &View, l: &Level, o: &argus_plan::Opening, col: Color32) {
