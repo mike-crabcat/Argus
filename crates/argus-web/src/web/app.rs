@@ -15,6 +15,7 @@ use super::phones::Phones;
 use super::plan::{MapAction, PlanView};
 use super::replay::Replay;
 use super::search::{Search, SearchAction};
+use super::signin::CodeSignIn;
 use super::theme::{self, ACCENT, ALERT, BG, LINE, SURFACE, TEXT, TEXT_2, TEXT_3};
 use super::tile::{Status, Tile};
 use super::zigbee::Zigbee;
@@ -90,6 +91,8 @@ pub struct App {
     phones_loaded: bool,
     /// Argus's Zigbee network: pairing and devices (admin only).
     zigbee: Zigbee,
+    /// Signed out: the code another device approves to sign this one in.
+    code_signin: CodeSignIn,
 }
 
 impl App {
@@ -141,6 +144,7 @@ impl App {
             phones: Phones::default(),
             phones_loaded: false,
             zigbee: Zigbee::default(),
+            code_signin: CodeSignIn::default(),
         }
     }
 
@@ -216,9 +220,12 @@ impl App {
         *self.cameras.borrow_mut() = Cameras::NeedToken(None);
     }
 
-    /// One field and a button, centred, in the app's own style.
+    /// Signed out: a code to approve from a signed-in device, and below it
+    /// a field for the access token. Centred, in the app's own style.
     fn token_prompt(&mut self, ui: &mut egui::Ui, area: Rect, error: Option<String>) {
-        let card = Rect::from_center_size(area.center(), vec2(360.0f32.min(area.width()), 196.0));
+        self.code_signin.ensure(ui.ctx());
+        let w = 360.0f32.min(area.width() - 16.0);
+        let card = Rect::from_center_size(area.center(), vec2(w, 300.0));
         let p = ui.painter().clone();
         p.rect_filled(card, CornerRadius::same(theme::TILE_RADIUS), SURFACE);
         p.rect_stroke(
@@ -228,42 +235,93 @@ impl App {
             StrokeKind::Inside,
         );
         let x = card.left() + 24.0;
+        let inner = card.width() - 48.0;
         p.text(
-            pos2(x, card.top() + 28.0),
+            pos2(x, card.top() + 30.0),
             Align2::LEFT_CENTER,
-            "Access token",
+            "Sign in",
             theme::semibold(17.0),
             TEXT,
         );
-        let (msg, color) = match &error {
-            Some(e) => (e.as_str(), ALERT),
-            None => ("This Argus needs its access token.", TEXT_2),
+        let how = p.layout(
+            "On a computer signed in to Argus, open Phones and enter this code.".to_owned(),
+            theme::regular(12.5),
+            TEXT_2,
+            inner,
+        );
+        p.galley(pos2(x, card.top() + 50.0), how, TEXT_2);
+        // The code, big enough to read across a desk.
+        let code_box = Rect::from_min_size(pos2(x, card.top() + 94.0), vec2(inner, 64.0));
+        p.rect_filled(code_box, CornerRadius::same(8), BG);
+        p.rect_stroke(
+            code_box,
+            CornerRadius::same(8),
+            Stroke::new(1.0, LINE),
+            StrokeKind::Inside,
+        );
+        let now = now_ms();
+        let (code, status, status_color) = match (self.code_signin.code(), self.code_signin.error())
+        {
+            (_, Some(e)) => ("····-····".to_owned(), e, ALERT),
+            (Some((code, expires)), None) => (
+                code,
+                format!(
+                    "Waiting for approval · new code in {}",
+                    crate::time_left(now, expires)
+                ),
+                TEXT_3,
+            ),
+            (None, None) => ("····-····".to_owned(), "Getting a code…".to_owned(), TEXT_3),
         };
         p.text(
-            pos2(x, card.top() + 56.0),
+            code_box.center(),
+            Align2::CENTER_CENTER,
+            &code,
+            theme::mono(30.0),
+            TEXT,
+        );
+        p.text(
+            pos2(code_box.center().x, code_box.bottom() + 18.0),
+            Align2::CENTER_CENTER,
+            status,
+            theme::regular(12.0),
+            status_color,
+        );
+        let rule_y = card.top() + 200.0;
+        p.hline(
+            card.left() + 24.0..=card.right() - 24.0,
+            rule_y,
+            Stroke::new(1.0, LINE),
+        );
+        let (msg, color) = match &error {
+            Some(e) => (e.as_str(), ALERT),
+            None => ("Or paste the access token", TEXT_3),
+        };
+        p.text(
+            pos2(x, rule_y + 22.0),
             Align2::LEFT_CENTER,
             msg,
-            theme::regular(12.5),
+            theme::regular(12.0),
             color,
         );
-        let field =
-            Rect::from_min_size(pos2(x, card.top() + 80.0), vec2(card.width() - 48.0, 36.0));
+        let button_w = 80.0;
+        let field = Rect::from_min_size(pos2(x, rule_y + 40.0), vec2(inner - button_w - 8.0, 36.0));
         let edit = ui.put(
             field,
             egui::TextEdit::singleline(&mut self.token_input)
                 .password(true)
-                .hint_text("Paste the token")
+                .hint_text("Access token")
                 .font(theme::mono(13.5))
                 .margin(vec2(14.0, 9.0))
                 .desired_width(field.width()),
         );
-        if !edit.has_focus() && self.token_input.is_empty() {
+        // On a computer, type straight away; on a phone, don't pop up
+        // the keyboard over the code.
+        if area.width() >= 600.0 && !edit.has_focus() && self.token_input.is_empty() {
             edit.request_focus();
         }
-        let button = Rect::from_min_size(
-            pos2(card.right() - 24.0 - 96.0, card.bottom() - 24.0 - 32.0),
-            vec2(96.0, 32.0),
-        );
+        let button =
+            Rect::from_min_size(pos2(field.right() + 8.0, field.top()), vec2(button_w, 36.0));
         let resp = ui.interact(button, ui.scope_id().with("open"), Sense::click());
         let ready = !self.token_input.trim().is_empty();
         p.rect_filled(
@@ -432,6 +490,7 @@ impl App {
             "search": self.search.stats(),
             "alerts": self.alerts.stats(),
             "bar": self.bar_buttons,
+            "pair_code": self.code_signin.code().map(|c| c.0),
             "auth": match &*self.cameras.borrow() {
                 Cameras::NeedToken(_) => "token needed",
                 Cameras::Loaded(_) => "ok",
@@ -1182,7 +1241,14 @@ impl eframe::App for App {
             self.set_focus(None);
         }
         self.publish_stats();
+        if let Some(token) = self.code_signin.take_token() {
+            // Approved from another device: this app is now signed in.
+            self.token = Some(token.clone());
+            self.phones_loaded = false;
+            fetch_cameras(&self.cameras, Some(token), ctx);
+        }
         if !self.phones_loaded && matches!(*self.cameras.borrow(), Cameras::Loaded(_)) {
+            self.code_signin.stop();
             self.phones_loaded = true;
             self.phones.load(self.token.clone(), ctx);
             self.zigbee.probe(self.token.clone(), ctx);

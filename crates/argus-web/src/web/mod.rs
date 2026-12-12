@@ -6,6 +6,7 @@ mod phones;
 mod plan;
 mod replay;
 mod search;
+mod signin;
 mod theme;
 mod tile;
 mod zigbee;
