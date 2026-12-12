@@ -94,17 +94,21 @@ summarize = true                     # let the agent summarise this camera's eve
 # Optional: a model for agent features (importing a floor plan from a
 # sketch, "ask the agent to change the plan"). Any OpenAI-compatible
 # chat-completions API works: OpenAI, OpenRouter, Zhipu GLM, a local server.
-# The key lives in its own file (chmod 600), never in this one. Prices let
-# Argus track spending against the monthly cap. Without this section the
-# agent features just say a model needs setting up.
+# The key lives in its own file (chmod 600), never in this one. Argus logs
+# what every call cost (OpenRouter reports it; otherwise the prices below
+# are used) per local day in [alerts] timezone, shows it in the Spend panel
+# and stops at the monthly cap. Without this section the agent features
+# just say a model needs setting up.
 # [agent]
 # provider = "openai"
 # base_url = "https://openrouter.ai/api/v1"
 # model = "vendor/model-name"
 # api_key_file = "/home/you/.config/argus/agent-key"
-# monthly_cap_usd = 10
-# price_input_per_mtok = 0.5     # USD per million input tokens
-# price_output_per_mtok = 1.5
+# monthly_cap_usd = 10           # resets at local midnight on the 1st
+# daily_budget_usd = 0.5         # push a warning above this (0: off); never stops calls
+# cap_warning_percent = 80       # push once a month at this share of the cap
+# price_input_per_mtok = 0.5     # USD per million input tokens, used only when
+# price_output_per_mtok = 1.5    # the provider doesn't report a call's cost
 # timeout_seconds = 120
 # max_steps = 6
 # summaries = true               # summarise events in the background

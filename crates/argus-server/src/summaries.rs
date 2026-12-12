@@ -217,6 +217,7 @@ impl Worker {
             let r = agent
                 .run(RunSpec {
                     kind: "event-summary".into(),
+                    camera: Some(camera.clone()),
                     system:
                         "You write short, factual summaries of home security camera events for the \
                              household. Describe what is visible; don't guess who people are. Call \

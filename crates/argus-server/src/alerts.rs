@@ -304,6 +304,7 @@ pub async fn compile(
     let out = agent
         .run(RunSpec {
             kind: "alert-compile".into(),
+            camera: None,
             system: "You turn a home's alert rules, written in plain English, into a filter over \
                      camera events. Cameras detect: person, vehicle, animal, motion. Use only the \
                      cameras listed. Call set_filter once."
@@ -501,6 +502,7 @@ impl Engine {
         let out = agent
             .run(RunSpec {
                 kind: "alert-check".into(),
+                camera: Some(e.camera.clone()),
                 system: "You check security camera pictures for a home alert. Answer only what is \
                          visible. Call answer once."
                     .into(),

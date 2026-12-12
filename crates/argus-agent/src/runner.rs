@@ -8,7 +8,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 
 use crate::config::{AgentConfig, cost};
-use crate::store::{RunStore, month_start_ms};
+use crate::store::{CallRow, RunStore, month_of};
 use crate::{AgentError, ChatRequest, Message, ModelProvider, Part, Role, ToolSpec, Usage};
 
 /// What a tool hands back.
@@ -25,8 +25,11 @@ pub struct Tool<'a> {
 }
 
 pub struct RunSpec<'a> {
-    /// What the run is for ("plan-import", "plan-ask"...), for the log.
+    /// What the run is for ("plan-import", "plan-ask"...), for the log
+    /// and the spend breakdown.
     pub kind: String,
+    /// The camera the run is about, if one, for the spend breakdown.
+    pub camera: Option<String>,
     pub system: String,
     pub user: Vec<Part>,
     pub tools: Vec<Tool<'a>>,
@@ -71,13 +74,17 @@ fn clip(s: &str, n: usize) -> String {
 }
 
 impl Agent {
-    /// (spent, cap) this month.
+    /// (spent, cap) this local month.
     pub fn spend(&self) -> (f64, f64) {
-        let spent = self
-            .store
-            .spent_since(month_start_ms(now_ms()))
-            .unwrap_or(0.0);
+        let month = month_of(&self.store.day_of(now_ms()));
+        let spent = self.store.spent_from_day(&month).unwrap_or(0.0);
         (spent, self.cfg.monthly_cap_usd)
+    }
+
+    /// Spent today (local day).
+    pub fn spent_today(&self) -> f64 {
+        let today = self.store.day_of(now_ms());
+        self.store.spent_from_day(&today).unwrap_or(0.0)
     }
 
     pub async fn run(&self, mut spec: RunSpec<'_>) -> Result<RunOutcome, AgentError> {
@@ -97,8 +104,9 @@ impl Agent {
         let store_err = |e: anyhow::Error| AgentError::Other(format!("agent log: {e}"));
         let id = self
             .store
-            .start(
+            .start_for(
                 &spec.kind,
+                spec.camera.as_deref(),
                 self.provider.model(),
                 &clip(&prompt, 20_000),
                 now_ms(),
@@ -115,6 +123,7 @@ impl Agent {
         ];
         let tool_specs: Vec<ToolSpec> = spec.tools.iter().map(|t| t.spec.clone()).collect();
         let mut usage = Usage::default();
+        let mut run_cost = 0.0_f64;
         let mut log: Vec<Value> = Vec::new();
         let mut text = String::new();
         let result = 'run: {
@@ -134,8 +143,29 @@ impl Agent {
                     Ok(r) => r,
                     Err(e) => break 'run Err(e),
                 };
-                usage.input_tokens += resp.usage.input_tokens;
-                usage.output_tokens += resp.usage.output_tokens;
+                usage.add(&resp.usage);
+                let (call_cost, source) = match resp.usage.cost_usd {
+                    Some(c) => (c, "reported"),
+                    None => (
+                        cost(&self.cfg, resp.usage.input_tokens, resp.usage.output_tokens),
+                        "estimated",
+                    ),
+                };
+                run_cost += call_cost;
+                let _ = self.store.record_call(&CallRow {
+                    run_id: id,
+                    at_ms: now_ms(),
+                    day: String::new(),
+                    feature: spec.kind.clone(),
+                    camera: spec.camera.clone(),
+                    model: self.provider.model().to_owned(),
+                    input_tokens: resp.usage.input_tokens as i64,
+                    cached_tokens: resp.usage.cached_tokens as i64,
+                    output_tokens: resp.usage.output_tokens as i64,
+                    cost_usd: call_cost,
+                    cost_source: source.to_owned(),
+                    generation_id: resp.generation_id.clone(),
+                });
                 text = resp.message.joined_text();
                 let mut entry = json!({
                     "step": step + 1,
@@ -168,13 +198,12 @@ impl Agent {
                     }
                 }
                 log.push(entry);
-                let c = cost(&self.cfg, usage.input_tokens, usage.output_tokens);
                 let _ = self.store.update(
                     id,
                     &Value::Array(log.clone()),
                     usage.input_tokens,
                     usage.output_tokens,
-                    c,
+                    run_cost,
                 );
                 if finished.is_some() || calls.is_empty() {
                     break 'run Ok((finished, step + 1));
@@ -182,7 +211,7 @@ impl Agent {
             }
             Err(AgentError::TooManySteps(self.cfg.max_steps))
         };
-        let c = cost(&self.cfg, usage.input_tokens, usage.output_tokens);
+        let c = run_cost;
         match result {
             Ok((value, steps)) => {
                 let _ = self.store.finish(id, "ok", None, now_ms());

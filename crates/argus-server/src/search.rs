@@ -63,6 +63,7 @@ async fn rewrite(
     let out = agent
         .run(RunSpec {
             kind: "event-search".into(),
+            camera: None,
             system: "You turn questions about a home's security camera events into a search. \
                      Call search_events once."
                 .into(),

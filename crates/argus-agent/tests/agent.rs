@@ -64,6 +64,7 @@ fn finisher<'a>() -> Tool<'a> {
 fn spec<'a>(tools: Vec<Tool<'a>>) -> RunSpec<'a> {
     RunSpec {
         kind: "test".into(),
+        camera: None,
         system: "You add.".into(),
         user: vec![
             Part::Text {
@@ -195,7 +196,10 @@ async fn openai_compatible_client() {
                     "choices": [{"message": {"role": "assistant", "content": null, "tool_calls": [
                         {"id": "call_1", "type": "function", "function": {"name": "add", "arguments": "{\"a\":2,\"b\":3}"}}
                     ]}}],
-                    "usage": {"prompt_tokens": 50, "completion_tokens": 7}
+                    "id": "gen-123",
+                    "usage": {"prompt_tokens": 50, "completion_tokens": 7, "cost": 0.0021,
+                              "prompt_tokens_details": {"cached_tokens": 20},
+                              "completion_tokens_details": {"reasoning_tokens": 3}}
                 }))
             }
         }),
@@ -245,6 +249,12 @@ async fn openai_compatible_client() {
         json!({"a": 2, "b": 3})
     );
     assert_eq!((resp.usage.input_tokens, resp.usage.output_tokens), (50, 7));
+    assert_eq!(
+        (resp.usage.cached_tokens, resp.usage.reasoning_tokens),
+        (20, 3)
+    );
+    assert_eq!(resp.usage.cost_usd, Some(0.0021));
+    assert_eq!(resp.generation_id.as_deref(), Some("gen-123"));
     let (auth, body) = seen.lock().unwrap().clone().unwrap();
     assert_eq!(auth.as_deref(), Some("Bearer sk-secret"));
     assert_eq!(body["model"], "test-model");
@@ -289,4 +299,53 @@ fn temperature_is_sent_as_written_and_provider_errors_are_kept() {
         e.contains("Provider returned error (Z.AI: The temperature parameter is illegal.)"),
         "{e}"
     );
+}
+
+#[tokio::test]
+async fn reported_cost_wins_and_each_call_is_logged_by_day_feature_and_camera() {
+    // The first call reports its cost; the second doesn't, so it is priced
+    // from config (1000 $/Mtok): 0.01 + 0.005.
+    let (mut a, _) = agent(
+        json!([
+            {"tool_calls": [{"name": "add", "arguments": {"a": 2, "b": 3}}],
+             "usage": {"input_tokens": 100, "output_tokens": 10, "cost_usd": 0.002, "cached_tokens": 40}},
+            {"text": "5", "usage": {"input_tokens": 10, "output_tokens": 5}}
+        ]),
+        10.0,
+        6,
+    );
+    // Local days in a fixed UTC+8 zone.
+    a.store = Arc::new(
+        RunStore::in_memory_in(Box::new(|ms| {
+            argus_agent::store::utc_day(ms + 8 * 3_600_000)
+        }))
+        .unwrap(),
+    );
+    let seen = Mutex::new(Vec::new());
+    let mut s = spec(vec![adder(&seen)]);
+    s.kind = "event-summary".into();
+    s.camera = Some("front_door".into());
+    let out = a.run(s).await.unwrap();
+    assert!((out.cost_usd - 0.017).abs() < 1e-9, "{}", out.cost_usd);
+    let today = a.store.day_of(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as i64,
+    );
+    let calls = a.store.top_calls(&today, 10).unwrap();
+    assert_eq!(calls.len(), 2);
+    assert_eq!(calls[0].cost_source, "estimated");
+    assert!((calls[0].cost_usd - 0.015).abs() < 1e-9);
+    assert_eq!(calls[1].cost_source, "reported");
+    assert_eq!(calls[1].cached_tokens, 40);
+    assert_eq!(calls[1].camera.as_deref(), Some("front_door"));
+    assert_eq!(calls[1].feature, "event-summary");
+    let days = a.store.daily(&today, &today).unwrap();
+    assert_eq!((days[0].calls, days[0].input_tokens), (2, 110));
+    let cams = a.store.shares("camera", &today, &today).unwrap();
+    assert_eq!(cams[0].name.as_deref(), Some("front_door"));
+    assert!((a.spend().0 - 0.017).abs() < 1e-9);
+    assert!((a.spent_today() - 0.017).abs() < 1e-9);
+    assert!((a.store.estimated_share(&today).unwrap() - 0.015 / 0.017).abs() < 1e-9);
 }
