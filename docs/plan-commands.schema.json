@@ -315,6 +315,19 @@
             "type"
           ],
           "type": "object"
+        },
+        {
+          "$ref": "#/$defs/SensorPlacement",
+          "properties": {
+            "type": {
+              "const": "sensor",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -390,6 +403,13 @@
           "default": [],
           "items": {
             "$ref": "#/$defs/Room"
+          },
+          "type": "array"
+        },
+        "sensors": {
+          "default": [],
+          "items": {
+            "$ref": "#/$defs/SensorPlacement"
           },
           "type": "array"
         },
@@ -517,6 +537,34 @@
       "required": [
         "id",
         "name",
+        "at"
+      ],
+      "type": "object"
+    },
+    "SensorPlacement": {
+      "description": "A sensor (a Zigbee device) placed on the plan. Which room it is in\nisn't stored: it's whichever room's outline holds `at`\n([`Level::room_at`]), so moving walls never leaves it in the wrong one.",
+      "properties": {
+        "at": {
+          "$ref": "#/$defs/Point"
+        },
+        "device": {
+          "description": "The device's IEEE address (e.g. \"0x00158d0001a2b3c4\"), so renaming\nit doesn't unplace it. One placement per device.",
+          "type": "string"
+        },
+        "id": {
+          "$ref": "#/$defs/Id"
+        },
+        "label": {
+          "description": "A name for the map instead of the device's own.",
+          "type": [
+            "string",
+            "null"
+          ]
+        }
+      },
+      "required": [
+        "id",
+        "device",
         "at"
       ],
       "type": "object"
@@ -1008,7 +1056,48 @@
       "type": "object"
     },
     {
-      "description": "Replaces an entity with new values (same id and type): any field of\na wall, opening, room, dimension or camera, or a node's position.",
+      "description": "Places a sensor (a Zigbee device, by IEEE address) on the plan. Each\ndevice can be placed once.",
+      "properties": {
+        "at": {
+          "$ref": "#/$defs/Point"
+        },
+        "device": {
+          "type": "string"
+        },
+        "id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "label": {
+          "type": [
+            "string",
+            "null"
+          ]
+        },
+        "level": {
+          "$ref": "#/$defs/Id"
+        },
+        "op": {
+          "const": "place_sensor",
+          "type": "string"
+        }
+      },
+      "required": [
+        "op",
+        "level",
+        "device",
+        "at"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Replaces an entity with new values (same id and type): any field of\na wall, opening, room, dimension, camera or sensor, or a node's\nposition.",
       "properties": {
         "entity": {
           "$ref": "#/$defs/Entity"
@@ -1050,7 +1139,7 @@
       "type": "object"
     },
     {
-      "description": "Moves entities by `by`: nodes, walls (their nodes), rooms,\ndimensions and cameras. Openings stay in their walls.",
+      "description": "Moves entities by `by`: nodes, walls (their nodes), rooms,\ndimensions, cameras and sensors. Openings stay in their walls.",
       "properties": {
         "by": {
           "$ref": "#/$defs/Point"

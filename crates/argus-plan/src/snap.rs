@@ -156,6 +156,58 @@ pub fn parse_length(s: &str) -> Option<f64> {
     (v.is_finite() && v > 0.0).then_some(v * k)
 }
 
+/// Where a dropped sensor goes: onto the inside face of a wall when it is
+/// within `radius` mm of one (most sensors stick to a wall), else where it
+/// was dropped. `wall` is the wall it went onto.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SensorSpot {
+    pub at: Point,
+    pub wall: Option<Id>,
+}
+
+/// How far a sensor on a wall sits from the wall's face, mm.
+pub const SENSOR_INSET: f64 = 40.0;
+
+/// Snaps a sensor dropped at `p` (see [`SensorSpot`]). A drop inside a
+/// wall's thickness goes to the face on the side nearer `p`'s side of the
+/// centreline; it never crosses to the far side of a wall.
+pub fn sensor_spot(l: &Level, p: Point, radius: f64) -> SensorSpot {
+    let mut best: Option<(f64, Point, Id)> = None;
+    for w in &l.walls {
+        let Some((a, b)) = l.wall_ends(w) else {
+            continue;
+        };
+        let len = a.dist(b);
+        if len < 1.0 {
+            continue;
+        }
+        let (t, on, d) = project(p, a, b);
+        if !(0.0..=1.0).contains(&t) {
+            continue;
+        }
+        let half = w.thickness / 2.0;
+        let gap = (d - half).max(0.0);
+        if gap > radius {
+            continue;
+        }
+        let u = (b - a).scale(1.0 / len);
+        let n = pt(-u.y, u.x);
+        let side = (p - a).x * n.x + (p - a).y * n.y;
+        let s = if side >= 0.0 { 1.0 } else { -1.0 };
+        let at = on + n.scale(s * (half + SENSOR_INSET));
+        if best.is_none_or(|b| gap < b.0) {
+            best = Some((gap, at, w.id));
+        }
+    }
+    match best {
+        Some((_, at, wall)) => SensorSpot {
+            at,
+            wall: Some(wall),
+        },
+        None => SensorSpot { at: p, wall: None },
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
