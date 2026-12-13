@@ -77,7 +77,8 @@ impl Doc {
                 .chain(l.openings.iter().map(|e| e.id))
                 .chain(l.rooms.iter().map(|e| e.id))
                 .chain(l.dimensions.iter().map(|e| e.id))
-                .chain(l.cameras.iter().map(|e| e.id));
+                .chain(l.cameras.iter().map(|e| e.id))
+                .chain(l.sensors.iter().map(|e| e.id));
             ids.extend(all.filter(|id| !m.plan.uses(*id)));
         }
         ids
@@ -247,6 +248,7 @@ pub fn bounds(l: &Level, with_cones: bool) -> Option<(Point, Point)> {
         }
     }
     pts.extend(l.rooms.iter().map(|r| r.at));
+    pts.extend(l.sensors.iter().map(|s| s.at));
     pts.extend(l.dimensions.iter().flat_map(|d| [d.a, d.b]));
     let first = *pts.first()?;
     Some(pts.iter().fold((first, first), |(lo, hi), p| {
@@ -258,7 +260,8 @@ pub fn bounds(l: &Level, with_cones: bool) -> Option<(Point, Point)> {
 }
 
 /// The entity under world point `p` (within `tol` mm), most specific
-/// first: cameras, nodes, openings, room labels, dimensions, walls.
+/// first: cameras, sensors, nodes, openings, room labels, dimensions,
+/// walls.
 pub fn hit(l: &Level, p: Point, tol: f64) -> Option<Id> {
     if let Some(c) = l
         .cameras
@@ -267,6 +270,14 @@ pub fn hit(l: &Level, p: Point, tol: f64) -> Option<Id> {
         .min_by(|a, b| a.at.dist(p).total_cmp(&b.at.dist(p)))
     {
         return Some(c.id);
+    }
+    if let Some(s) = l
+        .sensors
+        .iter()
+        .filter(|s| s.at.dist(p) <= tol * 1.5)
+        .min_by(|a, b| a.at.dist(p).total_cmp(&b.at.dist(p)))
+    {
+        return Some(s.id);
     }
     if let Some(n) = l.node_near(p, tol) {
         return Some(n.id);
@@ -314,6 +325,7 @@ pub fn in_box(l: &Level, lo: Point, hi: Point) -> Vec<Id> {
         }
     }
     ids.extend(l.cameras.iter().filter(|c| inside(c.at)).map(|c| c.id));
+    ids.extend(l.sensors.iter().filter(|s| inside(s.at)).map(|s| s.id));
     ids.extend(l.rooms.iter().filter(|r| inside(r.at)).map(|r| r.id));
     ids.extend(
         l.dimensions
