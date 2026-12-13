@@ -14,6 +14,17 @@ use crate::gop_index::GopEntry;
 use crate::index::{ChunkRecord, Index};
 use crate::keys;
 
+/// Audio stamped further than this ahead of the newest buffered video
+/// frame is dropped: it would wait that long for a fragment to go in.
+/// Camera audio clocks can come up out of step with the video after a
+/// (re)connect; without this the queue, and the read buffers each audio
+/// frame shares with video, grew until restart (28 GB in 12 hours).
+pub const MAX_AUDIO_LEAD_US: i64 = 10_000_000;
+
+/// The most audio frames buffered for the next fragment (about a minute
+/// at 48 kHz), whatever their times say.
+pub const MAX_AUDIO_FRAMES: usize = 3000;
+
 /// Writes one camera stream to GOP-aligned fMP4 chunks.
 ///
 /// Frames are buffered until the next keyframe arrives, then the whole GOP
@@ -45,6 +56,9 @@ pub struct ChunkWriter {
     next_video_dts: Option<u64>,
     open: Option<OpenChunk>,
     sequence: u32,
+    /// Audio frames dropped since the last fragment that had audio, for
+    /// the log.
+    audio_dropped: u64,
 }
 
 struct ActiveConfig {
@@ -85,6 +99,7 @@ impl ChunkWriter {
             next_video_dts: None,
             open: None,
             sequence: 1,
+            audio_dropped: 0,
         }
     }
 
@@ -117,9 +132,24 @@ impl ChunkWriter {
 
     pub fn on_audio(&mut self, frame: AudioFrame) -> Result<()> {
         // Before the first keyframe there is no fragment to put it in.
-        if self.audio_config.is_some() && !self.gop.is_empty() {
-            self.audio.push_back(frame);
+        let Some(newest) = self.gop.last() else {
+            return Ok(());
+        };
+        if self.audio_config.is_none() {
+            return Ok(());
         }
+        let lead_us = frame.wall_us - newest.wall_us;
+        if lead_us > MAX_AUDIO_LEAD_US || self.audio.len() >= MAX_AUDIO_FRAMES {
+            self.audio_dropped += 1;
+            if self.audio_dropped.is_power_of_two() {
+                warn!(camera = %self.camera, stream = %self.stream,
+                      dropped = self.audio_dropped, lead_ms = lead_us / 1000,
+                      buffered = self.audio.len(),
+                      "audio is out of step with the video; dropping it");
+            }
+            return Ok(());
+        }
+        self.audio.push_back(frame);
         Ok(())
     }
 
@@ -164,6 +194,9 @@ impl ChunkWriter {
             None => self.audio.len(),
         };
         let audio: Vec<AudioFrame> = self.audio.drain(..audio_end).collect();
+        if !audio.is_empty() {
+            self.audio_dropped = 0;
+        }
         let durations = fmp4::durations(&gop, next.map(|(pts, _)| pts));
         let total: u64 = durations.iter().map(|&d| u64::from(d)).sum();
         // Decode time is wall-clock time in 90 kHz ticks since the Unix epoch,
@@ -483,6 +516,35 @@ mod tests {
                 .exists(),
             "no video-only init segment should be written first"
         );
+    }
+
+    #[test]
+    fn audio_far_ahead_of_the_video_is_dropped_not_buffered() {
+        let dir = tempfile::tempdir().unwrap();
+        let index = Arc::new(Mutex::new(Index::open_in_memory().unwrap()));
+        let mut w = ChunkWriter::new(dir.path(), "cam", "main", 60, index);
+        let cfg = VideoConfig::from_avcc(&[1, 0x4d, 0, 0x1f, 0xff, 0xe0, 0], 640, 360).unwrap();
+        w.on_config(&cfg).unwrap();
+        w.on_audio_config(&AudioConfig::from_aac_asc(&[0x14, 0x08]).unwrap())
+            .unwrap();
+        // Five minutes of video whose audio is stamped an hour ahead: none of it
+        // can go in a fragment, and none of it piles up.
+        let hour = 3_600_000_000;
+        for i in 0..3_000 {
+            let f = frame(i, i % 10 == 0);
+            let mut a = audio(i);
+            a.wall_us = f.wall_us + hour;
+            w.on_frame(f).unwrap();
+            w.on_audio(a).unwrap();
+            assert!(w.audio.is_empty());
+        }
+        // Audio in step is kept, but never more than the cap.
+        for i in 3_000..3_000 + MAX_AUDIO_FRAMES as i64 + 10 {
+            let mut a = audio(i);
+            a.wall_us = w.gop.last().unwrap().wall_us;
+            w.on_audio(a).unwrap();
+        }
+        assert_eq!(w.audio.len(), MAX_AUDIO_FRAMES);
     }
 
     #[test]
