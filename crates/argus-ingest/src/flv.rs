@@ -176,7 +176,10 @@ impl FlvParser {
             },
             1 if self.audio_ready => Some(SourceEvent::Audio(RawAudio {
                 pts_90k: self.audio_ts.next_ms(ts_ms) * 90,
-                data: body.slice(2..),
+                // A copy, not a slice: a slice keeps the whole read buffer
+                // it came from (video included) alive for as long as the
+                // audio frame is held.
+                data: Bytes::copy_from_slice(&body[2..]),
             })),
             _ => None,
         }

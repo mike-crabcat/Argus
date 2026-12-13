@@ -28,12 +28,25 @@ pub fn now_us() -> i64 {
         .unwrap_or(0)
 }
 
+/// Audio whose timestamp, on the video's clock, lands further than this
+/// from when it arrived is moved onto its arrival time (see
+/// [`Timestamper`]).
+pub const AUDIO_MAX_DRIFT_US: i64 = 2_000_000;
+
 /// Assigns wall-clock times to raw frames. Audio uses the video's anchor,
-/// since both come from the same camera clock.
+/// since both come from the same camera clock, plus a shift for cameras
+/// whose audio timestamps come up out of step with the video's (seen after
+/// a reconnect: the doorbell's audio then landed so far ahead that none of
+/// it was ever recorded, and the recorder buffered it until Argus ran out
+/// of memory). When audio would land more than [`AUDIO_MAX_DRIFT_US`] from
+/// its arrival, the shift is reset so it lands on its arrival instead.
 #[derive(Default)]
 pub struct Timestamper {
     clock: WallClock,
     audio_rate: Option<u32>,
+    audio_shift_us: i64,
+    /// The last re-sync not yet reported: how far audio moved, µs.
+    audio_resynced: Option<i64>,
 }
 
 impl Timestamper {
@@ -52,7 +65,17 @@ impl Timestamper {
             }
             SourceEvent::Audio(a) => {
                 let wall_us = match self.clock.estimate(a.pts_90k) {
-                    Some(t) => t,
+                    Some(t) => {
+                        let t = t + self.audio_shift_us;
+                        let off = arrival_us - t;
+                        if off.abs() > AUDIO_MAX_DRIFT_US {
+                            self.audio_shift_us += off;
+                            self.audio_resynced = Some(off);
+                            arrival_us
+                        } else {
+                            t
+                        }
+                    }
                     None => self.clock.map(a.pts_90k, arrival_us),
                 };
                 let rate = i64::from(self.audio_rate.unwrap_or(90_000));
@@ -63,6 +86,12 @@ impl Timestamper {
                 })
             }
         }
+    }
+
+    /// How far audio was last moved to line up with the video (µs, positive
+    /// when it had been stamped too early), once per re-sync.
+    pub fn take_audio_resync(&mut self) -> Option<i64> {
+        self.audio_resynced.take()
     }
 }
 
@@ -83,9 +112,17 @@ pub async fn supervise(
         let conn = tokio::spawn(async move { argus_ingest::run(&src, tx).await });
         let mut ts = Timestamper::default();
         let mut got_frames = false;
+        let mut resyncs = 0u64;
         while let Some(ev) = rx.recv().await {
             got_frames |= matches!(ev, SourceEvent::Frame(_));
             out.publish(ts.apply(ev, now_us()));
+            if let Some(off) = ts.take_audio_resync() {
+                resyncs += 1;
+                if resyncs.is_power_of_two() {
+                    warn!(%camera, %stream, moved_ms = off / 1000, resyncs,
+                          "audio timestamps out of step with the video; re-synced audio");
+                }
+            }
         }
         match conn.await {
             Ok(Ok(())) => return, // receiver closed: shutting down
@@ -120,5 +157,65 @@ pub fn record(mut rx: broadcast::Receiver<StreamEvent>, mut writer: ChunkWriter)
         if let Err(e) = res {
             warn!("recording error: {e:#}");
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use argus_ingest::RawAudio;
+    use bytes::Bytes;
+
+    fn video(pts_90k: i64) -> SourceEvent {
+        SourceEvent::Frame(argus_ingest::RawFrame {
+            pts_90k,
+            keyframe: true,
+            data: Bytes::from_static(&[0]),
+        })
+    }
+
+    fn audio(pts_90k: i64) -> SourceEvent {
+        SourceEvent::Audio(RawAudio {
+            pts_90k,
+            data: Bytes::from_static(&[0]),
+        })
+    }
+
+    fn wall(ev: StreamEvent) -> i64 {
+        match ev {
+            StreamEvent::Frame(f) => f.wall_us,
+            StreamEvent::Audio(a) => a.wall_us,
+            _ => panic!("not a frame"),
+        }
+    }
+
+    const T0: i64 = 1_700_000_000_000_000;
+
+    #[test]
+    fn audio_in_step_follows_the_video_clock() {
+        let mut ts = Timestamper::default();
+        assert_eq!(wall(ts.apply(video(0), T0)), T0);
+        // 500 ms of audio pts, arriving 30 ms late: stamped by its pts.
+        assert_eq!(wall(ts.apply(audio(45_000), T0 + 530_000)), T0 + 500_000);
+        assert_eq!(ts.take_audio_resync(), None);
+    }
+
+    #[test]
+    fn audio_far_off_the_video_is_resynced_to_arrival() {
+        let mut ts = Timestamper::default();
+        ts.apply(video(0), T0);
+        // Audio pts an hour ahead of the video's: it lands on its arrival.
+        let hour = 3600 * 90_000;
+        assert_eq!(wall(ts.apply(audio(hour), T0 + 100_000)), T0 + 100_000);
+        assert!(ts.take_audio_resync().is_some());
+        assert_eq!(ts.take_audio_resync(), None);
+        // And stays in step after that, without re-syncing again.
+        assert_eq!(
+            wall(ts.apply(audio(hour + 5760), T0 + 170_000)),
+            T0 + 164_000
+        );
+        assert_eq!(ts.take_audio_resync(), None);
+        // Video is untouched.
+        assert_eq!(wall(ts.apply(video(18_000), T0 + 200_000)), T0 + 200_000);
     }
 }

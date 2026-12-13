@@ -17,6 +17,11 @@ services:
     # gpus: all
     stop_signal: SIGINT
     stop_grace_period: 30s
+    # Argus normally sits around 1-2 GB. If it ever leaks again, Docker
+    # kills and restarts it at this cap instead of the whole machine running
+    # out of memory (it once reached 28 GB).
+    mem_limit: 8g
+    memswap_limit: 8g
     logging:
       driver: json-file
       options:
