@@ -130,10 +130,35 @@ pub struct ChatRequest {
     pub temperature: Option<f32>,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Usage {
     pub input_tokens: u64,
     pub output_tokens: u64,
+    /// Input tokens read from the provider's prompt cache (part of
+    /// `input_tokens`).
+    #[serde(default)]
+    pub cached_tokens: u64,
+    /// Output tokens spent thinking (part of `output_tokens`).
+    #[serde(default)]
+    pub reasoning_tokens: u64,
+    /// What the provider says the call cost, in USD (OpenRouter reports
+    /// it on every answer). None: work it out from configured prices.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+}
+
+impl Usage {
+    /// Adds another call's tokens (and reported cost) to these.
+    pub fn add(&mut self, o: &Usage) {
+        self.input_tokens += o.input_tokens;
+        self.output_tokens += o.output_tokens;
+        self.cached_tokens += o.cached_tokens;
+        self.reasoning_tokens += o.reasoning_tokens;
+        self.cost_usd = match (self.cost_usd, o.cost_usd) {
+            (None, None) => None,
+            (a, b) => Some(a.unwrap_or(0.0) + b.unwrap_or(0.0)),
+        };
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -141,6 +166,8 @@ pub struct ChatResponse {
     /// The assistant's message (text and/or tool calls).
     pub message: Message,
     pub usage: Usage,
+    /// The provider's id for this answer (OpenRouter's generation id).
+    pub generation_id: Option<String>,
 }
 
 #[derive(Debug, thiserror::Error)]

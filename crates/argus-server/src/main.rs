@@ -452,10 +452,13 @@ async fn run(cfg: Config) -> Result<()> {
             }),
             devices: Some(devices),
             plan: plan_store.clone(),
-            agent: cfg
-                .agent
-                .as_ref()
-                .map(|a| Arc::new(argus_server::agent::AgentHandle::new(a, &cfg.storage.root))),
+            agent: cfg.agent.as_ref().map(|a| {
+                Arc::new(argus_server::agent::AgentHandle::new(
+                    a,
+                    &cfg.storage.root,
+                    tz,
+                ))
+            }),
             alerts: Some(alerts.clone()),
             snapshots: Some(Arc::new(snapshots.clone())),
             zigbee: zigbee.clone(),
@@ -516,6 +519,15 @@ async fn run(cfg: Config) -> Result<()> {
         );
         engine.contexts = contexts;
         background.push(tokio::spawn(engine.run()));
+        // Spend notices, if a model is set up.
+        if let Some(h) = &state.agent
+            && h.agent.is_ok()
+        {
+            background.push(tokio::spawn(argus_server::spend::watch(
+                h.clone(),
+                alerts.notifier.clone(),
+            )));
+        }
         if alerts.brief_enabled {
             info!(at = %alerts.brief_time, timezone = %tz.name(), "daily brief");
             background.push(tokio::spawn(argus_server::brief::schedule(

@@ -99,6 +99,7 @@ impl ModelProvider for MockProvider {
                     tool_call_id: None,
                 },
                 usage: turn.usage,
+                generation_id: None,
             })
         })
     }

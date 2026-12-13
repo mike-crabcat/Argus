@@ -36,6 +36,8 @@
 //!   alert rules and the daily brief (see [`crate::alerts_api`]).
 //! * `GET /api/agent/status`: whether a model is set up; spending for the
 //!   main token.
+//! * `GET /api/agent/spend?days=30&day=YYYY-MM-DD`: model spend per local
+//!   day, by feature and camera (main token only; see [`crate::spend`]).
 //! * `/api/zigbee/...`: Argus's Zigbee network (see [`crate::zigbee`]).
 //! * `/api/sensors/...`: sensor readings and history (see [`crate::sensors`]).
 //! * Anything else: static files from `[http] web_root` (the browser app),
@@ -193,6 +195,7 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/plan/assets/{id}", get(crate::plan::get_asset))
         .route("/api/agent/status", get(crate::agent::status))
+        .route("/api/agent/spend", get(crate::spend::get_spend))
         .route("/api/push/key", get(crate::alerts_api::push_key))
         .route(
             "/api/push/subscribe",

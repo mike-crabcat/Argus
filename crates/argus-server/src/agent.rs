@@ -2,7 +2,9 @@
 //! (`agent.sqlite` in the storage root) and `/api/agent/status`.
 
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+
+use chrono::TimeZone;
 
 use argus_agent::config::AgentConfig;
 use argus_agent::runner::Agent;
@@ -18,6 +20,20 @@ pub struct AgentHandle {
     pub agent: Result<Agent, String>,
     pub provider: String,
     pub model: String,
+    /// The configured timezone: spend days and months are local.
+    pub tz: chrono_tz::Tz,
+    /// What OpenRouter last said this key spent, if checked.
+    pub openrouter: Mutex<Option<crate::spend::KeyUsage>>,
+}
+
+/// A local-day function for the run log, in `tz`.
+pub fn local_day(tz: chrono_tz::Tz) -> argus_agent::store::LocalDay {
+    Box::new(move |ms| {
+        tz.timestamp_millis_opt(ms)
+            .single()
+            .map(|t| t.format("%Y-%m-%d").to_string())
+            .unwrap_or_else(|| argus_agent::store::utc_day(ms))
+    })
 }
 
 /// Shown wherever agent features are offered but no model is set up.
@@ -27,10 +43,10 @@ pub const SET_UP: &str =
 impl AgentHandle {
     /// Builds the agent from config. A bad setup (missing key file...)
     /// doesn't stop Argus; it is reported by the status endpoint.
-    pub fn new(cfg: &AgentConfig, root: &Path) -> Self {
+    pub fn new(cfg: &AgentConfig, root: &Path, tz: chrono_tz::Tz) -> Self {
         let agent = (|| {
             let provider = cfg.provider().map_err(|e| e.to_string())?;
-            let store = RunStore::open(&root.join("agent.sqlite"))
+            let store = RunStore::open_in(&root.join("agent.sqlite"), local_day(tz))
                 .map_err(|e| format!("agent log: {e}"))?;
             Ok(Agent {
                 provider,
@@ -45,6 +61,8 @@ impl AgentHandle {
             agent,
             provider: cfg.provider.clone(),
             model: cfg.model.clone(),
+            tz,
+            openrouter: Mutex::new(None),
         }
     }
 }
@@ -67,14 +85,12 @@ pub async fn status(
         Err(e) => v["message"] = format!("The [agent] section has a problem: {e}").into(),
         Ok(a) if role == Role::Admin => {
             let (spent, cap) = a.spend();
-            let month = argus_agent::store::month_start_ms(
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .map_or(0, |d| d.as_millis() as i64),
-            );
+            let month = argus_agent::store::month_of(&a.store.day_of(crate::spend::now_ms()));
             v["month_spend_usd"] = spent.into();
             v["monthly_cap_usd"] = cap.into();
-            v["runs_this_month"] = a.store.runs_since(month).unwrap_or(0).into();
+            v["runs_this_month"] = a.store.runs_from_day(&month).unwrap_or(0).into();
+            v["today_spend_usd"] = a.spent_today().into();
+            v["daily_budget_usd"] = a.cfg.daily_budget_usd.into();
         }
         Ok(_) => {}
     }

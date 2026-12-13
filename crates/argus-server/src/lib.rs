@@ -17,6 +17,7 @@ pub mod replay;
 pub mod s3;
 pub mod search;
 pub mod sensors;
+pub mod spend;
 pub mod stills;
 pub mod summaries;
 pub mod timearg;

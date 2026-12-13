@@ -46,6 +46,8 @@ fn handle(script: Value, cap: f64) -> (Arc<AgentHandle>, Arc<MockProvider>) {
         }),
         provider: "mock".into(),
         model: "mock".into(),
+        tz: chrono_tz::Australia::Perth,
+        openrouter: Default::default(),
     };
     (Arc::new(h), mock)
 }

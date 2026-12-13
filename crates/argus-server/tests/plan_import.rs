@@ -61,6 +61,8 @@ async fn server(cap: Option<f64>) -> Server {
             }),
             provider: "mock".into(),
             model: "mock".into(),
+            tz: chrono_tz::Australia::Perth,
+            openrouter: Default::default(),
         })
     });
     let state = AppState {

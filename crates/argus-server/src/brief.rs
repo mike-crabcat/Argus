@@ -183,6 +183,7 @@ pub async fn write(
     let out = agent
         .run(RunSpec {
             kind: "daily-brief".into(),
+            camera: None,
             system:
                 "You write a home's daily security brief from its camera events. Short, calm and \
                      factual. Call submit_brief once."
@@ -216,7 +217,10 @@ pub async fn run_once(
         .agent
         .as_ref()
         .map_err(|_| AgentError::NotConfigured)?;
-    let b = write(a, index, tz, now_ms).await?;
+    let mut b = write(a, index, tz, now_ms).await?;
+    if let Some(line) = crate::spend::yesterday_line(a, now_ms) {
+        b.text = format!("{}\n\n{line}", b.text);
+    }
     store
         .add(b.clone())
         .map_err(|e| AgentError::Other(e.to_string()))?;

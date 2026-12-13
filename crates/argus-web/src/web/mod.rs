@@ -7,6 +7,7 @@ mod plan;
 mod replay;
 mod search;
 mod signin;
+mod spend;
 mod theme;
 mod tile;
 mod zigbee;

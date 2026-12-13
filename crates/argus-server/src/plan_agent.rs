@@ -227,6 +227,7 @@ async fn draft(
     let out = agent
         .run(RunSpec {
             kind: kind.into(),
+            camera: None,
             system,
             user,
             tools: vec![tool],

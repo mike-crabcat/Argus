@@ -168,7 +168,15 @@ pub fn parse_response(v: &Value) -> Result<ChatResponse, AgentError> {
         usage: Usage {
             input_tokens: u["prompt_tokens"].as_u64().unwrap_or(0),
             output_tokens: u["completion_tokens"].as_u64().unwrap_or(0),
+            cached_tokens: u["prompt_tokens_details"]["cached_tokens"]
+                .as_u64()
+                .unwrap_or(0),
+            reasoning_tokens: u["completion_tokens_details"]["reasoning_tokens"]
+                .as_u64()
+                .unwrap_or(0),
+            cost_usd: u["cost"].as_f64().filter(|c| c.is_finite() && *c >= 0.0),
         },
+        generation_id: v["id"].as_str().map(String::from),
     })
 }
 

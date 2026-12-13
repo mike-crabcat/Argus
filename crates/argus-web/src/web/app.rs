@@ -16,6 +16,7 @@ use super::plan::{MapAction, PlanView};
 use super::replay::Replay;
 use super::search::{Search, SearchAction};
 use super::signin::CodeSignIn;
+use super::spend::Spend;
 use super::theme::{self, ACCENT, ALERT, BG, LINE, SURFACE, TEXT, TEXT_2, TEXT_3};
 use super::tile::{Status, Tile};
 use super::zigbee::Zigbee;
@@ -91,6 +92,11 @@ pub struct App {
     phones_loaded: bool,
     /// Argus's Zigbee network: pairing and devices (admin only).
     zigbee: Zigbee,
+    /// What the model costs, per day (admin only).
+    spend: Spend,
+    /// Opened from a spend notification: show the Spend panel once
+    /// signed in.
+    open_spend: bool,
     /// Signed out: the code another device approves to sign this one in.
     code_signin: CodeSignIn,
 }
@@ -109,8 +115,9 @@ impl App {
             }
             None => stored_token(),
         };
-        // Notification links: ?t=MS&camera=NAME (replay) or ?brief=1.
-        let (open_at, show_brief) = link_params();
+        // Notification links: ?t=MS&camera=NAME (replay), ?brief=1 or
+        // ?spend=1.
+        let (open_at, show_brief, open_spend) = link_params();
         let cameras = Rc::new(RefCell::new(Cameras::Loading));
         fetch_cameras(&cameras, token.clone(), &cc.egui_ctx);
         let backend = cc
@@ -144,6 +151,8 @@ impl App {
             phones: Phones::default(),
             phones_loaded: false,
             zigbee: Zigbee::default(),
+            spend: Spend::default(),
+            open_spend,
             code_signin: CodeSignIn::default(),
         }
     }
@@ -215,6 +224,7 @@ impl App {
         self.focus = None;
         self.phones.forget();
         self.zigbee.forget();
+        self.spend.forget();
         self.map = None;
         self.phones_loaded = false;
         *self.cameras.borrow_mut() = Cameras::NeedToken(None);
@@ -510,6 +520,7 @@ impl App {
                 "buttons": super::phones::buttons(),
             },
             "zigbee": self.zigbee.stats(),
+            "spend": self.spend.stats(),
         })
         .to_string();
         if let Some(w) = web_sys::window() {
@@ -694,6 +705,30 @@ impl App {
             );
             left = sr.left();
         }
+        // Spend (admin only, with a model): today's cost; opens the panel.
+        if self.phones.is_admin() && self.spend.available() && loaded {
+            let today = self.spend.today();
+            let w = super::spend::pill_width(ui, today);
+            if left - w - 8.0 > title.right() + 8.0 {
+                let sr = pill(left - 8.0, w);
+                self.bar_buttons.push((
+                    "spend".into(),
+                    [sr.min.x, sr.min.y, sr.width(), sr.height()],
+                ));
+                let open = self.spend.is_open();
+                if super::spend::bar_pill(ui, sr, id.with("spend"), open, today) {
+                    if open {
+                        self.spend.close();
+                    } else {
+                        self.search.open = false;
+                        self.alerts.open = false;
+                        self.zigbee.close();
+                        self.spend.show(self.token.clone(), ui.ctx());
+                    }
+                }
+                left = sr.left();
+            }
+        }
         // Alerts: notifications, rules and the daily brief.
         if loaded {
             let ar = pill(left - 8.0, 60.0);
@@ -708,6 +743,7 @@ impl App {
                 } else {
                     self.search.open = false;
                     self.zigbee.close();
+                    self.spend.close();
                     self.alerts.show(self.token.clone(), ui.ctx());
                 }
             }
@@ -787,6 +823,7 @@ impl App {
                 } else {
                     self.search.open = false;
                     self.alerts.open = false;
+                    self.spend.close();
                     self.zigbee.show(self.token.clone(), ui.ctx());
                 }
             }
@@ -1171,26 +1208,27 @@ fn fetch_cameras(cameras: &Rc<RefCell<Cameras>>, token: Option<String>, ctx: &eg
     });
 }
 
-/// `?t=MS&camera=NAME` (replay an event) and `?brief=1` from a
-/// notification's link; taken out of the address bar.
-fn link_params() -> (Option<(f64, String)>, bool) {
+/// `?t=MS&camera=NAME` (replay an event), `?brief=1` and `?spend=1` from
+/// a notification's link; taken out of the address bar.
+fn link_params() -> (Option<(f64, String)>, bool, bool) {
     let Some(w) = web_sys::window() else {
-        return (None, false);
+        return (None, false, false);
     };
     let Ok(search) = w.location().search() else {
-        return (None, false);
+        return (None, false, false);
     };
     let Ok(q) = web_sys::UrlSearchParams::new_with_str(&search) else {
-        return (None, false);
+        return (None, false, false);
     };
     let at = q
         .get("t")
         .and_then(|t| t.parse::<f64>().ok())
         .zip(q.get("camera"));
     let brief = q.get("brief").is_some();
-    if at.is_some() || brief {
+    let spend = q.get("spend").is_some();
+    if at.is_some() || brief || spend {
         let mut rest = search.clone();
-        for k in ["t", "camera", "brief"] {
+        for k in ["t", "camera", "brief", "spend"] {
             rest = crate::without_param(&rest, k);
         }
         if let (Ok(h), Ok(path)) = (w.history(), w.location().pathname()) {
@@ -1201,7 +1239,7 @@ fn link_params() -> (Option<(f64, String)>, bool) {
             );
         }
     }
-    (at, brief)
+    (at, brief, spend)
 }
 
 /// ("HH:MM:SS", "YYYY-MM-DD") in the viewer's local time zone.
@@ -1252,6 +1290,11 @@ impl eframe::App for App {
             self.phones_loaded = true;
             self.phones.load(self.token.clone(), ctx);
             self.zigbee.probe(self.token.clone(), ctx);
+            self.spend.probe(self.token.clone(), ctx);
+        }
+        if self.open_spend && self.spend.available() {
+            self.open_spend = false;
+            self.spend.show(self.token.clone(), ctx);
         }
 
         egui::Panel::top("bar")
@@ -1415,6 +1458,23 @@ impl eframe::App for App {
                     .show(ctx, |ui| {
                         ui.set_min_size(panel.size());
                         self.zigbee.ui(ui, panel, token);
+                    });
+            }
+        }
+        if self.spend.is_open() {
+            if self.search.open || self.alerts.open || self.zigbee.is_open() {
+                self.spend.close();
+            } else {
+                let c = ctx.content_rect();
+                let w = c.width().min(super::spend::WIDTH);
+                let panel = Rect::from_min_max(pos2(c.right() - w, c.top() + 44.0), c.max);
+                let token = self.token.clone();
+                egui::Area::new(egui::Id::unique("argus-spend"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(panel.min)
+                    .show(ctx, |ui| {
+                        ui.set_min_size(panel.size());
+                        self.spend.ui(ui, panel, token);
                     });
             }
         }

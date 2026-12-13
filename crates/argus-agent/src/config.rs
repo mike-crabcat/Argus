@@ -7,8 +7,9 @@
 //! model = "some/model"
 //! api_key_file = "/home/me/.config/argus/agent-key"   # the key alone, chmod 600
 //! monthly_cap_usd = 10
-//! price_input_per_mtok = 0.5          # USD per million input tokens
-//! price_output_per_mtok = 1.5
+//! daily_budget_usd = 0.5              # push a warning above this; 0 = off
+//! price_input_per_mtok = 0.5          # USD per million input tokens, used
+//! price_output_per_mtok = 1.5         # only when the provider reports no cost
 //! ```
 //!
 //! Without the section, agent features say a model needs setting up.
@@ -42,7 +43,15 @@ pub struct AgentConfig {
     /// No more model calls once this month's spending reaches this.
     #[serde(default = "default_cap")]
     pub monthly_cap_usd: f64,
-    /// Prices, for spend tracking: USD per million tokens.
+    /// A day's spend above this sends one warning (it never stops calls).
+    /// 0: no daily warning.
+    #[serde(default = "default_daily_budget")]
+    pub daily_budget_usd: f64,
+    /// Warn once a month when spend reaches this share of the cap.
+    #[serde(default = "default_cap_warning")]
+    pub cap_warning_percent: f64,
+    /// Prices, for spend tracking when the provider doesn't report what a
+    /// call cost (OpenRouter does): USD per million tokens.
     #[serde(default)]
     pub price_input_per_mtok: f64,
     #[serde(default)]
@@ -71,6 +80,12 @@ fn default_timeout() -> u64 {
 }
 fn default_cap() -> f64 {
     10.0
+}
+fn default_daily_budget() -> f64 {
+    0.5
+}
+fn default_cap_warning() -> f64 {
+    80.0
 }
 fn default_steps() -> usize {
     6
@@ -102,7 +117,8 @@ pub fn cost(cfg: &AgentConfig, input: u64, output: u64) -> f64 {
     (input as f64 * cfg.price_input_per_mtok + output as f64 * cfg.price_output_per_mtok) / 1e6
 }
 
-fn read_key(path: &Path) -> Result<String, AgentError> {
+/// Reads an API key file (the key alone).
+pub fn read_key(path: &Path) -> Result<String, AgentError> {
     let key = std::fs::read_to_string(path)
         .map_err(|e| AgentError::Other(format!("reading api_key_file {}: {e}", path.display())))?;
     let key = key.trim().to_owned();
