@@ -9,6 +9,7 @@
 //! The browser-only parts are compiled for `wasm32` only; the layout and
 //! statistics helpers below are plain Rust and tested natively.
 
+pub mod garage;
 pub mod layout;
 pub mod plandoc;
 pub mod sensormap;

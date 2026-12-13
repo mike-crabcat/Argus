@@ -5,6 +5,7 @@ pub mod brief;
 pub mod config;
 pub mod detect;
 pub mod devices;
+pub mod garage;
 pub mod http;
 pub mod live;
 pub mod mqtt;

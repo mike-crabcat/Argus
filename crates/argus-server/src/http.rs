@@ -40,6 +40,8 @@
 //!   day, by feature and camera (main token only; see [`crate::spend`]).
 //! * `/api/zigbee/...`: Argus's Zigbee network (see [`crate::zigbee`]).
 //! * `/api/sensors/...`: sensor readings and history (see [`crate::sensors`]).
+//! * `/api/garage/...`: the garage door: state, open, close, stop (any
+//!   token; see [`crate::garage`]).
 //! * Anything else: static files from `[http] web_root` (the browser app),
 //!   if configured. These need no token; the API does.
 //!
@@ -105,6 +107,8 @@ pub struct AppState {
     pub zigbee: Option<Arc<crate::zigbee::Zigbee>>,
     /// Sensor readings and history (with Zigbee).
     pub sensors: Option<Arc<crate::sensors::Sensors>>,
+    /// The garage door. None: `GET /api/garage` says it isn't configured.
+    pub garage: Option<Arc<crate::garage::Garage>>,
 }
 
 /// Who made a request, set by the auth middleware.
@@ -234,6 +238,28 @@ pub fn router(state: AppState) -> Router {
             "/api/sensors/{ieee}/history",
             get(crate::sensors::http::history),
         )
+        .route("/api/garage", get(crate::garage::http::status))
+        .route(
+            "/api/garage/open",
+            axum::routing::post(crate::garage::http::open),
+        )
+        .route(
+            "/api/garage/close",
+            axum::routing::post(crate::garage::http::close),
+        )
+        .route(
+            "/api/garage/stop",
+            axum::routing::post(crate::garage::http::stop),
+        )
+        .route(
+            "/api/garage/cancel",
+            axum::routing::post(crate::garage::http::cancel),
+        )
+        .route(
+            "/api/garage/snooze",
+            axum::routing::post(crate::garage::http::snooze).delete(crate::garage::http::unsnooze),
+        )
+        .route("/api/garage/stills/{id}", get(crate::garage::http::still))
         .route("/api/zigbee", get(crate::zigbee::http::status))
         .route(
             "/api/zigbee/permit_join",

@@ -2,6 +2,7 @@
 
 mod alerts;
 mod app;
+mod garage;
 mod phones;
 mod plan;
 mod replay;
