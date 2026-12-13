@@ -23,6 +23,9 @@ WORKDIR /src
 COPY . .
 ARG ARGUS_GIT_SHA=unknown
 ENV ARGUS_GIT_SHA=${ARGUS_GIT_SHA}
+# Unix seconds; the app shows it so you can tell when an update landed.
+ARG ARGUS_BUILD_TIME=
+ENV ARGUS_BUILD_TIME=${ARGUS_BUILD_TIME}
 # With CUDA, ONNX Runtime's CUDA provider libraries (downloaded by the ort
 # crate at build time) go next to the binary, where it looks for them.
 RUN --mount=type=cache,target=/usr/local/cargo/registry \

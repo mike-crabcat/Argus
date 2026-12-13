@@ -535,13 +535,30 @@ impl App {
         let title = if narrow {
             Rect::from_min_size(pos2(bar.left() + 8.0, cy), vec2(0.0, 0.0))
         } else {
-            p.text(
+            let name = p.text(
                 pos2(bar.left() + 16.0, cy),
                 Align2::LEFT_CENTER,
                 "Argus",
                 theme::semibold(17.0),
                 TEXT,
-            )
+            );
+            // The build, so you can tell when an update has landed.
+            match self.phones.build_label() {
+                Some((label, tip)) => {
+                    let tag = p.text(
+                        pos2(name.right() + 10.0, cy + 1.0),
+                        Align2::LEFT_CENTER,
+                        label,
+                        theme::mono(11.0),
+                        TEXT_3,
+                    );
+                    let both = name.union(tag);
+                    ui.interact(both, ui.scope_id().with("build"), Sense::hover())
+                        .on_hover_text(tip);
+                    both
+                }
+                None => name,
+            }
         };
 
         // Right side, right to left: Live | Replay switch, Stats, backend.

@@ -101,6 +101,11 @@ impl Phones {
         self.state.borrow().pairing.is_some()
     }
 
+    /// The server's build, for the top bar: (label, tooltip).
+    pub fn build_label(&self) -> Option<(String, String)> {
+        self.state.borrow().info.as_ref()?.build_label()
+    }
+
     pub fn role(&self) -> Option<String> {
         self.state.borrow().info.as_ref().map(|i| i.role.clone())
     }

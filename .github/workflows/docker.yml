@@ -39,6 +39,7 @@ jobs:
         run: |
           head=$(git ls-remote origin refs/heads/main | cut -f1)
           echo "short=${BUILD_SHA::7}" >> "$GITHUB_OUTPUT"
+          echo "time=$(date +%s)" >> "$GITHUB_OUTPUT"
           if [ "$head" = "$BUILD_SHA" ]; then
             echo "latest=true" >> "$GITHUB_OUTPUT"
           else
@@ -66,6 +67,8 @@ jobs:
           push: true
           tags: ${{ steps.meta.outputs.tags }}
           labels: ${{ steps.meta.outputs.labels }}
-          build-args: ARGUS_GIT_SHA=${{ env.BUILD_SHA }}
+          build-args: |
+            ARGUS_GIT_SHA=${{ env.BUILD_SHA }}
+            ARGUS_BUILD_TIME=${{ steps.head.outputs.time }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
