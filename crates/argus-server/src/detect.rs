@@ -579,13 +579,34 @@ fn add_feet(
     }
 }
 
+/// The model's latest result for each camera, for checks that need to
+/// know what a camera sees right now (the garage doorway).
+#[derive(Default)]
+pub struct Latest {
+    by_camera: Mutex<HashMap<Arc<str>, Found>>,
+}
+
+impl Latest {
+    pub fn put(&self, f: &Found) {
+        self.by_camera
+            .lock()
+            .unwrap()
+            .insert(f.camera.clone(), f.clone());
+    }
+
+    pub fn get(&self, camera: &str) -> Option<Found> {
+        self.by_camera.lock().unwrap().get(camera).cloned()
+    }
+}
+
 /// Starts a decoding thread for each stream and, with a model, the thread
-/// that runs it, feeding `tracking`.
+/// that runs it, feeding `tracking` (and `latest`).
 pub fn spawn(
     streams: Vec<Arc<LiveStream>>,
     fps: f64,
     model: Option<ModelSpec>,
     mut tracking: Tracking,
+    latest: Arc<Latest>,
 ) {
     let keep_pictures = model.as_ref().is_some_and(|m| m.pose.is_some());
     let tx = model.map(|spec| {
@@ -625,7 +646,10 @@ pub fn spawn(
                         }
                         Ok(found)
                     },
-                    |f| tracking.feed(&f),
+                    |f| {
+                        latest.put(&f);
+                        tracking.feed(&f)
+                    },
                 );
             });
         if let Err(e) = r {

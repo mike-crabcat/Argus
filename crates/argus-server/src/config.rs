@@ -26,6 +26,9 @@ pub struct Config {
     pub zigbee: Option<crate::zigbee::ZigbeeConfig>,
     /// How sensor readings are judged and kept (with `[zigbee]`).
     pub sensors: Option<crate::sensors::SensorsConfig>,
+    /// The garage door: a Zigbee switch and contact sensor (with
+    /// `[zigbee]`). Off without this section.
+    pub garage: Option<crate::garage::GarageConfig>,
 }
 
 /// `[detect]`.
@@ -562,6 +565,17 @@ impl Config {
         if let Some(s) = &cfg.sensors {
             s.validate()?;
         }
+        if let Some(g) = &cfg.garage {
+            if cfg.zigbee.is_none() {
+                bail!("[garage] needs [zigbee]");
+            }
+            g.validate()?;
+            if let Some(cam) = &g.camera
+                && !cfg.cameras.iter().any(|c| &c.name == cam)
+            {
+                bail!("[garage] camera {cam:?} isn't a configured camera");
+            }
+        }
         if let Some(s3) = &cfg.s3 {
             if s3.access_key_id.is_some() != s3.secret_access_key.is_some() {
                 bail!("[s3] needs both access_key_id and secret_access_key, or neither");
@@ -621,6 +635,40 @@ mod tests {
         .unwrap();
         assert_eq!(cfg.storage.chunk_seconds, 60);
         assert!(cfg.cameras.iter().any(|c| c.streams.contains_key("sub")));
+    }
+
+    #[test]
+    fn garage_needs_zigbee_and_a_real_camera() {
+        let base = r#"
+            [storage]
+            root = "/tmp"
+            [[camera]]
+            name = "garage"
+            streams = { main = "http://a" }
+        "#;
+        let garage = r#"
+            [garage]
+            switch = "Garage relay"
+            sensor = "Garage contact"
+            camera = "garage"
+            auto_close_at = "22:00"
+        "#;
+        let zigbee = "[zigbee]\n";
+        let err = Config::parse(&format!("{base}{garage}")).unwrap_err();
+        assert!(format!("{err:#}").contains("needs [zigbee]"), "{err:#}");
+        let cfg = Config::parse(&format!("{base}{zigbee}{garage}")).unwrap();
+        let g = cfg.garage.unwrap();
+        assert_eq!(g.travel_seconds, 15);
+        assert_eq!(g.auto_close_at.as_deref(), Some("22:00"));
+        let err = Config::parse(&format!(
+            "{base}{zigbee}{}",
+            garage.replace("\"garage\"", "\"shed\"")
+        ))
+        .unwrap_err();
+        assert!(
+            format!("{err:#}").contains("isn't a configured camera"),
+            "{err:#}"
+        );
     }
 
     #[test]

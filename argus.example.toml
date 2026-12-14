@@ -171,3 +171,25 @@ summarize = true                     # let the agent summarise this camera's eve
 # cold_below = 19.0    # the map tints rooms outside 19-25 °C
 # warm_above = 25.0
 # hot_above = 30.0
+
+# Optional: the garage door (with [zigbee]). A Zigbee switch that pulses the
+# opener and a Zigbee contact sensor on the door. Every signed-in phone can
+# open and close it from the Garage pill. A close only happens once the
+# garage camera's detections show an empty doorway ([detect] must run on
+# that camera), and Argus stops the door if someone walks in. See
+# docs/garage.md.
+# [garage]
+# switch = "Garage relay"          # IEEE address or Zigbee name
+# sensor = "Garage door contact"   # IEEE address or Zigbee name
+# camera = "garage"                # watches the doorway; no camera, no closing
+# travel_seconds = 15              # how long the door takes to open or close
+# pulse_ms = 600                   # on, then off this much later
+# switch_property = "state"       # with on = "ON", off = "OFF", send_off = true
+# sensor_property = "contact"     # with closed_value = true
+# doorway = [0.0, 0.0, 1.0, 1.0]   # the doorway zone: left, top, right, bottom (0-1)
+# block = ["person", "animal"]     # what in the zone stops a close
+# clear_seconds = 3                # the zone must be empty this long
+# left_open_minutes = 15           # notify (then every repeat_minutes = 30)
+# night = "22:00-06:00"            # wall button or remote opening it notifies
+# auto_close_at = "22:00"          # close if still open (warns 2 min before)
+# auto_close_empty_minutes = 30    # close after this long open with no one seen

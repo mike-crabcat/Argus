@@ -330,7 +330,10 @@ async fn run(cfg: Config) -> Result<()> {
         }
     }
     let mut detect_events = std::collections::HashSet::new();
+    let latest_finds = Arc::new(argus_server::detect::Latest::default());
+    let mut detecting = false;
     if let Some(d) = &cfg.detect {
+        detecting = d.model.is_some();
         let mut tracking = argus_server::detect::Tracking::new(index.clone(), plan_store.clone());
         for c in &cfg.cameras {
             if d.cameras.is_empty() || d.cameras.contains(&c.name) {
@@ -363,7 +366,7 @@ async fn run(cfg: Config) -> Result<()> {
             None => None,
         };
         argus_server::detect::set_report_every(d.log_seconds);
-        argus_server::detect::spawn(streams, d.fps, model, tracking);
+        argus_server::detect::spawn(streams, d.fps, model, tracking, latest_finds.clone());
     }
 
     let mut background = Vec::new();
@@ -438,6 +441,24 @@ async fn run(cfg: Config) -> Result<()> {
             brief_time: acfg.brief_time.clone(),
             brief_enabled: acfg.brief,
         });
+        // The garage door, with the camera that watches its doorway.
+        let garage = match (&cfg.garage, &zigbee) {
+            (Some(gc), Some(z)) => {
+                let stills = gc.camera.as_ref().and_then(|c| snapshots.get(c).cloned());
+                let g = argus_server::garage::Garage::open(
+                    gc.clone(),
+                    z.clone(),
+                    detecting.then(|| latest_finds.clone()),
+                    Some(alerts.notifier.clone()),
+                    stills,
+                    tz,
+                    &cfg.storage.root,
+                )?;
+                background.push(g.spawn());
+                Some(g)
+            }
+            _ => None,
+        };
         let state = http::AppState {
             live: live.clone(),
             token: h.token.as_deref().map(Arc::from),
@@ -463,6 +484,7 @@ async fn run(cfg: Config) -> Result<()> {
             snapshots: Some(Arc::new(snapshots.clone())),
             zigbee: zigbee.clone(),
             sensors: sensors.clone(),
+            garage,
             public_url: h
                 .public_url
                 .as_deref()

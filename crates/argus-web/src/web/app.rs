@@ -11,6 +11,7 @@ use eframe::egui::{
 use eframe::egui_wgpu::RenderState;
 
 use super::alerts::{AlertAction, Alerts};
+use super::garage::Garage;
 use super::phones::Phones;
 use super::plan::{MapAction, PlanView};
 use super::replay::Replay;
@@ -97,6 +98,12 @@ pub struct App {
     /// Opened from a spend notification: show the Spend panel once
     /// signed in.
     open_spend: bool,
+    /// The garage door (any signed-in device), and its camera while the
+    /// panel is open.
+    garage: Garage,
+    garage_tile: Option<Tile>,
+    /// Opened from a garage notification: show the panel once signed in.
+    open_garage: bool,
     /// Signed out: the code another device approves to sign this one in.
     code_signin: CodeSignIn,
 }
@@ -117,7 +124,7 @@ impl App {
         };
         // Notification links: ?t=MS&camera=NAME (replay), ?brief=1 or
         // ?spend=1.
-        let (open_at, show_brief, open_spend) = link_params();
+        let (open_at, show_brief, open_spend, open_garage) = link_params();
         let cameras = Rc::new(RefCell::new(Cameras::Loading));
         fetch_cameras(&cameras, token.clone(), &cc.egui_ctx);
         let backend = cc
@@ -153,6 +160,9 @@ impl App {
             zigbee: Zigbee::default(),
             spend: Spend::default(),
             open_spend,
+            garage: Garage::default(),
+            garage_tile: None,
+            open_garage,
             code_signin: CodeSignIn::default(),
         }
     }
@@ -225,6 +235,10 @@ impl App {
         self.phones.forget();
         self.zigbee.forget();
         self.spend.forget();
+        self.garage.forget();
+        if let Some(mut t) = self.garage_tile.take() {
+            t.release(rs);
+        }
         self.map = None;
         self.phones_loaded = false;
         *self.cameras.borrow_mut() = Cameras::NeedToken(None);
@@ -521,6 +535,7 @@ impl App {
             },
             "zigbee": self.zigbee.stats(),
             "spend": self.spend.stats(),
+            "garage": self.garage.stats(),
         })
         .to_string();
         if let Some(w) = web_sys::window() {
@@ -680,6 +695,7 @@ impl App {
             ));
             let resp = ui.interact(sr, id.with("search"), Sense::click());
             if resp.clicked() {
+                self.garage.close();
                 self.search.show();
             }
             p.rect_filled(sr, CornerRadius::same(theme::PILL_RADIUS), SURFACE);
@@ -705,6 +721,30 @@ impl App {
             );
             left = sr.left();
         }
+        // Garage (any device, when a door is set up): its state; opens the
+        // panel. Compact (just the door) on phones.
+        if loaded && let Some(state) = self.garage.pill() {
+            let compact = narrow;
+            let w = super::garage::pill_width(ui, &state, compact);
+            let gr = pill(left - 8.0, w);
+            self.bar_buttons.push((
+                "garage".into(),
+                [gr.min.x, gr.min.y, gr.width(), gr.height()],
+            ));
+            let open = self.garage.is_open();
+            if super::garage::bar_pill(ui, gr, id.with("garage"), open, &state, compact) {
+                if open {
+                    self.garage.close();
+                } else {
+                    self.search.open = false;
+                    self.alerts.open = false;
+                    self.zigbee.close();
+                    self.spend.close();
+                    self.garage.show();
+                }
+            }
+            left = gr.left();
+        }
         // Spend (admin only, with a model): today's cost; opens the panel.
         if self.phones.is_admin() && self.spend.available() && loaded {
             let today = self.spend.today();
@@ -723,6 +763,7 @@ impl App {
                         self.search.open = false;
                         self.alerts.open = false;
                         self.zigbee.close();
+                        self.garage.close();
                         self.spend.show(self.token.clone(), ui.ctx());
                     }
                 }
@@ -744,6 +785,7 @@ impl App {
                     self.search.open = false;
                     self.zigbee.close();
                     self.spend.close();
+                    self.garage.close();
                     self.alerts.show(self.token.clone(), ui.ctx());
                 }
             }
@@ -824,6 +866,7 @@ impl App {
                     self.search.open = false;
                     self.alerts.open = false;
                     self.spend.close();
+                    self.garage.close();
                     self.zigbee.show(self.token.clone(), ui.ctx());
                 }
             }
@@ -1208,17 +1251,17 @@ fn fetch_cameras(cameras: &Rc<RefCell<Cameras>>, token: Option<String>, ctx: &eg
     });
 }
 
-/// `?t=MS&camera=NAME` (replay an event), `?brief=1` and `?spend=1` from
-/// a notification's link; taken out of the address bar.
-fn link_params() -> (Option<(f64, String)>, bool, bool) {
+/// `?t=MS&camera=NAME` (replay an event), `?brief=1`, `?spend=1` and
+/// `?garage=1` from a notification's link; taken out of the address bar.
+fn link_params() -> (Option<(f64, String)>, bool, bool, bool) {
     let Some(w) = web_sys::window() else {
-        return (None, false, false);
+        return (None, false, false, false);
     };
     let Ok(search) = w.location().search() else {
-        return (None, false, false);
+        return (None, false, false, false);
     };
     let Ok(q) = web_sys::UrlSearchParams::new_with_str(&search) else {
-        return (None, false, false);
+        return (None, false, false, false);
     };
     let at = q
         .get("t")
@@ -1226,9 +1269,10 @@ fn link_params() -> (Option<(f64, String)>, bool, bool) {
         .zip(q.get("camera"));
     let brief = q.get("brief").is_some();
     let spend = q.get("spend").is_some();
-    if at.is_some() || brief || spend {
+    let garage = q.get("garage").is_some();
+    if at.is_some() || brief || spend || garage {
         let mut rest = search.clone();
-        for k in ["t", "camera", "brief", "spend"] {
+        for k in ["t", "camera", "brief", "spend", "garage"] {
             rest = crate::without_param(&rest, k);
         }
         if let (Ok(h), Ok(path)) = (w.history(), w.location().pathname()) {
@@ -1239,7 +1283,7 @@ fn link_params() -> (Option<(f64, String)>, bool, bool) {
             );
         }
     }
-    (at, brief, spend)
+    (at, brief, spend, garage)
 }
 
 /// ("HH:MM:SS", "YYYY-MM-DD") in the viewer's local time zone.
@@ -1291,6 +1335,29 @@ impl eframe::App for App {
             self.phones.load(self.token.clone(), ctx);
             self.zigbee.probe(self.token.clone(), ctx);
             self.spend.probe(self.token.clone(), ctx);
+            self.garage.probe(self.token.clone(), ctx);
+        }
+        if self.open_garage && self.garage.available() {
+            self.open_garage = false;
+            self.garage.show();
+        }
+        // The garage camera, live, while the garage panel shows it.
+        let want = self.garage.camera();
+        let stale = match (&want, &self.garage_tile) {
+            (Some(c), Some(t)) => {
+                t.camera != *c || (t.failed() && now_ms() - t.opened_ms > RECONNECT_MS)
+            }
+            (None, Some(_)) => true,
+            _ => false,
+        };
+        if stale && let Some(mut t) = self.garage_tile.take() {
+            t.release(&rs);
+        }
+        if let (Some(c), None) = (&want, &self.garage_tile) {
+            self.garage_tile = Some(Tile::open(ctx, c, "sub", self.token.as_deref()));
+        }
+        if let Some(t) = &mut self.garage_tile {
+            t.update(&rs);
         }
         if self.open_spend && self.spend.available() {
             self.open_spend = false;
@@ -1475,6 +1542,25 @@ impl eframe::App for App {
                     .show(ctx, |ui| {
                         ui.set_min_size(panel.size());
                         self.spend.ui(ui, panel, token);
+                    });
+            }
+        }
+        if self.garage.is_open() {
+            if self.search.open || self.alerts.open || self.zigbee.is_open() || self.spend.is_open()
+            {
+                self.garage.close();
+            } else {
+                let c = ctx.content_rect();
+                let w = c.width().min(super::garage::WIDTH);
+                let panel = Rect::from_min_max(pos2(c.right() - w, c.top() + 44.0), c.max);
+                let token = self.token.clone();
+                let video = self.garage_tile.as_mut().and_then(|t| t.view().texture);
+                egui::Area::new(egui::Id::unique("argus-garage"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(panel.min)
+                    .show(ctx, |ui| {
+                        ui.set_min_size(panel.size());
+                        self.garage.ui(ui, panel, token, video);
                     });
             }
         }
