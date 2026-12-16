@@ -290,6 +290,17 @@ pub const VERSION: &str = match option_env!("ARGUS_GIT_SHA") {
     None => "dev",
 };
 
+/// When this server was built, in Unix seconds, from the
+/// `ARGUS_BUILD_TIME` build variable.
+pub const BUILD_TIME: Option<&str> = option_env!("ARGUS_BUILD_TIME");
+
+/// The build time as "2026-12-13 08:22 AWST" in `tz`, if it is known.
+pub fn build_time_in(tz: chrono_tz::Tz, secs: Option<&str>) -> Option<String> {
+    let secs: i64 = secs?.trim().parse().ok()?;
+    let t = chrono::DateTime::from_timestamp(secs, 0)?.with_timezone(&tz);
+    Some(t.format("%Y-%m-%d %H:%M %Z").to_string())
+}
+
 /// Liveness for Docker and deploy scripts: no token, no camera details.
 async fn healthz() -> String {
     format!("ok {VERSION}\n")
@@ -390,6 +401,10 @@ async fn info(
         "role": match role { Role::Admin => "admin", Role::Device => "device" },
         "public_url": st.public_url.as_deref(),
         "version": VERSION,
+        "built": build_time_in(
+            st.alerts.as_ref().map_or(chrono_tz::UTC, |a| a.tz),
+            BUILD_TIME,
+        ),
     }))
 }
 
@@ -828,5 +843,16 @@ mod tests {
         assert!(constant_time_eq(b"abc", b"abc"));
         assert!(!constant_time_eq(b"abc", b"abd"));
         assert!(!constant_time_eq(b"abc", b"abcd"));
+    }
+
+    #[test]
+    fn build_time_in_zone() {
+        let perth: chrono_tz::Tz = "Australia/Perth".parse().unwrap();
+        assert_eq!(
+            build_time_in(perth, Some("1781309520")).as_deref(),
+            Some("2026-06-13 08:12 AWST")
+        );
+        assert_eq!(build_time_in(perth, None), None);
+        assert_eq!(build_time_in(perth, Some("soon")), None);
     }
 }

@@ -109,6 +109,32 @@ pub struct DeviceList {
 pub struct ServerInfo {
     pub role: String,
     pub public_url: Option<String>,
+    /// The commit the server was built from ("dev" for local builds).
+    #[serde(default)]
+    pub version: Option<String>,
+    /// When it was built, in the configured time zone, e.g.
+    /// "2026-12-13 08:22 AWST".
+    #[serde(default)]
+    pub built: Option<String>,
+}
+
+impl ServerInfo {
+    /// A short label for the top bar ("90d8a02 · 2026-12-13 08:22") and
+    /// a longer one for its tooltip.
+    pub fn build_label(&self) -> Option<(String, String)> {
+        let v = self.version.as_deref()?;
+        let sha = v.get(..7).unwrap_or(v);
+        Some(match self.built.as_deref() {
+            Some(b) => {
+                let short = b.rsplit_once(' ').map_or(b, |(t, _)| t);
+                (
+                    format!("{sha} · {short}"),
+                    format!("Build {sha}, built {b}"),
+                )
+            }
+            None => (sha.to_owned(), format!("Build {sha}")),
+        })
+    }
 }
 
 /// `POST /api/pair`: a code for this signed-out app to show.
@@ -311,6 +337,22 @@ mod tests {
         let info: ServerInfo =
             serde_json::from_str(r#"{"role":"admin","public_url":null,"version":"dev"}"#).unwrap();
         assert_eq!(info.role, "admin");
+        assert_eq!(info.build_label().unwrap().0, "dev");
+        let info: ServerInfo = serde_json::from_str(
+            r#"{"role":"device","public_url":null,
+                "version":"90d8a02c1d5e","built":"2026-12-13 08:22 AWST"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            info.build_label().unwrap(),
+            (
+                "90d8a02 · 2026-12-13 08:22".to_owned(),
+                "Build 90d8a02, built 2026-12-13 08:22 AWST".to_owned()
+            )
+        );
+        let old: ServerInfo =
+            serde_json::from_str(r#"{"role":"admin","public_url":null}"#).unwrap();
+        assert_eq!(old.build_label(), None);
     }
 
     #[test]
