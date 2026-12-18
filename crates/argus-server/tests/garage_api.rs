@@ -223,6 +223,13 @@ async fn garage_api() {
     )
     .await;
     assert_eq!(r.status(), 200);
+    // It stopped part-way: open it fully before the last close.
+    assert_eq!(step("close").await.status(), 409);
+    tokio::time::sleep(Duration::from_millis(2600)).await;
+    assert_eq!(step("reopen").await.status(), 200);
+    assert_eq!(next_set(&mut out).await.payload, r#"{"state_l2":"ON"}"#);
+    let _off = next_set(&mut out).await;
+    assert_eq!(step("reopened").await.status(), 200);
 
     // The last close, then the test has passed.
     latest.put(&found(vec![]));

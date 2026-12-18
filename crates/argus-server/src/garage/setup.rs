@@ -21,7 +21,8 @@
 //!   Refused while the door moves, a close waits or the test runs.
 //! * `DELETE /api/garage/settings`, `POST /api/garage/settings/undo`.
 //! * `POST /api/garage/test` (main token) with `{"step": "start" |
-//!   "opened" | "stop_check" | "answer" | "close"}` (and `"stop":
+//!   "opened" | "stop_check" | "answer" | "reopen" | "reopened" |
+//!   "close"}` (and `"stop":
 //!   "stopped" | "reversed" | "kept_closing"` for `answer`);
 //!   `DELETE /api/garage/test` stops it.
 //! * `GET /api/garage/detections/{camera}` (any token): what detection
@@ -275,7 +276,8 @@ pub fn contact(exposes: &Value) -> Option<(String, Value)> {
 pub struct TestRun {
     /// "opening" (pulsed; tap when fully open), "opened" (next: the stop
     /// check), "stop_check" (closing; Argus pulses again halfway),
-    /// "answer" (what did the door do?), "answered" (next: close),
+    /// "answer" (what did the door do?), "answered" (next: close, or
+    /// first open it fully if it stopped part-way), "reopening",
     /// "closing", "passed".
     pub stage: String,
     pub started_ms: i64,
@@ -288,6 +290,9 @@ pub struct TestRun {
     /// When Argus pulsed mid-close.
     pub stop_pulse_ms: Option<i64>,
     pub stop: Option<String>,
+    /// After stopping part-way, Argus opened it fully again (most openers
+    /// go back up on the pulse after a stop).
+    pub reopened: bool,
     /// What went wrong at the last step, if anything.
     pub message: Option<String>,
 }
@@ -560,6 +565,7 @@ impl Garage {
                     travel_seconds: None,
                     stop_pulse_ms: None,
                     stop: None,
+                    reopened: false,
                     message: None,
                 });
             }
@@ -615,10 +621,46 @@ impl Garage {
                     self.test_pass(t);
                 }
             }
+            "reopen" => {
+                let Some(t) = test
+                    .as_mut()
+                    .filter(|t| t.stage == "answered" && t.stop.as_deref() == Some("stopped"))
+                else {
+                    return conflict("The door doesn't need opening again.");
+                };
+                // One pulse: after a stop part-way down, most openers go
+                // back up. The sensor still says "not shut", so the door's
+                // state doesn't change.
+                {
+                    let mut door = self.door.lock().unwrap();
+                    if door.phase != Phase::Open {
+                        return conflict("The door isn't part open.");
+                    }
+                    door.last_pulse_ms = now.ms;
+                    let mut fx = Vec::new();
+                    door.add_log(now.ms, "opened", TEST_BY, &mut fx);
+                    self.save(&door);
+                }
+                self.run(vec![super::Effect::Pulse]);
+                t.stage = "reopening".into();
+                t.message = None;
+            }
+            "reopened" => {
+                let Some(t) = test.as_mut().filter(|t| t.stage == "reopening") else {
+                    return conflict("The door test isn't opening the door.");
+                };
+                t.reopened = true;
+                t.stage = "answered".into();
+            }
             "close" => {
                 let Some(t) = test.as_mut().filter(|t| t.stage == "answered") else {
                     return conflict("Answer what the door did first.");
                 };
+                if t.stop.as_deref() == Some("stopped") && !t.reopened {
+                    return conflict(
+                        "Open it fully first: after a stop, the next pulse usually sends the door back up.",
+                    );
+                }
                 self.door_command(Command::Close, &now, true)
                     .map_err(|e| (409, e))?;
                 t.stage = "closing".into();

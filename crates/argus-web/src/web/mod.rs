@@ -3,6 +3,7 @@
 mod alerts;
 mod app;
 mod garage;
+mod garage_setup;
 mod phones;
 mod plan;
 mod replay;
