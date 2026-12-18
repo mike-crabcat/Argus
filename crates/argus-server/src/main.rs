@@ -524,6 +524,10 @@ async fn run(cfg: Config) -> Result<()> {
             calendar: Some(calendar),
             lists: Some(lists),
             reminders: Some(reminders),
+            voice: Some(Arc::new(argus_server::voice::Voice::open(
+                &cfg.storage.root,
+                argus_server::voice::API_URL,
+            )?)),
             public_url: h
                 .public_url
                 .as_deref()

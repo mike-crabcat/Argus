@@ -1,0 +1,1040 @@
+//! Talking to Argus: push-to-talk on the fridge and on phones, through
+//! OpenAI's Realtime API (speech in, speech out, one model).
+//!
+//! The browser opens a WebRTC call: it sends its offer to
+//! `POST /api/voice/call`, and Argus forwards it to OpenAI with the API
+//! key, which never leaves the server, and with the session: who is
+//! talking (the phone's person, or "the fridge"), what time it is in the
+//! house, the family, and the tools. The answer goes back to the browser,
+//! and sound then flows directly between the browser and OpenAI.
+//!
+//! When the model wants something done ("add milk to the shopping list"),
+//! the browser passes the call to `POST /api/voice/tool`, which runs it
+//! here against the lists, reminders, calendar, weather and house, as the
+//! person speaking, and hands the answer back to the model.
+//!
+//! Voice can't open or close the garage (yet): children and guests will
+//! need to be told apart first.
+//!
+//! Settings (the key, the model and the voice) are kept in
+//! `<storage>/voice.json`, readable only by Argus's user, and changed from
+//! Set up with the main token.
+//!
+//! HTTP:
+//! * `GET /api/voice` (any token): set up?, model, voice, the choices.
+//! * `PUT /api/voice/settings` (main token): `{api_key, model, voice}`;
+//!   an empty key turns voice off.
+//! * `POST /api/voice/call` (any token): SDP offer in, SDP answer out.
+//! * `POST /api/voice/tool` (any token): `{name, arguments}` →
+//!   `{output}`.
+
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::Duration;
+
+use anyhow::{Context, Result, bail};
+use chrono::{NaiveDate, NaiveDateTime, TimeZone};
+use chrono_tz::Tz;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+/// OpenAI's API.
+pub const API_URL: &str = "https://api.openai.com/v1";
+pub const DEFAULT_MODEL: &str = "gpt-realtime-2.1";
+pub const DEFAULT_VOICE: &str = "marin";
+/// The models offered in Set up: the full one and the cheaper mini.
+pub const MODELS: &[&str] = &["gpt-realtime-2.1", "gpt-realtime-2.1-mini"];
+pub const VOICES: &[&str] = &[
+    "marin", "cedar", "alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse",
+];
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Settings {
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default = "default_model")]
+    pub model: String,
+    #[serde(default = "default_voice")]
+    pub voice: String,
+}
+
+fn default_model() -> String {
+    DEFAULT_MODEL.into()
+}
+
+fn default_voice() -> String {
+    DEFAULT_VOICE.into()
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Settings {
+            api_key: None,
+            model: default_model(),
+            voice: default_voice(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct SettingsEdit {
+    #[serde(default)]
+    pub api_key: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub voice: Option<String>,
+}
+
+/// The voice settings and the way to OpenAI.
+pub struct Voice {
+    path: PathBuf,
+    settings: Mutex<Settings>,
+    http: reqwest::Client,
+    api: String,
+}
+
+impl Voice {
+    pub fn open(root: &Path, api: &str) -> Result<Self> {
+        let path = root.join("voice.json");
+        let settings = match std::fs::read(&path) {
+            Ok(b) => {
+                serde_json::from_slice(&b).with_context(|| format!("reading {}", path.display()))?
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Settings::default(),
+            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+        };
+        Ok(Voice {
+            path,
+            settings: Mutex::new(settings),
+            http: reqwest::Client::builder()
+                .timeout(Duration::from_secs(20))
+                .user_agent("argus")
+                .build()?,
+            api: api.trim_end_matches('/').to_owned(),
+        })
+    }
+
+    pub fn settings(&self) -> Settings {
+        self.settings.lock().unwrap().clone()
+    }
+
+    /// What anyone may see: not the key.
+    pub fn status(&self) -> Value {
+        let s = self.settings();
+        json!({
+            "configured": s.api_key.is_some(),
+            "model": s.model,
+            "voice": s.voice,
+            "models": MODELS,
+            "voices": VOICES,
+        })
+    }
+
+    pub fn edit(&self, e: &SettingsEdit) -> Result<Value> {
+        let mut cur = self.settings.lock().unwrap();
+        let mut next = cur.clone();
+        if let Some(k) = &e.api_key {
+            let k = k.trim();
+            if k.is_empty() {
+                next.api_key = None;
+            } else {
+                anyhow::ensure!(
+                    k.starts_with("sk-") && k.len() > 20 && !k.contains(char::is_whitespace),
+                    "that doesn't look like an OpenAI API key (they start with sk-)"
+                );
+                next.api_key = Some(k.to_owned());
+            }
+        }
+        if let Some(m) = &e.model {
+            anyhow::ensure!(
+                MODELS.contains(&m.as_str()),
+                "Argus doesn't know the model {m}"
+            );
+            next.model = m.clone();
+        }
+        if let Some(v) = &e.voice {
+            anyhow::ensure!(VOICES.contains(&v.as_str()), "no voice called {v}");
+            next.voice = v.clone();
+        }
+        let tmp = self.path.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec_pretty(&next)?)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600))?;
+        }
+        std::fs::rename(&tmp, &self.path)?;
+        *cur = next;
+        drop(cur);
+        Ok(self.status())
+    }
+
+    /// Starts a call: sends the browser's offer and the session to OpenAI,
+    /// returns OpenAI's answer.
+    pub async fn call(&self, offer: &str, session: &Value) -> Result<String> {
+        let s = self.settings();
+        let key = s
+            .api_key
+            .context("voice isn't set up: add an OpenAI key in Set up")?;
+        anyhow::ensure!(offer.starts_with("v="), "that isn't a WebRTC offer");
+        // A multipart form with the offer and the session, by hand.
+        let boundary = "argus-voice-7d1f0c9b";
+        let mut body = String::new();
+        for (name, kind, value) in [
+            ("sdp", "application/sdp", offer.to_owned()),
+            ("session", "application/json", session.to_string()),
+        ] {
+            body.push_str(&format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\
+                 Content-Type: {kind}\r\n\r\n{value}\r\n"
+            ));
+        }
+        body.push_str(&format!("--{boundary}--\r\n"));
+        let resp = self
+            .http
+            .post(format!("{}/realtime/calls", self.api))
+            .bearer_auth(key)
+            .header(
+                "content-type",
+                format!("multipart/form-data; boundary={boundary}"),
+            )
+            .body(body)
+            .send()
+            .await
+            .context("reaching OpenAI")?;
+        let status = resp.status();
+        let text = resp.text().await?;
+        if !status.is_success() {
+            let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+            let msg = v
+                .pointer("/error/message")
+                .and_then(Value::as_str)
+                .unwrap_or(text.as_str());
+            bail!("OpenAI said {status}: {}", &msg[..msg.len().min(300)]);
+        }
+        Ok(text)
+    }
+}
+
+/// Who is talking, and on what.
+#[derive(Clone, Debug, Default)]
+pub struct Speaker {
+    /// The person's id and name, if the phone belongs to someone.
+    pub person: Option<(String, String)>,
+    /// "fridge" or "phone"; None for the computer.
+    pub device: Option<String>,
+}
+
+/// Words for a WMO weather code (as the fridge shows them).
+pub fn sky_words(code: u8) -> &'static str {
+    match code {
+        0 => "clear",
+        1 => "mostly clear",
+        2 => "partly cloudy",
+        3 => "overcast",
+        45 | 48 => "foggy",
+        51..=57 => "drizzle",
+        61 | 80 => "light rain",
+        63 | 81 => "rain",
+        65 | 82 => "heavy rain",
+        66 | 67 => "freezing rain",
+        71..=77 | 85 | 86 => "snow",
+        95 => "thunderstorms",
+        96 | 99 => "storms with hail",
+        _ => "cloudy",
+    }
+}
+
+/// The tools the model can call, in the Realtime API's shape.
+pub fn tools() -> Value {
+    let f = |name: &str, desc: &str, props: Value, required: &[&str]| {
+        json!({
+            "type": "function",
+            "name": name,
+            "description": desc,
+            "parameters": {"type": "object", "properties": props, "required": required},
+        })
+    };
+    let list = json!({"type": "string", "description": "Which list; leave out for the first list (usually Shopping)."});
+    let items = json!({"type": "array", "items": {"type": "string"}});
+    let person = json!({"type": "string", "description": "A family member's name; leave out for everyone or the family."});
+    json!([
+        f(
+            "read_list",
+            "What's on a list (not yet ticked off).",
+            json!({"list": list}),
+            &[]
+        ),
+        f(
+            "add_to_list",
+            "Add things to a list.",
+            json!({"items": items, "list": list}),
+            &["items"]
+        ),
+        f(
+            "tick_off",
+            "Tick things off a list (bought or done).",
+            json!({"items": items, "list": list}),
+            &["items"]
+        ),
+        f(
+            "remove_from_list",
+            "Take things off a list that were added by mistake.",
+            json!({"items": items, "list": list}),
+            &["items"]
+        ),
+        f(
+            "list_reminders",
+            "The reminders still to do.",
+            json!({}),
+            &[]
+        ),
+        f(
+            "add_reminder",
+            "Set a reminder. It pings the person's phone (everyone's if for the family) and shows on the fridge.",
+            json!({
+                "text": {"type": "string"},
+                "when": {"type": "string", "description": "Local time, YYYY-MM-DDTHH:MM"},
+                "person": person,
+                "repeat": {"type": "string", "enum": ["never", "daily", "weekdays", "weekly", "monthly"]},
+            }),
+            &["text", "when"],
+        ),
+        f(
+            "complete_reminder",
+            "Tick a reminder off.",
+            json!({"text": {"type": "string", "description": "Words from the reminder"}}),
+            &["text"]
+        ),
+        f(
+            "get_agenda",
+            "The family calendar for some days.",
+            json!({
+                "date": {"type": "string", "description": "First day, YYYY-MM-DD; leave out for today"},
+                "days": {"type": "integer", "minimum": 1, "maximum": 14},
+            }),
+            &[],
+        ),
+        f(
+            "add_event",
+            "Put something on the family's Google Calendar.",
+            json!({
+                "title": {"type": "string"},
+                "start": {"type": "string", "description": "Local start, YYYY-MM-DDTHH:MM; or YYYY-MM-DD for all day"},
+                "duration_minutes": {"type": "integer", "minimum": 5, "maximum": 1440},
+                "person": person,
+            }),
+            &["title", "start"],
+        ),
+        f(
+            "get_weather",
+            "The weather now and the next days at the house.",
+            json!({}),
+            &[]
+        ),
+        f(
+            "house_status",
+            "The garage door and room temperatures.",
+            json!({}),
+            &[]
+        ),
+    ])
+}
+
+/// The session sent with each call: model, voice, instructions, tools.
+pub fn session(settings: &Settings, instructions: String) -> Value {
+    json!({
+        "type": "realtime",
+        "model": settings.model,
+        "instructions": instructions,
+        "audio": {
+            "input": {
+                "transcription": {"model": "gpt-4o-mini-transcribe"},
+                "turn_detection": {"type": "server_vad", "silence_duration_ms": 600},
+            },
+            "output": {"voice": settings.voice},
+        },
+        "tools": tools(),
+        "tool_choice": "auto",
+    })
+}
+
+/// What the model is told at the start of each call.
+pub fn instructions(
+    now_ms: i64,
+    tz: Tz,
+    speaker: &Speaker,
+    people: &[crate::home::Person],
+    lists: &[String],
+) -> String {
+    let now = tz
+        .timestamp_millis_opt(now_ms)
+        .single()
+        .map(|t| t.format("%A %-d %B %Y, %-I:%M %p").to_string())
+        .unwrap_or_default();
+    let family = if people.is_empty() {
+        "Nobody has been added to the household yet.".to_string()
+    } else {
+        let names: Vec<String> = people
+            .iter()
+            .map(|p| format!("{} ({:?})", p.name, p.role).to_lowercase())
+            .collect();
+        format!("The family: {}.", names.join(", "))
+    };
+    let who = match (&speaker.person, speaker.device.as_deref()) {
+        (Some((_, name)), _) => format!("You're talking with {name}, on their phone."),
+        (None, Some("fridge")) => {
+            "You're on the kitchen tablet on the fridge; anyone in the family may be \
+             talking. Ask their name only when it matters (whose reminder or event)."
+                .into()
+        }
+        (None, Some(_)) => "You're on a family phone; you don't know whose.".into(),
+        (None, None) => "You're on the household computer.".into(),
+    };
+    format!(
+        "You are Argus, the friendly voice of this family's home. Speak naturally and \
+         briefly: one or two short sentences, warm, no lists read aloud unless asked. \
+         Use Australian English.\n\
+         It is {} in the house ({}).\n{family}\n{who}\n\
+         The lists are: {}.\n\
+         Use the tools for anything about lists, reminders, the calendar, the weather or \
+         the house; never guess. Give times to tools as local times like 2026-12-21T19:00. \
+         When something is done, say so in a few words (\"Added milk.\"). You can't open or \
+         close the garage door or see the cameras yet; say so kindly if asked.",
+        now,
+        tz.name(),
+        if lists.is_empty() {
+            "none yet".to_string()
+        } else {
+            lists.join(", ")
+        },
+    )
+}
+
+/// "2026-12-21T19:00" (or with seconds) in the house's time zone → ms.
+pub fn local_ms(s: &str, tz: Tz) -> Option<i64> {
+    let s = s.trim().trim_end_matches('Z');
+    let n = NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M")
+        .or_else(|_| NaiveDateTime::parse_from_str(s, "%Y-%m-%dT%H:%M:%S"))
+        .ok()?;
+    tz.from_local_datetime(&n)
+        .earliest()
+        .map(|t| t.timestamp_millis())
+}
+
+/// Matches spoken words to things on a list or reminders: exact, then
+/// contained either way, case ignored.
+pub fn best_match<'a>(
+    want: &str,
+    among: impl Iterator<Item = (&'a str, &'a str)> + Clone,
+) -> Option<&'a str> {
+    let w = want.trim().to_lowercase();
+    if w.is_empty() {
+        return None;
+    }
+    among
+        .clone()
+        .find(|(_, t)| t.to_lowercase() == w)
+        .or_else(|| {
+            among.clone().find(|(_, t)| {
+                let t = t.to_lowercase();
+                t.contains(&w) || w.contains(&t)
+            })
+        })
+        .map(|(id, _)| id)
+}
+
+pub mod tool {
+    //! Running a tool call as the person speaking.
+
+    use super::*;
+    use crate::http::AppState;
+
+    fn person_id(st: &AppState, name: Option<&str>) -> Result<Option<String>> {
+        let Some(name) = name.map(str::trim).filter(|n| !n.is_empty()) else {
+            return Ok(None);
+        };
+        let lower = name.to_lowercase();
+        if matches!(lower.as_str(), "family" | "everyone" | "all" | "us") {
+            return Ok(None);
+        }
+        let people = st.home.as_ref().map(|h| h.people()).unwrap_or_default();
+        people
+            .iter()
+            .find(|p| p.name.to_lowercase() == lower)
+            .or_else(|| {
+                people
+                    .iter()
+                    .find(|p| p.name.to_lowercase().starts_with(&lower))
+            })
+            .map(|p| Some(p.id.clone()))
+            .with_context(|| format!("there's nobody called {name} in the household"))
+    }
+
+    fn person_name(st: &AppState, id: Option<&str>) -> Option<String> {
+        st.home.as_ref()?.person(id?).map(|p| p.name)
+    }
+
+    fn pick_list(st: &AppState, name: Option<&str>) -> Result<crate::lists::List> {
+        let lists = st.lists.as_ref().context("lists aren't on")?.all().0;
+        let want = name
+            .map(|n| n.trim().to_lowercase())
+            .filter(|n| !n.is_empty());
+        let found = match want {
+            None => lists.first().cloned(),
+            Some(w) => lists
+                .iter()
+                .find(|l| l.name.to_lowercase() == w)
+                .or_else(|| {
+                    lists.iter().find(|l| {
+                        let n = l.name.to_lowercase();
+                        n.contains(&w) || w.contains(&n)
+                    })
+                })
+                .cloned(),
+        };
+        found.with_context(|| {
+            let names: Vec<_> = lists.iter().map(|l| l.name.as_str()).collect();
+            format!(
+                "there's no list like that; the lists are {}",
+                names.join(", ")
+            )
+        })
+    }
+
+    fn items(args: &Value) -> Vec<String> {
+        match args.get("items") {
+            Some(Value::Array(a)) => a
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::to_owned)
+                .collect(),
+            Some(Value::String(s)) => crate::lists::split_items(s),
+            _ => Vec::new(),
+        }
+    }
+
+    fn tz(st: &AppState) -> Tz {
+        st.reminders
+            .as_ref()
+            .map(|r| r.tz())
+            .unwrap_or(chrono_tz::UTC)
+    }
+
+    fn when_words(ms: i64, tz: Tz) -> String {
+        tz.timestamp_millis_opt(ms)
+            .single()
+            .map(|t| t.format("%a %-d %b %-I:%M %p").to_string())
+            .unwrap_or_default()
+    }
+
+    /// Runs one tool; the answer is JSON for the model to speak from.
+    pub async fn run(
+        st: &AppState,
+        speaker: &Speaker,
+        name: &str,
+        args: &Value,
+        now: i64,
+    ) -> Result<Value> {
+        let by = speaker.person.as_ref().map(|p| p.0.clone());
+        let tz = tz(st);
+        let s = |k: &str| args.get(k).and_then(Value::as_str);
+        match name {
+            "read_list" => {
+                let l = pick_list(st, s("list"))?;
+                let open: Vec<&str> = l
+                    .items
+                    .iter()
+                    .filter(|i| !i.done)
+                    .map(|i| i.text.as_str())
+                    .collect();
+                Ok(json!({ "list": l.name, "items": open }))
+            }
+            "add_to_list" => {
+                let l = pick_list(st, s("list"))?;
+                let things = items(args);
+                anyhow::ensure!(!things.is_empty(), "add what?");
+                let added = st
+                    .lists
+                    .as_ref()
+                    .context("lists aren't on")?
+                    .add_items(&l.id, &things.join(", "), by, now)?
+                    .context("that list has gone")?;
+                let names: Vec<&str> = added.iter().map(|i| i.text.as_str()).collect();
+                Ok(json!({ "list": l.name, "added": names }))
+            }
+            "tick_off" | "remove_from_list" => {
+                let l = pick_list(st, s("list"))?;
+                let lists = st.lists.as_ref().context("lists aren't on")?;
+                let (mut done, mut missing) = (Vec::new(), Vec::new());
+                for want in items(args) {
+                    let open = l
+                        .items
+                        .iter()
+                        .filter(|i| name == "remove_from_list" || !i.done)
+                        .map(|i| (i.id.as_str(), i.text.as_str()));
+                    match best_match(&want, open) {
+                        Some(id) => {
+                            let text = l
+                                .items
+                                .iter()
+                                .find(|i| i.id == id)
+                                .map(|i| i.text.clone())
+                                .unwrap_or_default();
+                            if name == "tick_off" {
+                                let edit = crate::lists::ItemEdit {
+                                    done: Some(true),
+                                    ..Default::default()
+                                };
+                                lists.edit_item(&l.id, id, &edit, now)?;
+                            } else {
+                                lists.remove_item(&l.id, id)?;
+                            }
+                            done.push(text);
+                        }
+                        None => missing.push(want),
+                    }
+                }
+                Ok(json!({ "list": l.name, "done": done, "not_on_the_list": missing }))
+            }
+            "list_reminders" => {
+                let r = st.reminders.as_ref().context("reminders aren't on")?;
+                let open: Vec<Value> = r
+                    .list(now)
+                    .0
+                    .iter()
+                    .take(20)
+                    .map(|x| {
+                        json!({
+                            "text": x.text,
+                            "when": when_words(x.due_ms, tz),
+                            "for": person_name(st, x.person.as_deref()).unwrap_or("everyone".into()),
+                            "repeat": x.repeat,
+                            "due_now": x.due_ms <= now,
+                        })
+                    })
+                    .collect();
+                Ok(json!({ "reminders": open }))
+            }
+            "add_reminder" => {
+                let r = st.reminders.as_ref().context("reminders aren't on")?;
+                let due = s("when")
+                    .and_then(|w| local_ms(w, tz))
+                    .context("when should it be? (a local time like 2026-12-21T19:00)")?;
+                anyhow::ensure!(due > now - 60_000, "that time has already passed");
+                let person = match s("person") {
+                    Some(p) => person_id(st, Some(p))?,
+                    None => None,
+                };
+                let repeat = s("repeat")
+                    .map(|x| serde_json::from_value(json!(x)))
+                    .transpose()
+                    .context("repeat is never, daily, weekdays, weekly or monthly")?;
+                let x = r.add(
+                    &crate::reminders::ReminderEdit {
+                        text: s("text").map(str::to_owned),
+                        due_ms: Some(due),
+                        person: Some(person),
+                        repeat,
+                        done: None,
+                    },
+                    by,
+                    now,
+                )?;
+                Ok(json!({
+                    "set": x.text,
+                    "when": when_words(x.due_ms, tz),
+                    "for": person_name(st, x.person.as_deref()).unwrap_or("everyone".into()),
+                }))
+            }
+            "complete_reminder" => {
+                let r = st.reminders.as_ref().context("reminders aren't on")?;
+                let open = r.list(now).0;
+                let id = best_match(
+                    s("text").unwrap_or(""),
+                    open.iter().map(|x| (x.id.as_str(), x.text.as_str())),
+                )
+                .context("no reminder like that")?;
+                let x = r
+                    .edit(
+                        id,
+                        &crate::reminders::ReminderEdit {
+                            done: Some(true),
+                            ..Default::default()
+                        },
+                        now,
+                    )?
+                    .context("that reminder has gone")?;
+                Ok(json!({
+                    "done": x.text,
+                    "next": (x.done_ms.is_none()).then(|| when_words(x.due_ms, tz)),
+                }))
+            }
+            "get_agenda" => {
+                let c = st.calendar.as_ref().context("the calendar isn't on")?;
+                anyhow::ensure!(
+                    c.status().connected,
+                    "Google Calendar isn't connected yet (Set up, on the computer)"
+                );
+                let day = match s("date") {
+                    Some(d) => NaiveDate::parse_from_str(d.trim(), "%Y-%m-%d")
+                        .context("date should look like 2026-12-21")?,
+                    None => tz
+                        .timestamp_millis_opt(now)
+                        .single()
+                        .context("clock")?
+                        .date_naive(),
+                };
+                let days = args
+                    .get("days")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(1)
+                    .clamp(1, 14);
+                let start = local_ms(&format!("{day}T00:00"), tz).context("that day")?;
+                let end = local_ms(
+                    &format!("{}T00:00", day + chrono::Days::new(days as u64)),
+                    tz,
+                )
+                .context("that day")?;
+                let events: Vec<Value> = c
+                    .events(start, end)
+                    .into_iter()
+                    .filter(|e| {
+                        !e.all_day
+                            || e.start_day.as_deref().is_some_and(|d| {
+                                d < &*format!("{}", day + chrono::Days::new(days as u64))
+                            })
+                    })
+                    .take(40)
+                    .map(|e| {
+                        json!({
+                            "title": e.title,
+                            "when": if e.all_day {
+                                format!("all day {}", e.start_day.clone().unwrap_or_default())
+                            } else {
+                                when_words(e.start_ms, tz)
+                            },
+                            "until": (!e.all_day).then(|| when_words(e.end_ms, tz)),
+                            "where": e.location,
+                            "whose": person_name(st, e.person.as_deref()).unwrap_or("family".into()),
+                        })
+                    })
+                    .collect();
+                Ok(json!({ "from": day.to_string(), "days": days, "events": events }))
+            }
+            "add_event" => {
+                let c = st.calendar.as_ref().context("the calendar isn't on")?;
+                let person = match s("person") {
+                    Some(p) => person_id(st, Some(p))?,
+                    None => None,
+                };
+                let cals = c.calendars();
+                let cal = cals
+                    .iter()
+                    .filter(|x| x.can_write)
+                    .find(|x| x.person == person)
+                    .or_else(|| {
+                        cals.iter()
+                            .filter(|x| x.can_write)
+                            .find(|x| x.person.is_none())
+                    })
+                    .or_else(|| cals.iter().find(|x| x.can_write))
+                    .context("Argus can't add to any calendar yet")?;
+                let start = s("start").context("when does it start?")?.trim();
+                let mut edit = crate::calendar::EventEdit {
+                    calendar: Some(cal.id.clone()),
+                    title: s("title").map(str::to_owned),
+                    ..Default::default()
+                };
+                if start.len() == 10 {
+                    NaiveDate::parse_from_str(start, "%Y-%m-%d").context("that date")?;
+                    edit.all_day = Some(true);
+                    edit.start_day = Some(start.to_owned());
+                } else {
+                    let a = local_ms(start, tz).context("start should be like 2026-12-21T19:00")?;
+                    let mins = args
+                        .get("duration_minutes")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(60);
+                    edit.start_ms = Some(a);
+                    edit.end_ms = Some(a + mins * 60_000);
+                }
+                let e = c.create(&edit).await?;
+                Ok(json!({
+                    "added": e.title,
+                    "when": if e.all_day { e.start_day.unwrap_or_default() } else { when_words(e.start_ms, tz) },
+                    "calendar": cal.name,
+                }))
+            }
+            "get_weather" => {
+                let h = st.home.as_ref().context("the household isn't on")?;
+                let w = h
+                    .weather(now)
+                    .await
+                    .map_err(anyhow::Error::msg)?
+                    .context("the house's place isn't set, so there's no weather")?;
+                let days: Vec<Value> = w
+                    .days
+                    .iter()
+                    .take(5)
+                    .map(|d| {
+                        json!({
+                            "day": tz.timestamp_millis_opt(d.t_ms + 12 * 3_600_000).single().map(|t| t.format("%A").to_string()),
+                            "sky": sky_words(d.code),
+                            "max": d.max.round(),
+                            "min": d.min.round(),
+                            "rain_chance": d.rain,
+                        })
+                    })
+                    .collect();
+                Ok(json!({
+                    "place": w.place,
+                    "now": {"temp": w.now.temp.round(), "sky": sky_words(w.now.code)},
+                    "days": days,
+                }))
+            }
+            "house_status" => {
+                let garage = st.garage.as_ref().map(|g| {
+                    let v = g.status();
+                    json!({
+                        "set_up": v.get("configured").cloned().unwrap_or(json!(false)),
+                        "state": v.get("phase").cloned().unwrap_or(Value::Null),
+                    })
+                });
+                let rooms: Vec<Value> = st
+                    .sensors
+                    .as_ref()
+                    .map(|x| {
+                        x.list(now)
+                            .into_iter()
+                            .filter_map(|v| {
+                                let t = v.reading.as_ref()?.temperature?;
+                                Some(json!({ "room": v.name, "temp": (t * 10.0).round() / 10.0 }))
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                Ok(json!({ "garage": garage, "rooms": rooms }))
+            }
+            other => bail!("Argus has no tool called {other}"),
+        }
+    }
+}
+
+pub mod http {
+    //! The voice routes (see the module docs).
+
+    use std::sync::Arc;
+
+    use axum::extract::State;
+    use axum::http::StatusCode;
+    use axum::response::{IntoResponse, Json, Response};
+    use serde_json::{Value, json};
+
+    use super::{SettingsEdit, Speaker, Voice};
+    use crate::http::{AppState, DeviceId, Role};
+
+    fn voice(st: &AppState) -> Result<&Arc<Voice>, (StatusCode, &'static str)> {
+        st.voice
+            .as_ref()
+            .ok_or((StatusCode::NOT_FOUND, "voice is not enabled"))
+    }
+
+    fn now_ms() -> i64 {
+        chrono::Utc::now().timestamp_millis()
+    }
+
+    /// Who's asking: the phone's person, and what kind of device.
+    pub fn speaker(st: &AppState, device: Option<axum::Extension<DeviceId>>) -> Speaker {
+        let Some(d) = device.and_then(|d| st.devices.as_ref()?.get(&d.0.0)) else {
+            return Speaker::default();
+        };
+        let person = d
+            .person
+            .as_deref()
+            .and_then(|p| st.home.as_ref()?.person(p))
+            .map(|p| (p.id, p.name));
+        let kind = serde_json::to_value(d.kind)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_owned));
+        Speaker {
+            person,
+            device: kind,
+        }
+    }
+
+    pub async fn status(State(st): State<AppState>) -> Response {
+        match voice(&st) {
+            Ok(v) => Json(v.status()).into_response(),
+            Err(r) => r.into_response(),
+        }
+    }
+
+    pub async fn put_settings(
+        State(st): State<AppState>,
+        axum::Extension(role): axum::Extension<Role>,
+        Json(e): Json<SettingsEdit>,
+    ) -> Response {
+        if role != Role::Admin {
+            return (
+                StatusCode::FORBIDDEN,
+                "only the main token can set up voice",
+            )
+                .into_response();
+        }
+        let v = match voice(&st) {
+            Ok(v) => v,
+            Err(r) => return r.into_response(),
+        };
+        match v.edit(&e) {
+            Ok(s) => Json(s).into_response(),
+            Err(err) => (StatusCode::BAD_REQUEST, err.to_string()).into_response(),
+        }
+    }
+
+    pub async fn call(
+        State(st): State<AppState>,
+        device: Option<axum::Extension<DeviceId>>,
+        offer: String,
+    ) -> Response {
+        let v = match voice(&st) {
+            Ok(v) => v,
+            Err(r) => return r.into_response(),
+        };
+        let who = speaker(&st, device);
+        let people = st.home.as_ref().map(|h| h.people()).unwrap_or_default();
+        let lists: Vec<String> = st
+            .lists
+            .as_ref()
+            .map(|l| l.all().0.into_iter().map(|l| l.name).collect())
+            .unwrap_or_default();
+        let tz = st
+            .reminders
+            .as_ref()
+            .map(|r| r.tz())
+            .unwrap_or(chrono_tz::UTC);
+        let settings = v.settings();
+        let session = super::session(
+            &settings,
+            super::instructions(now_ms(), tz, &who, &people, &lists),
+        );
+        match v.call(&offer, &session).await {
+            Ok(answer) => ([("content-type", "application/sdp")], answer).into_response(),
+            Err(e) => (StatusCode::BAD_GATEWAY, format!("{e:#}")).into_response(),
+        }
+    }
+
+    #[derive(serde::Deserialize)]
+    pub struct ToolCall {
+        name: String,
+        /// The model sends its arguments as a JSON string.
+        #[serde(default)]
+        arguments: Value,
+    }
+
+    pub async fn tool(
+        State(st): State<AppState>,
+        device: Option<axum::Extension<DeviceId>>,
+        Json(c): Json<ToolCall>,
+    ) -> Response {
+        let who = speaker(&st, device);
+        let args = match &c.arguments {
+            Value::String(s) => serde_json::from_str(s).unwrap_or(json!({})),
+            Value::Null => json!({}),
+            v => v.clone(),
+        };
+        let out = match super::tool::run(&st, &who, &c.name, &args, now_ms()).await {
+            Ok(v) => v,
+            // The model hears what went wrong, and can say so.
+            Err(e) => json!({ "error": format!("{e:#}") }),
+        };
+        tracing::info!(tool = %c.name, ok = out.get("error").is_none(), "voice tool");
+        Json(json!({ "output": out.to_string() })).into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_times_and_matching() {
+        let perth = chrono_tz::Australia::Perth;
+        assert_eq!(local_ms("2026-12-21T19:00", perth), Some(1_797_850_800_000));
+        assert!(local_ms("tomorrow", perth).is_none());
+        let items = [("1", "Milk"), ("2", "Sausages for the BBQ"), ("3", "Eggs")];
+        assert_eq!(best_match("milk", items.iter().copied()), Some("1"));
+        assert_eq!(best_match("sausages", items.iter().copied()), Some("2"));
+        assert_eq!(best_match("bread", items.iter().copied()), None);
+    }
+
+    #[test]
+    fn settings_check_keys_and_models() {
+        let dir = tempfile::tempdir().unwrap();
+        let v = Voice::open(dir.path(), API_URL).unwrap();
+        assert_eq!(v.status()["configured"], false);
+        assert!(
+            v.edit(&SettingsEdit {
+                api_key: Some("hello".into()),
+                ..Default::default()
+            })
+            .is_err()
+        );
+        assert!(
+            v.edit(&SettingsEdit {
+                model: Some("gpt-9".into()),
+                ..Default::default()
+            })
+            .is_err()
+        );
+        let s = v
+            .edit(&SettingsEdit {
+                api_key: Some(" sk-proj-abcdefghijklmnopqrstuvwxyz ".into()),
+                model: Some("gpt-realtime-2.1-mini".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(s["configured"], true);
+        assert!(s.get("api_key").is_none());
+        let again = Voice::open(dir.path(), API_URL).unwrap();
+        assert_eq!(again.settings().model, "gpt-realtime-2.1-mini");
+        v.edit(&SettingsEdit {
+            api_key: Some(String::new()),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(v.status()["configured"], false);
+    }
+
+    #[test]
+    fn the_model_is_told_who_and_when() {
+        let perth = chrono_tz::Australia::Perth;
+        let sarah = crate::home::Person {
+            id: "p2".into(),
+            name: "Sarah".into(),
+            colour: "green".into(),
+            role: crate::home::PersonRole::Adult,
+            created_ms: 0,
+        };
+        let who = Speaker {
+            person: Some(("p2".into(), "Sarah".into())),
+            device: Some("phone".into()),
+        };
+        let t = instructions(
+            1_797_637_200_000,
+            perth,
+            &who,
+            &[sarah],
+            &["Shopping".into()],
+        );
+        assert!(t.contains("Saturday 19 December 2026, 7:40 AM"), "{t}");
+        assert!(t.contains("talking with Sarah"));
+        assert!(t.contains("sarah (adult)"));
+        assert!(t.contains("The lists are: Shopping."));
+        let s = session(&Settings::default(), t);
+        assert_eq!(s["model"], DEFAULT_MODEL);
+        assert_eq!(s["audio"]["output"]["voice"], DEFAULT_VOICE);
+        assert!(s["tools"].as_array().unwrap().len() >= 10);
+    }
+}

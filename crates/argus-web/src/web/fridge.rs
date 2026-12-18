@@ -21,6 +21,7 @@ use eframe::egui::{
 
 use super::plans;
 use super::theme::{self, ACCENT, BG, LINE, SURFACE, TEMP_WARM, TEXT, TEXT_2, TEXT_3};
+use super::voice;
 use super::{UNAUTHORIZED, get_text, now_ms, sleep_ms};
 use crate::calendar::{CalStatus, Event, EventList as CalEvents, clock12};
 use crate::home::{
@@ -79,6 +80,8 @@ struct Shared {
     cal_poke: bool,
     lists: Option<ListsInfo>,
     reminders: Option<RemindersInfo>,
+    /// Argus has a speech model key, so the talk button shows.
+    voice_on: bool,
     generation: u64,
 }
 
@@ -176,6 +179,10 @@ impl Fridge {
                     }
                     if let Ok(b) = get_text("/api/sensors", token.as_deref()).await {
                         sh.borrow_mut().sensors = serde_json::from_str(&b).ok();
+                    }
+                    if let Ok(b) = get_text("/api/voice", token.as_deref()).await {
+                        sh.borrow_mut().voice_on = serde_json::from_str::<serde_json::Value>(&b)
+                            .is_ok_and(|v| v["configured"] == true);
                     }
                     ctx.request_repaint();
                     sleep_ms(60_000).await;
@@ -370,6 +377,9 @@ impl Fridge {
             "calendar": s.cal.as_ref().is_some_and(|c| c.connected),
             "events": s.events.len(),
             "reminders": s.reminders.as_ref().map_or(0, |r| r.reminders.len()),
+            "voice_on": s.voice_on,
+            "voice": voice::now().state,
+            "captions": voice::now().lines.len(),
         })
     }
 
@@ -408,9 +418,61 @@ impl Fridge {
 
         // Phones and upright tablets: one column that scrolls.
         let column = area.width() < 760.0 || area.height() > area.width() * 1.15;
-        if !column {
-            return self.today(ui, &p, area, garage, admin, false).0;
+        let mut action = if column {
+            self.column_ui(ui, area, garage, admin)
+        } else {
+            self.today(ui, &p, area, garage, admin, false).0
+        };
+        if self.voice_ui(ui, area, column) {
+            action = None;
         }
+        action
+    }
+
+    /// The talk button, bottom left, and the call card while talking.
+    /// True when voice took the touch.
+    fn voice_ui(&mut self, ui: &mut egui::Ui, area: Rect, column: bool) -> bool {
+        if !self.shared.borrow().voice_on {
+            return false;
+        }
+        let now = voice::now();
+        let k = if column {
+            (area.width() / 820.0).clamp(0.8, 1.3)
+        } else {
+            (area.width() / 1200.0).clamp(0.7, 1.4)
+        };
+        if now.active() {
+            self.awake_until = now_ms() + WAKE_MS;
+            let (done, r) = voice::overlay(ui, area, &now, k.max(0.85));
+            remember("voice-done", r);
+            if done {
+                voice::stop();
+            }
+            return true;
+        }
+        let pad = (area.width() * 0.035).clamp(20.0, 48.0);
+        let d = 72.0 * k.max(0.9);
+        let c = pos2(
+            area.left() + pad + d / 2.0,
+            area.bottom() - pad - d / 2.0 + 6.0,
+        );
+        let p = ui.painter_at(area);
+        let (pressed, r) = voice::talk_button(ui, &p, c, d);
+        remember("talk", r);
+        if pressed {
+            voice::start(self.token.as_deref());
+            ui.ctx().request_repaint();
+        }
+        pressed
+    }
+
+    fn column_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        area: Rect,
+        garage: Option<(String, Color32)>,
+        admin: bool,
+    ) -> Option<FridgeAction> {
         let mut action = None;
         let height = self.content_h.max(area.height());
         ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {

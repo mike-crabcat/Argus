@@ -252,6 +252,11 @@ impl Reminders {
         })
     }
 
+    /// The house's time zone, that repeats keep to.
+    pub fn tz(&self) -> Tz {
+        self.tz
+    }
+
     fn all(db: &Connection, filter: &str) -> Result<Vec<Reminder>> {
         Ok(db
             .prepare(&format!("SELECT {COLS} FROM reminders {filter}"))?

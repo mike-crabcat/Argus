@@ -16,6 +16,7 @@ mod signin;
 mod spend;
 mod theme;
 mod tile;
+mod voice;
 mod zigbee;
 
 use wasm_bindgen::prelude::*;
