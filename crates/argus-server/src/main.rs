@@ -495,6 +495,11 @@ async fn run(cfg: Config) -> Result<()> {
             zigbee: zigbee.clone(),
             sensors: sensors.clone(),
             garage,
+            home: Some(Arc::new(argus_server::home::Home::open(
+                &cfg.storage.root,
+                cfg.cameras.iter().map(|c| c.name.clone()).collect(),
+                argus_server::weather::Client::default(),
+            )?)),
             public_url: h
                 .public_url
                 .as_deref()

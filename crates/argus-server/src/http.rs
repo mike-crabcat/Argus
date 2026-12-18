@@ -16,9 +16,11 @@
 //! * `GET /api/media/{key}`: an init segment or chunk file, with `Range`.
 //! * `GET /api/replay?t=MS&stream=sub&cameras=a,b`: WebSocket, synced replay
 //!   of several cameras (see [`crate::replay`]).
-//! * `GET /api/info`: who the caller is (`admin` or `device`) and the
-//!   configured `public_url`, for the viewer.
+//! * `GET /api/info`: who the caller is (`admin` or `device`), the
+//!   configured `public_url`, and for a device token the device (its kind,
+//!   `phone` or `fridge`, and its person), for the viewer.
 //! * `GET /api/devices`, `POST /api/devices` (`{"name": ...}`),
+//!   `PUT /api/devices/{id}` (`{"name", "kind", "person"}`, each optional),
 //!   `DELETE /api/devices/{id}`: phones added by QR code (main token only).
 //! * `POST /api/devices/pair` (`{"code": ..., "name": ...}`): approves the
 //!   app showing that pairing code (main token only).
@@ -40,6 +42,8 @@
 //!   day, by feature and camera (main token only; see [`crate::spend`]).
 //! * `/api/zigbee/...`: Argus's Zigbee network (see [`crate::zigbee`]).
 //! * `/api/sensors/...`: sensor readings and history (see [`crate::sensors`]).
+//! * `/api/home/...`, `GET /api/weather`: the household and the forecast
+//!   for the fridge screen (see [`crate::home`]).
 //! * `/api/garage/...`: the garage door: state, open, close, stop (any
 //!   token; see [`crate::garage`]).
 //! * Anything else: static files from `[http] web_root` (the browser app),
@@ -109,6 +113,9 @@ pub struct AppState {
     pub sensors: Option<Arc<crate::sensors::Sensors>>,
     /// The garage door. None: `GET /api/garage` says it isn't configured.
     pub garage: Option<Arc<crate::garage::Garage>>,
+    /// The household: people, fridge settings, weather. None disables
+    /// the home routes.
+    pub home: Option<Arc<crate::home::Home>>,
 }
 
 /// Who made a request, set by the auth middleware.
@@ -181,7 +188,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/replay", get(crate::replay::http::replay_ws))
         .route("/api/info", get(info))
         .route("/api/devices", get(list_devices).post(create_device))
-        .route("/api/devices/{id}", axum::routing::delete(revoke_device))
+        .route(
+            "/api/devices/{id}",
+            axum::routing::put(edit_device).delete(revoke_device),
+        )
         .route("/api/devices/pair", axum::routing::post(approve_pairing))
         .route(
             "/api/plan",
@@ -279,6 +289,22 @@ pub fn router(state: AppState) -> Router {
             "/api/garage/detections/{camera}",
             get(crate::garage::setup::http::detections).post(crate::garage::setup::http::detect_on),
         )
+        .route("/api/home", get(crate::home::http::get))
+        .route(
+            "/api/home/settings",
+            axum::routing::put(crate::home::http::put_settings),
+        )
+        .route(
+            "/api/home/people",
+            axum::routing::post(crate::home::http::add_person),
+        )
+        .route(
+            "/api/home/people/{id}",
+            axum::routing::put(crate::home::http::edit_person)
+                .delete(crate::home::http::remove_person),
+        )
+        .route("/api/home/places", get(crate::home::http::places))
+        .route("/api/weather", get(crate::home::http::weather))
         .route("/api/zigbee", get(crate::zigbee::http::status))
         .route(
             "/api/zigbee/permit_join",
@@ -415,9 +441,20 @@ fn now_ms() -> i64 {
 async fn info(
     State(st): State<AppState>,
     axum::Extension(role): axum::Extension<Role>,
+    device: Option<axum::Extension<DeviceId>>,
 ) -> Json<serde_json::Value> {
+    let device = device
+        .and_then(|d| st.devices.as_ref().and_then(|s| s.get(&d.0.0)))
+        .map(|d| {
+            let person = d
+                .person
+                .as_deref()
+                .and_then(|p| st.home.as_ref().and_then(|h| h.person(p)));
+            json!({ "id": d.id, "name": d.name, "kind": d.kind, "person": person })
+        });
     Json(json!({
         "role": match role { Role::Admin => "admin", Role::Device => "device" },
+        "device": device,
         "public_url": st.public_url.as_deref(),
         "version": VERSION,
         "built": build_time_in(
@@ -478,6 +515,29 @@ async fn create_device(
             )
                 .into_response()
         }
+        Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
+    }
+}
+
+/// Renames a device, marks it as the fridge, or gives it to a person.
+async fn edit_device(
+    State(st): State<AppState>,
+    axum::Extension(role): axum::Extension<Role>,
+    Path(id): Path<String>,
+    Json(edit): Json<crate::devices::DeviceEdit>,
+) -> Response {
+    let d = match devices_for(&st, role) {
+        Ok(d) => d,
+        Err(r) => return r.into_response(),
+    };
+    if let Some(Some(p)) = &edit.person
+        && !st.home.as_ref().is_some_and(|h| h.person(p).is_some())
+    {
+        return (StatusCode::BAD_REQUEST, "no such person").into_response();
+    }
+    match d.edit(&id, &edit) {
+        Ok(Some(device)) => Json(json!({ "device": device })).into_response(),
+        Ok(None) => StatusCode::NOT_FOUND.into_response(),
         Err(e) => (StatusCode::BAD_REQUEST, e.to_string()).into_response(),
     }
 }

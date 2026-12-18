@@ -27,9 +27,54 @@ pub struct Device {
     pub name: String,
     pub created_ms: i64,
     pub last_used_ms: Option<i64>,
+    /// What the device is: a phone (the default) or the fridge tablet,
+    /// which opens on the Today screen.
+    #[serde(default)]
+    pub kind: DeviceKind,
+    /// The person who carries it (see [`crate::home`]), if anyone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub person: Option<String>,
     /// SHA-256 of the token, hex. Not sent to clients.
     #[serde(skip_serializing_if = "String::is_empty", default)]
     hash: String,
+}
+
+/// What a signed-in device is for.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DeviceKind {
+    #[default]
+    Phone,
+    /// The always-on tablet in the kitchen: opens on the Today screen.
+    Fridge,
+}
+
+/// A change to a device (`PUT /api/devices/{id}`); missing fields stay.
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct DeviceEdit {
+    pub name: Option<String>,
+    pub kind: Option<DeviceKind>,
+    /// `""` (or null) clears it.
+    #[serde(default, deserialize_with = "some_or_clear")]
+    pub person: Option<Option<String>>,
+}
+
+/// `"id"` → `Some(Some(id))`, `""` or `null` → `Some(None)`; a missing
+/// field stays `None` (serde's default).
+fn some_or_clear<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> std::result::Result<Option<Option<String>>, D::Error> {
+    let v: Option<String> = Option::deserialize(d)?;
+    Ok(Some(v.filter(|s| !s.trim().is_empty())))
+}
+
+fn check_name(name: &str) -> Result<()> {
+    anyhow::ensure!(!name.is_empty(), "a device needs a name");
+    anyhow::ensure!(
+        name.chars().count() <= 60,
+        "device names are at most 60 characters"
+    );
+    Ok(())
 }
 
 impl Device {
@@ -208,17 +253,15 @@ impl Devices {
     /// available).
     pub fn create(&self, name: &str, now_ms: i64) -> Result<(Device, String)> {
         let name = name.trim();
-        anyhow::ensure!(!name.is_empty(), "a device needs a name");
-        anyhow::ensure!(
-            name.chars().count() <= 60,
-            "device names are at most 60 characters"
-        );
+        check_name(name)?;
         let token = random_hex(32)?;
         let device = Device {
             id: random_hex(8)?,
             name: name.to_owned(),
             created_ms: now_ms,
             last_used_ms: None,
+            kind: DeviceKind::Phone,
+            person: None,
             hash: hash(&token),
         };
         let mut st = self.state.lock().unwrap();
@@ -235,6 +278,57 @@ impl Devices {
             .iter()
             .map(Device::public)
             .collect()
+    }
+
+    /// One device, without its hash.
+    pub fn get(&self, id: &str) -> Option<Device> {
+        self.state
+            .lock()
+            .unwrap()
+            .0
+            .iter()
+            .find(|d| d.id == id)
+            .map(Device::public)
+    }
+
+    /// Renames a device, marks it as the fridge or gives it to a person.
+    /// `None` if there is no such device. Checking that the person exists
+    /// is the caller's job.
+    pub fn edit(&self, id: &str, edit: &DeviceEdit) -> Result<Option<Device>> {
+        let mut st = self.state.lock().unwrap();
+        let Some(d) = st.0.iter_mut().find(|d| d.id == id) else {
+            return Ok(None);
+        };
+        if let Some(name) = &edit.name {
+            let name = name.trim();
+            check_name(name)?;
+            d.name = name.to_owned();
+        }
+        if let Some(kind) = edit.kind {
+            d.kind = kind;
+        }
+        if let Some(person) = &edit.person {
+            d.person = person.clone();
+        }
+        let out = d.public();
+        self.save(&st.0)?;
+        Ok(Some(out))
+    }
+
+    /// Takes a removed person off every device they had.
+    pub fn forget_person(&self, person: &str) -> Result<()> {
+        let mut st = self.state.lock().unwrap();
+        let mut changed = false;
+        for d in st.0.iter_mut() {
+            if d.person.as_deref() == Some(person) {
+                d.person = None;
+                changed = true;
+            }
+        }
+        if changed {
+            self.save(&st.0)?;
+        }
+        Ok(())
     }
 
     /// Removes a device; false if there was none with that id.

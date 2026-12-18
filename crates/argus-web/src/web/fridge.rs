@@ -1,0 +1,913 @@
+//! The Today screen: what the fridge tablet shows all day, and any device
+//! can open from the top bar. Big clock and date, the weather now, the next
+//! hours and days, the family, and the house (garage door, rooms, the front
+//! door). At night it goes dark to a dim clock; a touch wakes it. When
+//! someone comes to the doorbell, their camera pops up full screen.
+//!
+//! Everything here is read-only and comes from `/api/home`,
+//! `/api/weather`, `/api/sensors` and `/api/events`; the setup lives in
+//! [`super::family`].
+
+use std::cell::RefCell;
+use std::f32::consts::TAU;
+use std::rc::Rc;
+
+use eframe::egui::{
+    self, Align2, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2, pos2, vec2,
+};
+
+use super::theme::{self, ACCENT, BG, LINE, SURFACE, TEMP_WARM, TEXT, TEXT_2, TEXT_3};
+use super::{UNAUTHORIZED, get_text, now_ms, sleep_ms};
+use crate::home::{
+    EventList, HomeInfo, Sky, Weather, colour_rgb, condition, deg, greeting, long_date,
+    new_visitor, rain_line, short_hour,
+};
+use crate::sensormap::SensorList;
+
+/// How long a touch keeps the screen awake at night, ms.
+const WAKE_MS: f64 = 60_000.0;
+/// How long a visitor stays on screen unless closed, ms.
+const VISITOR_MS: f64 = 90_000.0;
+
+thread_local! {
+    /// Buttons drawn this frame, (key, [x, y, w, h]), for scripts.
+    static BUTTONS: RefCell<Vec<(String, [f32; 4])>> = const { RefCell::new(Vec::new()) };
+}
+
+pub fn buttons() -> Vec<(String, [f32; 4])> {
+    BUTTONS.with(|b| b.borrow().clone())
+}
+
+fn remember(key: &str, r: Rect) {
+    BUTTONS.with(|b| {
+        b.borrow_mut()
+            .push((key.to_owned(), [r.min.x, r.min.y, r.width(), r.height()]))
+    });
+}
+
+/// What the screen asks the app to do.
+pub enum FridgeAction {
+    Garage,
+    Cameras,
+    Setup,
+}
+
+#[derive(Default)]
+struct Shared {
+    home: Option<HomeInfo>,
+    weather: Option<Weather>,
+    weather_error: Option<String>,
+    sensors: Option<SensorList>,
+    /// The newest doorbell person event seen, and the last one's start.
+    seen: Option<i64>,
+    last_visitor_ms: Option<i64>,
+    /// Showing a visitor: (camera, since, page ms).
+    visitor: Option<(String, f64)>,
+    generation: u64,
+}
+
+#[derive(Default)]
+pub struct Fridge {
+    shared: Rc<RefCell<Shared>>,
+    /// Awake at night until this page time.
+    awake_until: f64,
+}
+
+/// Local wall-clock parts now: (hour, minute, weekday, day, month).
+fn clock() -> (u32, u32, u32, u32, u32) {
+    let d = js_sys::Date::new_0();
+    (
+        d.get_hours(),
+        d.get_minutes(),
+        d.get_day(),
+        d.get_date(),
+        d.get_month(),
+    )
+}
+
+fn wall_ms() -> f64 {
+    js_sys::Date::now()
+}
+
+fn local_hour(ms: i64) -> u32 {
+    js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(ms as f64)).get_hours()
+}
+
+fn weekday_short(ms: i64, today: bool) -> String {
+    if today {
+        return "Today".into();
+    }
+    let d = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(ms as f64 + 12.0 * 3.6e6));
+    ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][d.get_day() as usize % 7].into()
+}
+
+fn rgb(c: [u8; 3]) -> Color32 {
+    Color32::from_rgb(c[0], c[1], c[2])
+}
+
+impl Fridge {
+    /// Starts following the household, weather, sensors and doorbell
+    /// while signed in. Safe to call again after signing in afresh.
+    pub fn start(&mut self, token: Option<String>, ctx: &egui::Context) {
+        let generation = {
+            let mut s = self.shared.borrow_mut();
+            let g = s.generation + 1;
+            *s = Shared {
+                generation: g,
+                ..Shared::default()
+            };
+            g
+        };
+        let alive = {
+            let sh = self.shared.clone();
+            move || sh.borrow().generation == generation
+        };
+        // The household and the sensors, every minute.
+        {
+            let (sh, ctx, token, alive) = (
+                self.shared.clone(),
+                ctx.clone(),
+                token.clone(),
+                alive.clone(),
+            );
+            wasm_bindgen_futures::spawn_local(async move {
+                while alive() {
+                    match get_text("/api/home", token.as_deref()).await {
+                        Ok(b) => sh.borrow_mut().home = serde_json::from_str(&b).ok(),
+                        Err(e) if e == UNAUTHORIZED => return,
+                        Err(_) => {}
+                    }
+                    if let Ok(b) = get_text("/api/sensors", token.as_deref()).await {
+                        sh.borrow_mut().sensors = serde_json::from_str(&b).ok();
+                    }
+                    ctx.request_repaint();
+                    sleep_ms(60_000).await;
+                }
+            });
+        }
+        // The weather: the server caches it, so asking often is cheap.
+        {
+            let (sh, ctx, token, alive) = (
+                self.shared.clone(),
+                ctx.clone(),
+                token.clone(),
+                alive.clone(),
+            );
+            wasm_bindgen_futures::spawn_local(async move {
+                while alive() {
+                    let wait = match get_text("/api/weather", token.as_deref()).await {
+                        Ok(b) => {
+                            let mut s = sh.borrow_mut();
+                            match serde_json::from_str::<Weather>(&b) {
+                                Ok(w) => {
+                                    s.weather = Some(w);
+                                    s.weather_error = None;
+                                }
+                                Err(e) => s.weather_error = Some(e.to_string()),
+                            }
+                            5 * 60_000
+                        }
+                        Err(e) if e == UNAUTHORIZED => return,
+                        Err(e) => {
+                            sh.borrow_mut().weather_error = Some(e);
+                            60_000
+                        }
+                    };
+                    ctx.request_repaint();
+                    sleep_ms(wait).await;
+                }
+            });
+        }
+        // The doorbell: a person there pops up.
+        {
+            let (sh, ctx) = (self.shared.clone(), ctx.clone());
+            wasm_bindgen_futures::spawn_local(async move {
+                let mut first = true;
+                while alive() {
+                    let cam = sh
+                        .borrow()
+                        .home
+                        .as_ref()
+                        .and_then(|h| h.settings.doorbell.clone());
+                    let Some(cam) = cam else {
+                        sleep_ms(5_000).await;
+                        continue;
+                    };
+                    let from = wall_ms() as i64 - 12 * 3_600_000;
+                    let path = format!("/api/events?from={from}&cameras={cam}");
+                    match get_text(&path, token.as_deref()).await {
+                        Ok(b) => {
+                            let list: EventList = serde_json::from_str(&b).unwrap_or_default();
+                            let now = wall_ms() as i64;
+                            let mut s = sh.borrow_mut();
+                            let people = list
+                                .events
+                                .iter()
+                                .filter(|e| e.label.as_deref() == Some("person"));
+                            if let Some(last) = people.clone().max_by_key(|e| e.start_ms) {
+                                s.last_visitor_ms = Some(last.start_ms);
+                            }
+                            // The first look only learns what's old.
+                            let newest = people.map(|e| e.id).max();
+                            if first {
+                                s.seen = newest;
+                            } else if let Some(v) = new_visitor(&list.events, s.seen, now) {
+                                s.visitor = Some((v.camera.clone(), now_ms()));
+                                s.seen = Some(v.id);
+                            }
+                            first = false;
+                            drop(s);
+                            ctx.request_repaint();
+                        }
+                        Err(e) if e == UNAUTHORIZED => return,
+                        Err(_) => {}
+                    }
+                    sleep_ms(3_000).await;
+                }
+            });
+        }
+    }
+
+    pub fn stop(&mut self) {
+        self.shared.borrow_mut().generation += 1;
+    }
+
+    /// The camera to show live: the doorbell, while someone's there.
+    pub fn visitor_camera(&self) -> Option<String> {
+        let mut s = self.shared.borrow_mut();
+        if let Some((_, since)) = &s.visitor
+            && now_ms() - since > VISITOR_MS
+        {
+            s.visitor = None;
+        }
+        s.visitor.as_ref().map(|(c, _)| c.clone())
+    }
+
+    /// Whether the fridge is in its dark night mode right now (other
+    /// devices showing Today never go dark).
+    pub fn is_night(&self) -> bool {
+        let s = self.shared.borrow();
+        let Some(home) = &s.home else { return false };
+        let (h, m, ..) = clock();
+        home.settings.night.contains(h * 60 + m) && now_ms() > self.awake_until
+    }
+
+    pub fn stats(&self) -> serde_json::Value {
+        let night = self.is_night();
+        let s = self.shared.borrow();
+        serde_json::json!({
+            "people": s.home.as_ref().map_or(0, |h| h.people.len()),
+            "weather": s.weather.is_some(),
+            "visitor": s.visitor.as_ref().map(|v| v.0.clone()),
+            "night": night,
+        })
+    }
+
+    /// Draws the screen into `area`. `garage` is the door's state line and
+    /// dot, if there is one; `video` the visitor's camera. Only the fridge
+    /// (`fridge`) goes dark at night.
+    pub fn ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        area: Rect,
+        garage: Option<(String, Color32)>,
+        admin: bool,
+        fridge: bool,
+        video: Option<(egui::TextureId, (u32, u32))>,
+    ) -> Option<FridgeAction> {
+        BUTTONS.with(|b| b.borrow_mut().clear());
+        let p = ui.painter_at(area);
+        p.rect_filled(area, CornerRadius::ZERO, BG);
+        let touched = ui.input(|i| i.pointer.any_pressed());
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_secs(1));
+
+        if self.visitor_camera().is_some() {
+            self.awake_until = now_ms() + WAKE_MS;
+            return self.visitor_ui(ui, area, video);
+        }
+        if fridge && self.is_night() {
+            // A touch anywhere wakes it for a minute.
+            if touched {
+                self.awake_until = now_ms() + WAKE_MS;
+            }
+            self.night_ui(&p, area);
+            let _ = ui.interact(area, ui.scope_id().with("fridge-night"), Sense::click());
+            return None;
+        }
+
+        let s = self.shared.borrow();
+        let (h, m, wd, day, month) = clock();
+        let pad = (area.width() * 0.035).clamp(20.0, 48.0);
+        let inner = area.shrink(pad);
+        let split = inner.left() + inner.width() * 0.52;
+        let left = Rect::from_min_max(inner.min, pos2(split - pad * 0.5, inner.bottom()));
+        let right = Rect::from_min_max(pos2(split + pad * 0.5, inner.top()), inner.max);
+        // Scale type to the screen: an 11" tablet is about 1200 px wide.
+        let k = (area.width() / 1200.0).clamp(0.7, 1.4);
+
+        // Left: greeting, clock, date.
+        let mut y = left.top();
+        p.text(
+            pos2(left.left(), y),
+            Align2::LEFT_TOP,
+            greeting(h),
+            theme::regular(20.0 * k),
+            TEXT_2,
+        );
+        y += 30.0 * k;
+        let (h12, ap) = match h {
+            0 => (12, "am"),
+            1..=11 => (h, "am"),
+            12 => (12, "pm"),
+            _ => (h - 12, "pm"),
+        };
+        let t = p.text(
+            pos2(left.left() - 4.0 * k, y),
+            Align2::LEFT_TOP,
+            format!("{h12}:{m:02}"),
+            theme::semibold(120.0 * k),
+            TEXT,
+        );
+        p.text(
+            pos2(t.right() + 10.0 * k, t.bottom() - 26.0 * k),
+            Align2::LEFT_BOTTOM,
+            ap,
+            theme::regular(28.0 * k),
+            TEXT_2,
+        );
+        y = t.bottom() - 6.0 * k;
+        p.text(
+            pos2(left.left(), y),
+            Align2::LEFT_TOP,
+            long_date(wd, day, month),
+            theme::regular(28.0 * k),
+            TEXT,
+        );
+        y += 64.0 * k;
+
+        // The weather now.
+        match &s.weather {
+            Some(w) => {
+                let (words, sky) = condition(w.now.code);
+                let icon = 72.0 * k;
+                draw_sky(
+                    &p,
+                    pos2(left.left() + icon / 2.0, y + icon / 2.0),
+                    icon,
+                    sky,
+                    w.now.is_day,
+                );
+                let tr = p.text(
+                    pos2(left.left() + icon + 20.0 * k, y + icon / 2.0),
+                    Align2::LEFT_CENTER,
+                    deg(w.now.temp),
+                    theme::semibold(64.0 * k),
+                    TEXT,
+                );
+                let x = tr.right() + 20.0 * k;
+                p.text(
+                    pos2(x, y + icon / 2.0 - 2.0 * k),
+                    Align2::LEFT_BOTTOM,
+                    words,
+                    theme::regular(22.0 * k),
+                    TEXT,
+                );
+                if let Some(d) = w.days.first() {
+                    p.text(
+                        pos2(x, y + icon / 2.0 + 4.0 * k),
+                        Align2::LEFT_TOP,
+                        format!("High {} · Low {}", deg(d.max), deg(d.min)),
+                        theme::regular(17.0 * k),
+                        TEXT_2,
+                    );
+                }
+                y += icon + 12.0 * k;
+                if let Some(r) = rain_line(w.days.first().and_then(|d| d.rain)) {
+                    p.text(
+                        pos2(left.left(), y),
+                        Align2::LEFT_TOP,
+                        r,
+                        theme::regular(17.0 * k),
+                        ACCENT,
+                    );
+                }
+                y += 40.0 * k;
+                // The next hours, then the next days.
+                let n = 6.min(w.hours.len());
+                let col = left.width() / 6.0;
+                for (i, hr) in w.hours.iter().take(n).enumerate() {
+                    let cx = left.left() + col * (i as f32 + 0.5);
+                    let label = if i == 0 {
+                        "Now".to_string()
+                    } else {
+                        short_hour(local_hour(hr.t_ms))
+                    };
+                    p.text(
+                        pos2(cx, y),
+                        Align2::CENTER_TOP,
+                        label,
+                        theme::regular(14.0 * k),
+                        TEXT_2,
+                    );
+                    draw_sky(
+                        &p,
+                        pos2(cx, y + 42.0 * k),
+                        30.0 * k,
+                        condition(hr.code).1,
+                        (6..19).contains(&local_hour(hr.t_ms)),
+                    );
+                    p.text(
+                        pos2(cx, y + 66.0 * k),
+                        Align2::CENTER_TOP,
+                        deg(hr.temp),
+                        theme::semibold(17.0 * k),
+                        TEXT,
+                    );
+                }
+                y += 112.0 * k;
+                p.hline(left.x_range(), y, Stroke::new(1.0, LINE));
+                y += 18.0 * k;
+                let days: Vec<_> = w.days.iter().take(5).collect();
+                let col = left.width() / days.len().max(1) as f32;
+                for (i, d) in days.iter().enumerate() {
+                    let cx = left.left() + col * (i as f32 + 0.5);
+                    p.text(
+                        pos2(cx, y),
+                        Align2::CENTER_TOP,
+                        weekday_short(d.t_ms, i == 0),
+                        theme::regular(14.0 * k),
+                        TEXT_2,
+                    );
+                    draw_sky(
+                        &p,
+                        pos2(cx, y + 42.0 * k),
+                        30.0 * k,
+                        condition(d.code).1,
+                        true,
+                    );
+                    p.text(
+                        pos2(cx, y + 66.0 * k),
+                        Align2::CENTER_TOP,
+                        format!("{} {}", deg(d.max), deg(d.min)),
+                        theme::regular(15.0 * k),
+                        TEXT,
+                    );
+                }
+            }
+            None => {
+                let msg = match (&s.home, &s.weather_error) {
+                    (Some(h), _) if h.settings.place.is_none() => {
+                        "Set where the house is to see the weather."
+                    }
+                    (_, Some(_)) => "The weather isn't available right now.",
+                    _ => "Getting the weather…",
+                };
+                p.text(
+                    pos2(left.left(), y),
+                    Align2::LEFT_TOP,
+                    msg,
+                    theme::regular(18.0 * k),
+                    TEXT_2,
+                );
+            }
+        }
+
+        // Right: the family, then the house.
+        let mut y = right.top();
+        let card =
+            |y: f32, h: f32| Rect::from_min_size(pos2(right.left(), y), vec2(right.width(), h));
+        let people = s
+            .home
+            .as_ref()
+            .map(|h| h.people.clone())
+            .unwrap_or_default();
+        let fam = card(y, if people.is_empty() { 120.0 } else { 168.0 } * k);
+        panel(&p, fam);
+        p.text(
+            fam.min + vec2(20.0, 18.0) * k,
+            Align2::LEFT_TOP,
+            "Family",
+            theme::semibold(18.0 * k),
+            TEXT,
+        );
+        if people.is_empty() {
+            p.text(
+                fam.min + vec2(20.0, 52.0) * k,
+                Align2::LEFT_TOP,
+                if admin {
+                    "Add the family in Set up."
+                } else {
+                    "No one added yet."
+                },
+                theme::regular(16.0 * k),
+                TEXT_2,
+            );
+        } else {
+            let mut x = fam.left() + 20.0 * k;
+            let mut row = fam.top() + 70.0 * k;
+            for person in &people {
+                let r = 18.0 * k;
+                let name = p.layout_no_wrap(person.name.clone(), theme::regular(17.0 * k), TEXT);
+                let w = r * 2.0 + 10.0 * k + name.size().x + 24.0 * k;
+                if x + w > fam.right() - 12.0 * k && x > fam.left() + 20.0 * k {
+                    x = fam.left() + 20.0 * k;
+                    row += 46.0 * k;
+                }
+                let c = rgb(colour_rgb(&person.colour));
+                p.circle_filled(pos2(x + r, row), r, c.linear_multiply(0.22));
+                p.circle_stroke(pos2(x + r, row), r, Stroke::new(1.5, c));
+                p.text(
+                    pos2(x + r, row),
+                    Align2::CENTER_CENTER,
+                    person.initial(),
+                    theme::semibold(16.0 * k),
+                    c,
+                );
+                p.galley(
+                    pos2(x + r * 2.0 + 10.0 * k, row - name.size().y / 2.0),
+                    name,
+                    TEXT,
+                );
+                x += w;
+            }
+        }
+        p.text(
+            pos2(fam.left() + 20.0 * k, fam.bottom() - 18.0 * k),
+            Align2::LEFT_BOTTOM,
+            "Today's plans will show here once Google Calendar is connected.",
+            theme::regular(13.5 * k),
+            TEXT_3,
+        );
+        y = fam.bottom() + 16.0 * k;
+
+        // The house: garage, rooms, the front door.
+        let rooms: Vec<(String, f64)> = s
+            .sensors
+            .as_ref()
+            .map(|l| {
+                l.sensors
+                    .iter()
+                    .filter(|x| x.status != argus_sensors::Freshness::Offline)
+                    .filter_map(|x| Some((x.name.clone(), x.reading.as_ref()?.temperature?)))
+                    .take(4)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let row_h = 52.0 * k;
+        let rows = garage.is_some() as usize
+            + rooms.len()
+            + s.home
+                .as_ref()
+                .is_some_and(|h| h.settings.doorbell.is_some()) as usize;
+        let house = card(y, 58.0 * k + row_h * rows.max(1) as f32);
+        panel(&p, house);
+        p.text(
+            house.min + vec2(20.0, 18.0) * k,
+            Align2::LEFT_TOP,
+            "House",
+            theme::semibold(18.0 * k),
+            TEXT,
+        );
+        let mut ry = house.top() + 52.0 * k;
+        let mut action = None;
+        let line = |ry: f32| {
+            p.hline(
+                (house.left() + 20.0 * k)..=(house.right() - 20.0 * k),
+                ry,
+                Stroke::new(1.0, LINE),
+            );
+        };
+        if let Some((state, dot)) = &garage {
+            let r = Rect::from_min_size(pos2(house.left(), ry), vec2(house.width(), row_h));
+            let resp = ui.interact(r, ui.scope_id().with("fridge-garage"), Sense::click());
+            remember("garage", r);
+            if resp.clicked() {
+                action = Some(FridgeAction::Garage);
+            }
+            p.text(
+                pos2(r.left() + 20.0 * k, r.center().y),
+                Align2::LEFT_CENTER,
+                "Garage door",
+                theme::regular(17.0 * k),
+                if resp.hovered() { TEXT } else { TEXT_2 },
+            );
+            let tr = p.text(
+                pos2(r.right() - 20.0 * k, r.center().y),
+                Align2::RIGHT_CENTER,
+                state,
+                theme::semibold(17.0 * k),
+                TEXT,
+            );
+            p.circle_filled(pos2(tr.left() - 12.0 * k, r.center().y), 4.5 * k, *dot);
+            ry += row_h;
+        }
+        for (name, t) in &rooms {
+            line(ry);
+            p.text(
+                pos2(house.left() + 20.0 * k, ry + row_h / 2.0),
+                Align2::LEFT_CENTER,
+                name,
+                theme::regular(17.0 * k),
+                TEXT_2,
+            );
+            p.text(
+                pos2(house.right() - 20.0 * k, ry + row_h / 2.0),
+                Align2::RIGHT_CENTER,
+                format!("{t:.1}°"),
+                theme::semibold(17.0 * k),
+                TEXT,
+            );
+            ry += row_h;
+        }
+        if s.home
+            .as_ref()
+            .is_some_and(|h| h.settings.doorbell.is_some())
+        {
+            line(ry);
+            let text = match s.last_visitor_ms {
+                Some(t) => format!("Last visitor {}", crate::ago(wall_ms(), t as f64)),
+                None => "No visitors today".into(),
+            };
+            p.text(
+                pos2(house.left() + 20.0 * k, ry + row_h / 2.0),
+                Align2::LEFT_CENTER,
+                "Front door",
+                theme::regular(17.0 * k),
+                TEXT_2,
+            );
+            p.text(
+                pos2(house.right() - 20.0 * k, ry + row_h / 2.0),
+                Align2::RIGHT_CENTER,
+                text,
+                theme::regular(17.0 * k),
+                TEXT,
+            );
+            ry += row_h;
+        }
+        if rows == 0 {
+            p.text(
+                pos2(house.left() + 20.0 * k, ry + row_h / 2.0),
+                Align2::LEFT_CENTER,
+                "Nothing to show yet.",
+                theme::regular(16.0 * k),
+                TEXT_2,
+            );
+        }
+        drop(s);
+
+        // Bottom right: the cameras, and the setup for the computer.
+        let mut bx = right.right();
+        let by = right.bottom() - 22.0 * k;
+        let mut button = |label: &str, key: &str| -> bool {
+            let g = p.layout_no_wrap(label.into(), theme::regular(16.0 * k), TEXT_2);
+            let r = Rect::from_center_size(
+                pos2(bx - (g.size().x + 40.0 * k) / 2.0, by),
+                vec2(g.size().x + 40.0 * k, 44.0 * k),
+            );
+            let resp = ui.interact(r, ui.scope_id().with(("fridge-btn", key)), Sense::click());
+            remember(key, r);
+            p.rect_filled(r, CornerRadius::same(theme::PILL_RADIUS), SURFACE);
+            p.rect_stroke(
+                r,
+                CornerRadius::same(theme::PILL_RADIUS),
+                Stroke::new(1.0, if resp.hovered() { ACCENT } else { LINE }),
+                StrokeKind::Inside,
+            );
+            p.galley(
+                r.center() - g.size() / 2.0,
+                g,
+                if resp.hovered() { TEXT } else { TEXT_2 },
+            );
+            bx = r.left() - 12.0 * k;
+            resp.clicked()
+        };
+        if button("Cameras", "cameras") {
+            action = Some(FridgeAction::Cameras);
+        }
+        if admin && button("Set up", "setup") {
+            action = Some(FridgeAction::Setup);
+        }
+        let _ = ry;
+        action
+    }
+
+    fn night_ui(&self, p: &egui::Painter, area: Rect) {
+        p.rect_filled(area, CornerRadius::ZERO, Color32::BLACK);
+        let (h, m, wd, day, month) = clock();
+        let k = (area.width() / 1200.0).clamp(0.7, 1.4);
+        let c = area.center() - vec2(0.0, 30.0 * k);
+        let h12 = match h % 12 {
+            0 => 12,
+            x => x,
+        };
+        p.text(
+            c,
+            Align2::CENTER_CENTER,
+            format!("{h12}:{m:02}"),
+            theme::semibold(140.0 * k),
+            TEXT_3.linear_multiply(0.8),
+        );
+        let mut line = long_date(wd, day, month);
+        if let Some(w) = &self.shared.borrow().weather {
+            line = format!("{line} · {}", deg(w.now.temp));
+        }
+        p.text(
+            c + vec2(0.0, 100.0 * k),
+            Align2::CENTER_CENTER,
+            line,
+            theme::regular(22.0 * k),
+            TEXT_3.linear_multiply(0.7),
+        );
+    }
+
+    fn visitor_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        area: Rect,
+        video: Option<(egui::TextureId, (u32, u32))>,
+    ) -> Option<FridgeAction> {
+        let p = ui.painter_at(area);
+        let k = (area.width() / 1200.0).clamp(0.7, 1.4);
+        p.rect_filled(area, CornerRadius::ZERO, BG);
+        let _ = ui.interact(
+            area,
+            ui.scope_id().with("fridge-visitor-bg"),
+            Sense::click(),
+        );
+        p.text(
+            area.left_top() + vec2(32.0, 28.0) * k,
+            Align2::LEFT_TOP,
+            "Someone's at the door",
+            theme::semibold(30.0 * k),
+            TEXT,
+        );
+        let top = area.top() + 90.0 * k;
+        let room = Rect::from_min_max(
+            pos2(area.left() + 32.0 * k, top),
+            pos2(area.right() - 32.0 * k, area.bottom() - 32.0 * k),
+        );
+        let aspect = video.map_or(16.0 / 9.0, |(_, (w, h))| w as f32 / h.max(1) as f32);
+        let size = fit(room.size(), aspect);
+        let r = Rect::from_center_size(room.center(), size);
+        p.rect_filled(r, CornerRadius::same(theme::TILE_RADIUS), SURFACE);
+        match video {
+            Some((tex, _)) => {
+                p.image(
+                    tex,
+                    r,
+                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            }
+            None => {
+                p.text(
+                    r.center(),
+                    Align2::CENTER_CENTER,
+                    "Connecting to the doorbell…",
+                    theme::regular(18.0 * k),
+                    TEXT_2,
+                );
+            }
+        }
+        // Close, top right.
+        let g = p.layout_no_wrap("Close".into(), theme::regular(17.0 * k), TEXT);
+        let cr = Rect::from_center_size(
+            pos2(
+                area.right() - 32.0 * k - (g.size().x + 44.0 * k) / 2.0,
+                area.top() + 46.0 * k,
+            ),
+            vec2(g.size().x + 44.0 * k, 46.0 * k),
+        );
+        let resp = ui.interact(
+            cr,
+            ui.scope_id().with("fridge-visitor-close"),
+            Sense::click(),
+        );
+        remember("close-visitor", cr);
+        p.rect_filled(cr, CornerRadius::same(theme::PILL_RADIUS), SURFACE);
+        p.rect_stroke(
+            cr,
+            CornerRadius::same(theme::PILL_RADIUS),
+            Stroke::new(1.0, ACCENT),
+            StrokeKind::Inside,
+        );
+        p.galley(cr.center() - g.size() / 2.0, g, TEXT);
+        if resp.clicked() {
+            self.shared.borrow_mut().visitor = None;
+        }
+        None
+    }
+}
+
+/// The largest size with `aspect` that fits in `room`.
+fn fit(room: Vec2, aspect: f32) -> Vec2 {
+    if room.x / room.y > aspect {
+        vec2(room.y * aspect, room.y)
+    } else {
+        vec2(room.x, room.x / aspect)
+    }
+}
+
+/// A card: the surface colour with a hairline.
+fn panel(p: &egui::Painter, r: Rect) {
+    p.rect_filled(r, CornerRadius::same(theme::TILE_RADIUS), SURFACE);
+    p.rect_stroke(
+        r,
+        CornerRadius::same(theme::TILE_RADIUS),
+        Stroke::new(1.0, LINE),
+        StrokeKind::Inside,
+    );
+}
+
+/// A small line drawing of the sky, `size` across, centred on `c`.
+fn draw_sky(p: &egui::Painter, c: Pos2, size: f32, sky: Sky, day: bool) {
+    let s = size / 2.0;
+    let w = (size / 26.0).max(1.2);
+    let sun = TEMP_WARM;
+    let cloud = TEXT_2;
+    let rain = ACCENT;
+    let draw_sun = |c: Pos2, r: f32| {
+        if day {
+            p.circle_stroke(c, r * 0.45, Stroke::new(w, sun));
+            for i in 0..8 {
+                let a = i as f32 / 8.0 * TAU;
+                let d = vec2(a.cos(), a.sin());
+                p.line_segment([c + d * r * 0.65, c + d * r * 0.9], Stroke::new(w, sun));
+            }
+        } else {
+            // A crescent: the moon, with the background bitten out.
+            p.circle_filled(c, r * 0.55, TEXT_2);
+            p.circle_filled(c + vec2(r * 0.28, -r * 0.18), r * 0.48, BG);
+        }
+    };
+    let draw_cloud = |c: Pos2, r: f32| {
+        let pts = [
+            (vec2(-0.45, 0.1), 0.32),
+            (vec2(-0.1, -0.12), 0.42),
+            (vec2(0.32, 0.05), 0.34),
+        ];
+        for (o, rr) in pts {
+            p.circle_filled(c + o * r, rr * r, SURFACE);
+            p.circle_stroke(c + o * r, rr * r, Stroke::new(w, cloud));
+        }
+        p.rect_filled(
+            Rect::from_min_max(c + vec2(-0.45, 0.1) * r, c + vec2(0.32, 0.39) * r),
+            CornerRadius::ZERO,
+            SURFACE,
+        );
+        p.line_segment(
+            [c + vec2(-0.45, 0.42) * r, c + vec2(0.32, 0.39) * r],
+            Stroke::new(w, cloud),
+        );
+    };
+    match sky {
+        Sky::Clear => draw_sun(c, s),
+        Sky::PartlyCloudy => {
+            draw_sun(c + vec2(-0.25, -0.25) * s, s * 0.8);
+            draw_cloud(c + vec2(0.15, 0.2) * s, s * 0.85);
+        }
+        Sky::Cloudy => draw_cloud(c, s),
+        Sky::Fog => {
+            for i in 0..3 {
+                let y = c.y + (i as f32 - 1.0) * s * 0.35;
+                p.line_segment(
+                    [pos2(c.x - s * 0.7, y), pos2(c.x + s * 0.7, y)],
+                    Stroke::new(w, cloud),
+                );
+            }
+        }
+        Sky::Drizzle | Sky::Rain | Sky::Storm | Sky::Snow => {
+            draw_cloud(c + vec2(0.0, -0.2) * s, s);
+            let drops = if sky == Sky::Drizzle { 2 } else { 3 };
+            for i in 0..drops {
+                let x = c.x + (i as f32 - (drops - 1) as f32 / 2.0) * s * 0.4;
+                let y0 = c.y + s * 0.35;
+                match sky {
+                    Sky::Snow => {
+                        p.circle_filled(pos2(x, y0 + s * 0.2), w * 1.3, TEXT);
+                    }
+                    Sky::Storm if i == 1 => {
+                        p.line_segment(
+                            [pos2(x + s * 0.1, y0), pos2(x - s * 0.1, y0 + s * 0.3)],
+                            Stroke::new(w * 1.2, sun),
+                        );
+                        p.line_segment(
+                            [
+                                pos2(x - s * 0.1, y0 + s * 0.3),
+                                pos2(x + s * 0.08, y0 + s * 0.55),
+                            ],
+                            Stroke::new(w * 1.2, sun),
+                        );
+                    }
+                    _ => {
+                        p.line_segment(
+                            [pos2(x + s * 0.06, y0), pos2(x - s * 0.06, y0 + s * 0.4)],
+                            Stroke::new(w, rain),
+                        );
+                    }
+                }
+            }
+        }
+    }
+}

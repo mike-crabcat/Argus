@@ -52,6 +52,7 @@ async fn server_with(web_root: Option<std::path::PathBuf>) -> (String, Arc<LiveS
         zigbee: None,
         sensors: None,
         garage: None,
+        home: None,
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();

@@ -93,6 +93,11 @@ impl Phones {
             .is_some_and(|i| i.role == "admin")
     }
 
+    /// Whether this is the fridge tablet; `None` until the server said.
+    pub fn is_fridge(&self) -> Option<bool> {
+        self.state.borrow().info.as_ref().map(ServerInfo::is_fridge)
+    }
+
     pub fn count(&self) -> usize {
         self.state.borrow().devices.len()
     }

@@ -2,6 +2,8 @@
 
 mod alerts;
 mod app;
+mod family;
+mod fridge;
 mod garage;
 mod garage_setup;
 mod phones;
