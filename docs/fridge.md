@@ -80,6 +80,32 @@ family reminder, or if they have no phone with notifications on) and shows
 it at the top of Today until someone ticks it off. A repeating one moves to
 its next time when ticked, and rings again next time even if nobody did.
 
+## Voice
+
+Tap the round microphone on Today and talk: "add milk and eggs to the
+shopping list", "what's on tomorrow?", "remind Jack about swimming at 4
+every Monday", "is the garage shut?". Argus answers out loud and shows
+captions of both sides; **Done** (or 30 seconds of quiet) hangs up.
+
+Voice uses OpenAI's realtime speech model (`gpt-realtime-2.1`, or the
+cheaper `-mini`). To turn it on, make an API key at
+[platform.openai.com](https://platform.openai.com/api-keys) and paste it in
+**Set up > Voice**, where you can also pick the model and the voice. The key
+stays on the Argus server (`<storage>/voice.json`, readable only by Argus);
+the tablet sends its microphone straight to OpenAI over WebRTC, but the call
+is started by Argus and every action the model asks for runs on Argus, as
+the device that's talking. A phone that belongs to someone tells the model
+who's speaking, so "remind me" means them.
+
+What voice can do: read, add to and tick off lists; read, add and tick off
+reminders; read the calendar and add events; the weather; and how the house
+is (the garage door and room temperatures). It can't open or close the
+garage door.
+
+Cost is a rough guess until it's been measured: about US$0.50 to US$1.50
+for ten minutes of talking on the full model, a third of that on mini.
+Microphones need HTTPS (or `localhost`), the same as notifications.
+
 ## Tablet
 
 A Samsung Galaxy Tab A11+ (or any Android tablet) running
@@ -100,6 +126,10 @@ Lists: `GET|POST /api/lists` (`?after=version` long-polls),
 `PUT|DELETE /api/lists/{id}/items/{item}`, `POST /api/lists/{id}/clear`.
 Reminders: `GET|POST /api/reminders`, `PUT|DELETE /api/reminders/{id}`.
 See `crates/argus-server/src/lists.rs` and `reminders.rs`.
+
+Voice: `GET /api/voice`, `PUT /api/voice/settings` (main token only),
+`POST /api/voice/call` (an SDP offer in, the answer out) and
+`POST /api/voice/tool`. See `crates/argus-server/src/voice.rs`.
 
 The calendar: `GET /api/calendar`, `PUT|DELETE /api/calendar/key`,
 `POST /api/calendar/calendars`, `PUT|DELETE /api/calendar/calendars/{id}`,

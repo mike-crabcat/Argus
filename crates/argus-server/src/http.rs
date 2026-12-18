@@ -46,6 +46,7 @@
 //!   for the fridge screen (see [`crate::home`]).
 //! * `/api/lists/...`, `/api/reminders/...`: the family's lists and
 //!   reminders (see [`crate::lists`], [`crate::reminders`]).
+//! * `/api/voice/...`: talking to Argus (see [`crate::voice`]).
 //! * `/api/calendar/...`: the family calendar, kept in Google (see
 //!   [`crate::calendar`]).
 //! * `/api/garage/...`: the garage door: state, open, close, stop (any
@@ -126,6 +127,8 @@ pub struct AppState {
     pub lists: Option<Arc<crate::lists::Lists>>,
     /// Reminders. None disables the reminder routes.
     pub reminders: Option<Arc<crate::reminders::Reminders>>,
+    /// Talking to Argus (OpenAI Realtime). None disables the voice routes.
+    pub voice: Option<Arc<crate::voice::Voice>>,
 }
 
 /// Who made a request, set by the auth middleware.
@@ -344,6 +347,19 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/reminders/{id}",
             axum::routing::put(crate::reminders::http::edit).delete(crate::reminders::http::remove),
+        )
+        .route("/api/voice", get(crate::voice::http::status))
+        .route(
+            "/api/voice/settings",
+            axum::routing::put(crate::voice::http::put_settings),
+        )
+        .route(
+            "/api/voice/call",
+            axum::routing::post(crate::voice::http::call),
+        )
+        .route(
+            "/api/voice/tool",
+            axum::routing::post(crate::voice::http::tool),
         )
         .route("/api/calendar", get(crate::calendar::http::status))
         .route(

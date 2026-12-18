@@ -45,6 +45,8 @@ struct Shared {
     devices: Vec<Device>,
     places: Vec<Place>,
     cal: Option<CalStatus>,
+    /// `/api/voice`: configured, model, voice, models, voices.
+    voice: Option<Value>,
     error: Option<String>,
     busy: bool,
 }
@@ -62,6 +64,8 @@ pub struct Family {
     key_text: String,
     /// A calendar to add: its id or Gmail address.
     cal_id: String,
+    /// The OpenAI API key, pasted.
+    voice_key: String,
 }
 
 fn rgb(c: [u8; 3]) -> Color32 {
@@ -90,6 +94,7 @@ impl Family {
             let home = get_text("/api/home", token.as_deref()).await;
             let devices = get_text("/api/devices", token.as_deref()).await;
             let cal = get_text("/api/calendar", token.as_deref()).await;
+            let voice = get_text("/api/voice", token.as_deref()).await;
             let mut s = sh.borrow_mut();
             match home.and_then(|b| serde_json::from_str::<HomeInfo>(&b).map_err(|e| e.to_string()))
             {
@@ -104,6 +109,7 @@ impl Family {
             s.cal = cal
                 .ok()
                 .and_then(|b| serde_json::from_str::<CalStatus>(&b).ok());
+            s.voice = voice.ok().and_then(|b| serde_json::from_str(&b).ok());
             drop(s);
             ctx.request_repaint();
         });
@@ -177,13 +183,14 @@ impl Family {
         p.vline(panel.left() + 0.5, panel.y_range(), Stroke::new(1.0, LINE));
         let _ = ui.interact(panel, ui.scope_id().with("family-bg"), Sense::click());
         let inner = panel.shrink2(vec2(16.0, 12.0));
-        let (home, devices, places, cal, error, busy) = {
+        let (home, devices, places, cal, voice, error, busy) = {
             let s = self.shared.borrow();
             (
                 s.home.clone(),
                 s.devices.clone(),
                 s.places.clone(),
                 s.cal.clone(),
+                s.voice.clone(),
                 s.error.clone(),
                 s.busy,
             )
@@ -221,11 +228,141 @@ impl Family {
                     self.people_ui(ui, &home, &token, &ctx);
                     self.devices_ui(ui, &home, &devices, &token, &ctx);
                     self.calendar_ui(ui, &home, cal.as_ref(), &token, &ctx);
+                    self.voice_ui(ui, voice.as_ref(), &token, &ctx);
                     self.place_ui(ui, &home, &places, &token, &ctx);
                     self.night_ui(ui, &home, &token, &ctx);
                     self.doorbell_ui(ui, &home, &token, &ctx);
                 });
         });
+    }
+
+    fn voice_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        voice: Option<&Value>,
+        token: &Option<String>,
+        ctx: &egui::Context,
+    ) {
+        section(ui, "Voice");
+        let Some(v) = voice else {
+            note(ui, "Not available.", TEXT_3);
+            return;
+        };
+        let names = |key: &str| -> Vec<String> {
+            v[key]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|x| x.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default()
+        };
+        if v["configured"] != true {
+            note(
+                ui,
+                "Talk to Argus from the Today screen: \"add milk to the shopping list\", \
+                 \"remind Jack about swimming at 4\", \"what's on tomorrow?\". Argus uses \
+                 OpenAI's realtime speech model, so it needs an OpenAI API key (a rough \
+                 guess: US$0.50 to US$1.50 for ten minutes of talking).",
+                TEXT_2,
+            );
+            note(
+                ui,
+                "At platform.openai.com: API keys, Create new secret key. Copy it and paste \
+                 it here. Argus keeps it on the server; it never goes to phones or the \
+                 fridge.",
+                TEXT_2,
+            );
+            let edit = ui.add(
+                egui::TextEdit::singleline(&mut self.voice_key)
+                    .hint_text("sk-…")
+                    .password(true)
+                    .font(theme::regular(13.0))
+                    .desired_width(f32::INFINITY),
+            );
+            BUTTONS.with(|b| {
+                let r = edit.rect;
+                b.borrow_mut().push((
+                    "voice-key".into(),
+                    [r.min.x, r.min.y, r.width(), r.height()],
+                ))
+            });
+            let ok = !self.voice_key.trim().is_empty();
+            if pill(ui, "Turn on voice", "voice-on", Kind::Primary, ok).clicked() && ok {
+                let key = std::mem::take(&mut self.voice_key);
+                self.save(
+                    "PUT",
+                    "/api/voice/settings".into(),
+                    Some(json!({ "api_key": key.trim() })),
+                    token.clone(),
+                    ctx,
+                );
+            }
+            return;
+        }
+        note(
+            ui,
+            "Voice is on. Tap the microphone on the Today screen and talk; it hangs up \
+             after 30 seconds of quiet. Voice can read and change lists, reminders and the \
+             calendar, and say how the house is, but it can't open the garage.",
+            TEXT_2,
+        );
+        let model = v["model"].as_str().unwrap_or_default().to_owned();
+        let speaker = v["voice"].as_str().unwrap_or_default().to_owned();
+        let mut change = None;
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new("Model")
+                    .font(theme::regular(13.0))
+                    .color(TEXT_2),
+            );
+            egui::ComboBox::from_id_salt("voice-model")
+                .selected_text(model_label(&model))
+                .width(170.0)
+                .show_ui(ui, |ui| {
+                    for m in names("models") {
+                        if ui.selectable_label(m == model, model_label(&m)).clicked() {
+                            change = Some(json!({ "model": m }));
+                        }
+                    }
+                });
+            ui.label(
+                egui::RichText::new("Voice")
+                    .font(theme::regular(13.0))
+                    .color(TEXT_2),
+            );
+            egui::ComboBox::from_id_salt("voice-voice")
+                .selected_text(title_case(&speaker))
+                .width(100.0)
+                .show_ui(ui, |ui| {
+                    for name in names("voices") {
+                        if ui
+                            .selectable_label(name == speaker, title_case(&name))
+                            .clicked()
+                        {
+                            change = Some(json!({ "voice": name }));
+                        }
+                    }
+                });
+        });
+        note(
+            ui,
+            "Best is the most capable; Mini costs about a third as much.",
+            TEXT_3,
+        );
+        if pill(ui, "Turn off voice", "voice-off", Kind::Danger, true).clicked() {
+            change = Some(json!({ "api_key": "" }));
+        }
+        if let Some(c) = change {
+            self.save(
+                "PUT",
+                "/api/voice/settings".into(),
+                Some(c),
+                token.clone(),
+                ctx,
+            );
+        }
     }
 
     fn people_ui(
@@ -883,6 +1020,21 @@ fn note(ui: &mut egui::Ui, text: &str, color: Color32) {
         )
         .wrap(),
     );
+}
+
+fn model_label(m: &str) -> String {
+    if m.ends_with("-mini") {
+        format!("Mini ({m})")
+    } else {
+        format!("Best ({m})")
+    }
+}
+
+fn title_case(s: &str) -> String {
+    let mut c = s.chars();
+    c.next()
+        .map(|f| f.to_uppercase().chain(c).collect())
+        .unwrap_or_default()
 }
 
 fn section(ui: &mut egui::Ui, title: &str) {
