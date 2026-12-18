@@ -6,6 +6,7 @@ pub mod config;
 pub mod detect;
 pub mod devices;
 pub mod garage;
+pub mod home;
 pub mod http;
 pub mod live;
 pub mod mqtt;
@@ -23,6 +24,7 @@ pub mod stills;
 pub mod summaries;
 pub mod timearg;
 pub mod triggers;
+pub mod weather;
 pub mod zigbee;
 
 /// Now, Unix ms.

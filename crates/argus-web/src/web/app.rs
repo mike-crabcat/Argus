@@ -11,6 +11,8 @@ use eframe::egui::{
 use eframe::egui_wgpu::RenderState;
 
 use super::alerts::{AlertAction, Alerts};
+use super::family::Family;
+use super::fridge::{Fridge, FridgeAction};
 use super::garage::Garage;
 use super::phones::Phones;
 use super::plan::{MapAction, PlanView};
@@ -29,6 +31,8 @@ use crate::{Camera, CameraList, layout};
 
 const GAP: f32 = 8.0;
 const RECONNECT_MS: f64 = 2000.0;
+/// The fridge goes back to the Today screen after this long untouched, ms.
+const FRIDGE_IDLE_MS: f64 = 3.0 * 60_000.0;
 /// How much history the replay timeline shows.
 const TIMELINE_MS: f64 = 3_600_000.0;
 const TIMELINE_H: f32 = 64.0;
@@ -106,6 +110,20 @@ pub struct App {
     open_garage: bool,
     /// Signed out: the code another device approves to sign this one in.
     code_signin: CodeSignIn,
+    /// The Today screen, and whether it's showing instead of the cameras.
+    fridge: Fridge,
+    today: bool,
+    /// This device is the fridge tablet: Today is home, the bar hides.
+    fridge_device: bool,
+    /// Whether we've looked at what kind of device this is since signing in.
+    kind_checked: bool,
+    /// The doorbell camera, live, while a visitor shows.
+    visitor_tile: Option<Tile>,
+    /// When the screen was last touched (page ms), for the fridge's
+    /// return to Today.
+    last_touch_ms: f64,
+    /// People, devices, place, night, doorbell (admin only).
+    family: Family,
 }
 
 impl App {
@@ -125,6 +143,9 @@ impl App {
         // Notification links: ?t=MS&camera=NAME (replay), ?brief=1 or
         // ?spend=1.
         let (open_at, show_brief, open_spend, open_garage) = link_params();
+        let today = web_sys::window()
+            .and_then(|w| w.location().search().ok())
+            .is_some_and(|q| q.contains("today"));
         let cameras = Rc::new(RefCell::new(Cameras::Loading));
         fetch_cameras(&cameras, token.clone(), &cc.egui_ctx);
         let backend = cc
@@ -164,6 +185,13 @@ impl App {
             garage_tile: None,
             open_garage,
             code_signin: CodeSignIn::default(),
+            fridge: Fridge::default(),
+            today,
+            fridge_device: false,
+            kind_checked: false,
+            visitor_tile: None,
+            last_touch_ms: 0.0,
+            family: Family::default(),
         }
     }
 
@@ -177,6 +205,14 @@ impl App {
     /// Opens live tiles once the camera list is in, and reopens failed ones.
     fn connect(&mut self, ctx: &egui::Context, rs: &RenderState) {
         if self.replay.is_some() || self.map.is_some() {
+            return;
+        }
+        // Today shows no camera grid: no streams meanwhile.
+        if self.today {
+            for t in self.tiles.iter_mut() {
+                t.release(rs);
+            }
+            self.tiles.clear();
             return;
         }
         let cams = match &*self.cameras.borrow() {
@@ -239,6 +275,13 @@ impl App {
         if let Some(mut t) = self.garage_tile.take() {
             t.release(rs);
         }
+        self.fridge.stop();
+        self.family.close();
+        if let Some(mut t) = self.visitor_tile.take() {
+            t.release(rs);
+        }
+        self.fridge_device = false;
+        self.kind_checked = false;
         self.map = None;
         self.phones_loaded = false;
         *self.cameras.borrow_mut() = Cameras::NeedToken(None);
@@ -503,7 +546,9 @@ impl App {
         });
         let json = serde_json::json!({
             "backend": self.backend,
-            "mode": if self.replay.is_some() {
+            "mode": if self.today {
+                "today"
+            } else if self.replay.is_some() {
                 "replay"
             } else if self.map.is_some() {
                 "map"
@@ -536,6 +581,12 @@ impl App {
             "zigbee": self.zigbee.stats(),
             "spend": self.spend.stats(),
             "garage": self.garage.stats(),
+            "today": self.today,
+            "fridge_device": self.fridge_device,
+            "fridge": self.fridge.stats(),
+            "fridge_buttons": super::fridge::buttons(),
+            "family_open": self.family.is_open(),
+            "family_buttons": super::family::buttons(),
         })
         .to_string();
         if let Some(w) = web_sys::window() {
@@ -591,11 +642,29 @@ impl App {
         let pill = |x_right: f32, w: f32| {
             Rect::from_center_size(pos2(x_right - w / 2.0, cy), vec2(w, 26.0))
         };
-        let seg = pill(bar.right() - 12.0, if narrow { 186.0 } else { 216.0 });
-        let (live_r, rest) = seg.split_left_right_at_fraction(1.0 / 3.0);
+        // Wide screens also get TODAY, the fridge screen, first.
+        let with_today = !narrow;
+        let seg = pill(
+            bar.right() - 12.0,
+            if narrow {
+                186.0
+            } else if with_today {
+                288.0
+            } else {
+                216.0
+            },
+        );
+        let (today_r, seg3) = if with_today {
+            let (a, b) = seg.split_left_right_at_fraction(0.25);
+            (Some(a), b)
+        } else {
+            (None, seg)
+        };
+        let (live_r, rest) = seg3.split_left_right_at_fraction(1.0 / 3.0);
         let (replay_r, map_r) = rest.split_left_right_at_fraction(0.5);
-        let in_replay = self.replay.is_some();
-        let in_map = self.map.is_some();
+        let in_today = self.today;
+        let in_replay = self.replay.is_some() && !in_today;
+        let in_map = self.map.is_some() && !in_today;
         p.rect_filled(seg, CornerRadius::same(theme::PILL_RADIUS), SURFACE);
         p.rect_stroke(
             seg,
@@ -603,12 +672,11 @@ impl App {
             Stroke::new(1.0, LINE),
             StrokeKind::Inside,
         );
-        let active = if in_replay {
-            replay_r
-        } else if in_map {
-            map_r
-        } else {
-            live_r
+        let active = match today_r {
+            Some(t) if in_today => t,
+            _ if in_replay => replay_r,
+            _ if in_map => map_r,
+            _ => live_r,
         };
         p.rect_stroke(
             active.shrink(2.0),
@@ -616,7 +684,8 @@ impl App {
             Stroke::new(1.0, ACCENT),
             StrokeKind::Inside,
         );
-        let on = live > 0 && !in_replay && !in_map;
+        let elsewhere = in_replay || in_map || in_today;
+        let on = live > 0 && !elsewhere;
         p.circle_filled(
             pos2(live_r.left() + 17.0, cy),
             3.5,
@@ -627,8 +696,17 @@ impl App {
             Align2::LEFT_CENTER,
             "LIVE",
             theme::mono(11.0),
-            if in_replay || in_map { TEXT_2 } else { TEXT },
+            if elsewhere { TEXT_2 } else { TEXT },
         );
+        if let Some(tr) = today_r {
+            p.text(
+                tr.center(),
+                Align2::CENTER_CENTER,
+                "TODAY",
+                theme::mono(11.0),
+                if in_today { TEXT } else { TEXT_2 },
+            );
+        }
         p.text(
             replay_r.center(),
             Align2::CENTER_CENTER,
@@ -644,13 +722,22 @@ impl App {
             if in_map { TEXT } else { TEXT_2 },
         );
         let id = ui.scope_id();
-        if ui
-            .interact(live_r, id.with("live"), Sense::click())
-            .clicked()
-            && (in_replay || in_map)
+        if let Some(tr) = today_r
+            && ui.interact(tr, id.with("today"), Sense::click()).clicked()
+            && !in_today
         {
             self.stop_replay(rs);
             self.map = None;
+            self.today = true;
+        }
+        if ui
+            .interact(live_r, id.with("live"), Sense::click())
+            .clicked()
+            && (in_replay || in_map || in_today)
+        {
+            self.stop_replay(rs);
+            self.map = None;
+            self.today = false;
         }
         if ui
             .interact(replay_r, id.with("replay"), Sense::click())
@@ -658,16 +745,22 @@ impl App {
             && !in_replay
         {
             self.map = None;
+            self.today = false;
             let t = now_us() as f64 / 1000.0 - 60_000.0;
             self.start_replay(ui.ctx(), rs, t);
         }
         if ui.interact(map_r, id.with("map"), Sense::click()).clicked() && !in_map {
+            self.today = false;
             self.start_map(ui.ctx(), rs);
         }
 
         for (k, r) in [("live", live_r), ("replay", replay_r), ("map", map_r)] {
             self.bar_buttons
                 .push((k.into(), [r.min.x, r.min.y, r.width(), r.height()]));
+        }
+        if let Some(r) = today_r {
+            self.bar_buttons
+                .push(("today".into(), [r.min.x, r.min.y, r.width(), r.height()]));
         }
         let stats_r = if narrow {
             Rect::from_min_size(pos2(seg.left(), cy), vec2(0.0, 0.0))
@@ -1353,6 +1446,55 @@ impl eframe::App for App {
             self.zigbee.probe(self.token.clone(), ctx);
             self.spend.probe(self.token.clone(), ctx);
             self.garage.probe(self.token.clone(), ctx);
+            self.fridge.start(self.token.clone(), ctx);
+            self.kind_checked = false;
+        }
+        // The fridge tablet opens on Today, once we know what we are.
+        if !self.kind_checked
+            && let Some(fridge) = self.phones.is_fridge()
+        {
+            self.kind_checked = true;
+            self.fridge_device = fridge;
+            if fridge {
+                self.today = true;
+            }
+        }
+        let touched = ctx.input(|i| i.pointer.any_pressed() || i.pointer.is_moving());
+        if touched {
+            self.last_touch_ms = now_ms();
+        }
+        if self.fridge_device && !self.today && now_ms() - self.last_touch_ms > FRIDGE_IDLE_MS {
+            self.stop_replay(&rs);
+            self.map = None;
+            self.set_focus(None);
+            self.today = true;
+        }
+        // A visitor at the doorbell: their camera, live, over everything.
+        let visitor = if self.today || self.fridge_device {
+            self.fridge.visitor_camera()
+        } else {
+            None
+        };
+        if visitor.is_some() && !self.today {
+            self.stop_replay(&rs);
+            self.map = None;
+            self.today = true;
+        }
+        let stale = match (&visitor, &self.visitor_tile) {
+            (Some(c), Some(t)) => {
+                t.camera != *c || (t.failed() && now_ms() - t.opened_ms > RECONNECT_MS)
+            }
+            (None, Some(_)) => true,
+            _ => false,
+        };
+        if stale && let Some(mut t) = self.visitor_tile.take() {
+            t.release(&rs);
+        }
+        if let (Some(c), None) = (&visitor, &self.visitor_tile) {
+            self.visitor_tile = Some(Tile::open(ctx, c, "sub", self.token.as_deref()));
+        }
+        if let Some(t) = &mut self.visitor_tile {
+            t.update(&rs);
         }
         if self.garage.take_want_zigbee() {
             self.zigbee.show(self.token.clone(), ctx);
@@ -1384,11 +1526,15 @@ impl eframe::App for App {
             self.spend.show(self.token.clone(), ctx);
         }
 
-        egui::Panel::top("bar")
-            .exact_size(44.0)
-            .show_separator_line(false)
-            .frame(egui::Frame::NONE.fill(BG))
-            .show(ui, |ui| self.top_bar(ui, &rs));
+        // The fridge on Today is all screen: no bar.
+        let bare = self.today && self.fridge_device;
+        if !bare {
+            egui::Panel::top("bar")
+                .exact_size(44.0)
+                .show_separator_line(false)
+                .frame(egui::Frame::NONE.fill(BG))
+                .show(ui, |ui| self.top_bar(ui, &rs));
+        }
         if self.replay.is_some() {
             egui::Panel::bottom("timeline")
                 .exact_size(TIMELINE_H)
@@ -1406,6 +1552,31 @@ impl eframe::App for App {
                 };
                 if let Some(error) = need {
                     self.token_prompt(ui, area, error);
+                    return;
+                }
+                if self.today {
+                    let full = ui.max_rect().expand(GAP);
+                    let admin = self.phones.is_admin();
+                    let video = self.visitor_tile.as_mut().and_then(|t| t.view().texture);
+                    let fridge = self.fridge_device;
+                    let action = self
+                        .fridge
+                        .ui(ui, full, self.garage.pill(), admin, fridge, video);
+                    match action {
+                        Some(FridgeAction::Garage) => {
+                            self.family.close();
+                            self.garage.show();
+                        }
+                        Some(FridgeAction::Cameras) => {
+                            self.today = false;
+                            self.last_touch_ms = now_ms();
+                        }
+                        Some(FridgeAction::Setup) => {
+                            self.garage.close();
+                            self.family.show(self.token.clone(), ui.ctx());
+                        }
+                        None => {}
+                    }
                     return;
                 }
                 if self.map.is_some() {
@@ -1581,6 +1752,24 @@ impl eframe::App for App {
                     .show(ctx, |ui| {
                         ui.set_min_size(panel.size());
                         self.garage.ui(ui, panel, token, video);
+                    });
+            }
+        }
+        if self.family.is_open() {
+            if !self.today || self.garage.is_open() {
+                self.family.close();
+            } else {
+                let c = ctx.content_rect();
+                let w = c.width().min(super::family::WIDTH);
+                let top = if bare { c.top() } else { c.top() + 44.0 };
+                let panel = Rect::from_min_max(pos2(c.right() - w, top), c.max);
+                let token = self.token.clone();
+                egui::Area::new(egui::Id::unique("argus-family"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(panel.min)
+                    .show(ctx, |ui| {
+                        ui.set_min_size(panel.size());
+                        self.family.ui(ui, panel, token);
                     });
             }
         }

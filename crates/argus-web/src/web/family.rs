@@ -1,0 +1,697 @@
+//! Set up (computer only): the people Argus knows, which device is the
+//! fridge and whose phone is whose, where the house is (for the weather),
+//! the night hours and the doorbell camera. Opened from the Today screen.
+//! Every change is saved as it's made.
+
+use std::cell::RefCell;
+use std::rc::Rc;
+
+use eframe::egui::{self, Color32, CornerRadius, Rect, Sense, Stroke, vec2};
+use serde_json::{Value, json};
+
+use super::phones::{Kind, draw_pill};
+use super::theme::{self, ACCENT, ALERT, BG, LINE, TEXT, TEXT_2, TEXT_3};
+use super::{get_text, request};
+use crate::home::{HomeInfo, Night, PALETTE, Place, PlaceList, ROLES, colour_rgb, parse_hm};
+use crate::{Device, DeviceList};
+
+pub const WIDTH: f32 = 460.0;
+
+thread_local! {
+    static BUTTONS: RefCell<Vec<(String, [f32; 4])>> = const { RefCell::new(Vec::new()) };
+}
+
+pub fn buttons() -> Vec<(String, [f32; 4])> {
+    BUTTONS.with(|b| b.borrow().clone())
+}
+
+fn pill(ui: &mut egui::Ui, label: &str, key: &str, kind: Kind, enabled: bool) -> egui::Response {
+    let r = draw_pill(ui, label, kind, enabled);
+    let rect = r.rect;
+    BUTTONS.with(|b| {
+        b.borrow_mut().push((
+            key.to_owned(),
+            [rect.min.x, rect.min.y, rect.width(), rect.height()],
+        ))
+    });
+    r
+}
+
+#[derive(Default)]
+struct Shared {
+    home: Option<HomeInfo>,
+    devices: Vec<Device>,
+    places: Vec<Place>,
+    error: Option<String>,
+    busy: bool,
+}
+
+#[derive(Default)]
+pub struct Family {
+    shared: Rc<RefCell<Shared>>,
+    open: bool,
+    new_name: String,
+    /// The person being edited: (id, name typed so far).
+    editing: Option<(String, String)>,
+    place_query: String,
+    night: Option<Night>,
+}
+
+fn rgb(c: [u8; 3]) -> Color32 {
+    Color32::from_rgb(c[0], c[1], c[2])
+}
+
+impl Family {
+    pub fn is_open(&self) -> bool {
+        self.open
+    }
+
+    pub fn close(&mut self) {
+        self.open = false;
+        self.editing = None;
+    }
+
+    pub fn show(&mut self, token: Option<String>, ctx: &egui::Context) {
+        self.open = true;
+        self.night = None;
+        self.reload(token, ctx);
+    }
+
+    fn reload(&self, token: Option<String>, ctx: &egui::Context) {
+        let (sh, ctx) = (self.shared.clone(), ctx.clone());
+        wasm_bindgen_futures::spawn_local(async move {
+            let home = get_text("/api/home", token.as_deref()).await;
+            let devices = get_text("/api/devices", token.as_deref()).await;
+            let mut s = sh.borrow_mut();
+            match home.and_then(|b| serde_json::from_str::<HomeInfo>(&b).map_err(|e| e.to_string()))
+            {
+                Ok(h) => s.home = Some(h),
+                Err(e) => s.error = Some(e),
+            }
+            if let Ok(d) = devices
+                .and_then(|b| serde_json::from_str::<DeviceList>(&b).map_err(|e| e.to_string()))
+            {
+                s.devices = d.devices;
+            }
+            drop(s);
+            ctx.request_repaint();
+        });
+    }
+
+    /// Sends a change, then reloads everything.
+    fn save(
+        &self,
+        method: &'static str,
+        path: String,
+        body: Option<Value>,
+        token: Option<String>,
+        ctx: &egui::Context,
+    ) {
+        let (sh, ctx2) = (self.shared.clone(), ctx.clone());
+        let me = Family {
+            shared: self.shared.clone(),
+            ..Family::default()
+        };
+        {
+            let mut s = sh.borrow_mut();
+            s.busy = true;
+            s.error = None;
+        }
+        wasm_bindgen_futures::spawn_local(async move {
+            let body = body.map(|b| b.to_string());
+            let r = request(method, &path, body.as_deref(), token.as_deref()).await;
+            {
+                let mut s = sh.borrow_mut();
+                s.busy = false;
+                if let Err(e) = r {
+                    s.error = Some(e);
+                }
+            }
+            me.reload(token, &ctx2);
+        });
+    }
+
+    fn find_places(&self, q: String, token: Option<String>, ctx: &egui::Context) {
+        let (sh, ctx) = (self.shared.clone(), ctx.clone());
+        sh.borrow_mut().busy = true;
+        wasm_bindgen_futures::spawn_local(async move {
+            let path = format!("/api/home/places?q={}", js_sys::encode_uri_component(&q));
+            let r = get_text(&path, token.as_deref()).await;
+            let mut s = sh.borrow_mut();
+            s.busy = false;
+            match r.and_then(|b| serde_json::from_str::<PlaceList>(&b).map_err(|e| e.to_string())) {
+                Ok(l) if l.places.is_empty() => {
+                    s.places.clear();
+                    s.error = Some(format!("No place called {q} found."));
+                }
+                Ok(l) => {
+                    s.places = l.places;
+                    s.error = None;
+                }
+                Err(e) => s.error = Some(e),
+            }
+            drop(s);
+            ctx.request_repaint();
+        });
+    }
+
+    pub fn ui(&mut self, ui: &mut egui::Ui, panel: Rect, token: Option<String>) {
+        BUTTONS.with(|b| b.borrow_mut().clear());
+        if !self.open {
+            return;
+        }
+        let ctx = ui.ctx().clone();
+        let p = ui.painter().clone();
+        p.rect_filled(panel, CornerRadius::ZERO, BG);
+        p.vline(panel.left() + 0.5, panel.y_range(), Stroke::new(1.0, LINE));
+        let _ = ui.interact(panel, ui.scope_id().with("family-bg"), Sense::click());
+        let inner = panel.shrink2(vec2(16.0, 12.0));
+        let (home, devices, places, error, busy) = {
+            let s = self.shared.borrow();
+            (
+                s.home.clone(),
+                s.devices.clone(),
+                s.places.clone(),
+                s.error.clone(),
+                s.busy,
+            )
+        };
+        ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
+            egui::ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("Household")
+                                .font(theme::semibold(17.0))
+                                .color(TEXT),
+                        );
+                        if busy {
+                            ui.spinner();
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if pill(ui, "Close", "close", Kind::Plain, true).clicked() {
+                                self.close();
+                            }
+                        });
+                    });
+                    if let Some(e) = &error {
+                        note(ui, e, ALERT);
+                    }
+                    let Some(home) = home else {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(egui::RichText::new("Loading").color(TEXT_2));
+                        });
+                        return;
+                    };
+                    self.people_ui(ui, &home, &token, &ctx);
+                    self.devices_ui(ui, &home, &devices, &token, &ctx);
+                    self.place_ui(ui, &home, &places, &token, &ctx);
+                    self.night_ui(ui, &home, &token, &ctx);
+                    self.doorbell_ui(ui, &home, &token, &ctx);
+                });
+        });
+    }
+
+    fn people_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        home: &HomeInfo,
+        token: &Option<String>,
+        ctx: &egui::Context,
+    ) {
+        section(ui, "People");
+        note(
+            ui,
+            "Everyone Argus should know. Children and guests will be able to do less once \
+             Argus can be spoken to.",
+            TEXT_2,
+        );
+        for person in &home.people {
+            let editing = self
+                .editing
+                .as_ref()
+                .is_some_and(|(id, _)| *id == person.id);
+            let c = rgb(colour_rgb(&person.colour));
+            ui.horizontal(|ui| {
+                let (r, _) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::hover());
+                ui.painter()
+                    .circle_filled(r.center(), 13.0, c.linear_multiply(0.22));
+                ui.painter()
+                    .circle_stroke(r.center(), 13.0, Stroke::new(1.5, c));
+                ui.painter().text(
+                    r.center(),
+                    egui::Align2::CENTER_CENTER,
+                    person.initial(),
+                    theme::semibold(13.0),
+                    c,
+                );
+                if editing {
+                    if let Some((_, name)) = &mut self.editing {
+                        ui.add(egui::TextEdit::singleline(name).desired_width(150.0));
+                    }
+                } else {
+                    ui.label(
+                        egui::RichText::new(&person.name)
+                            .font(theme::regular(14.0))
+                            .color(TEXT),
+                    );
+                    ui.label(
+                        egui::RichText::new(crate::home::role_label(&person.role))
+                            .font(theme::regular(12.5))
+                            .color(TEXT_3),
+                    );
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if editing {
+                        let name = self
+                            .editing
+                            .as_ref()
+                            .map(|e| e.1.clone())
+                            .unwrap_or_default();
+                        if pill(
+                            ui,
+                            "Save",
+                            &format!("save-{}", person.name),
+                            Kind::Primary,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            self.save(
+                                "PUT",
+                                format!("/api/home/people/{}", person.id),
+                                Some(json!({ "name": name })),
+                                token.clone(),
+                                ctx,
+                            );
+                            self.editing = None;
+                        }
+                    } else if pill(
+                        ui,
+                        "Edit",
+                        &format!("edit-{}", person.name),
+                        Kind::Plain,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        self.editing = Some((person.id.clone(), person.name.clone()));
+                    }
+                });
+            });
+            if editing {
+                ui.horizontal_wrapped(|ui| {
+                    for (key, label) in ROLES {
+                        let kind = if person.role == *key {
+                            Kind::Primary
+                        } else {
+                            Kind::Plain
+                        };
+                        if pill(
+                            ui,
+                            label,
+                            &format!("role-{}-{key}", person.name),
+                            kind,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            self.save(
+                                "PUT",
+                                format!("/api/home/people/{}", person.id),
+                                Some(json!({ "role": key })),
+                                token.clone(),
+                                ctx,
+                            );
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    for (name, c) in PALETTE {
+                        let (r, resp) = ui.allocate_exact_size(vec2(26.0, 26.0), Sense::click());
+                        let col = rgb(*c);
+                        ui.painter().circle_filled(r.center(), 10.0, col);
+                        if person.colour == *name {
+                            ui.painter()
+                                .circle_stroke(r.center(), 12.5, Stroke::new(1.5, TEXT));
+                        }
+                        if resp.clicked() {
+                            self.save(
+                                "PUT",
+                                format!("/api/home/people/{}", person.id),
+                                Some(json!({ "colour": name })),
+                                token.clone(),
+                                ctx,
+                            );
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if pill(
+                        ui,
+                        "Remove",
+                        &format!("remove-{}", person.name),
+                        Kind::Danger,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        self.save(
+                            "DELETE",
+                            format!("/api/home/people/{}", person.id),
+                            None,
+                            token.clone(),
+                            ctx,
+                        );
+                        self.editing = None;
+                    }
+                    if pill(
+                        ui,
+                        "Done",
+                        &format!("done-{}", person.name),
+                        Kind::Plain,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        self.editing = None;
+                    }
+                });
+            }
+        }
+        ui.horizontal(|ui| {
+            let edit = ui.add(
+                egui::TextEdit::singleline(&mut self.new_name)
+                    .hint_text("Name")
+                    .desired_width(220.0),
+            );
+            BUTTONS.with(|b| {
+                let r = edit.rect;
+                b.borrow_mut()
+                    .push(("new-name".into(), [r.min.x, r.min.y, r.width(), r.height()]))
+            });
+            let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let ok = !self.new_name.trim().is_empty();
+            if (pill(ui, "Add person", "add-person", Kind::Primary, ok).clicked() || enter) && ok {
+                let name = std::mem::take(&mut self.new_name);
+                self.save(
+                    "POST",
+                    "/api/home/people".into(),
+                    Some(json!({ "name": name.trim() })),
+                    token.clone(),
+                    ctx,
+                );
+            }
+        });
+    }
+
+    fn devices_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        home: &HomeInfo,
+        devices: &[Device],
+        token: &Option<String>,
+        ctx: &egui::Context,
+    ) {
+        section(ui, "Devices");
+        if devices.is_empty() {
+            note(
+                ui,
+                "No phones or tablets yet. Add one with Phones in the top bar, then come back \
+                 to mark the kitchen tablet as the fridge.",
+                TEXT_2,
+            );
+            return;
+        }
+        note(
+            ui,
+            "The fridge opens on this screen and stays on it. Phones belong to someone.",
+            TEXT_2,
+        );
+        for d in devices {
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new(&d.name)
+                        .font(theme::regular(14.0))
+                        .color(TEXT),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let fridge = d.kind == "fridge";
+                    let key = format!("fridge-{}", d.name);
+                    let (label, kind) = if fridge {
+                        ("Fridge", Kind::Primary)
+                    } else {
+                        ("Phone", Kind::Plain)
+                    };
+                    if pill(ui, label, &key, kind, true).clicked() {
+                        self.save(
+                            "PUT",
+                            format!("/api/devices/{}", d.id),
+                            Some(json!({ "kind": if fridge { "phone" } else { "fridge" } })),
+                            token.clone(),
+                            ctx,
+                        );
+                    }
+                    if !fridge {
+                        let current = d
+                            .person
+                            .as_ref()
+                            .and_then(|id| home.people.iter().find(|p| p.id == *id))
+                            .map_or("No one".to_string(), |p| p.name.clone());
+                        egui::ComboBox::from_id_salt(("device-person", &d.id))
+                            .selected_text(current)
+                            .width(120.0)
+                            .show_ui(ui, |ui| {
+                                if ui.selectable_label(d.person.is_none(), "No one").clicked() {
+                                    self.save(
+                                        "PUT",
+                                        format!("/api/devices/{}", d.id),
+                                        Some(json!({ "person": null })),
+                                        token.clone(),
+                                        ctx,
+                                    );
+                                }
+                                for p in &home.people {
+                                    let on = d.person.as_deref() == Some(&p.id);
+                                    if ui.selectable_label(on, &p.name).clicked() {
+                                        self.save(
+                                            "PUT",
+                                            format!("/api/devices/{}", d.id),
+                                            Some(json!({ "person": p.id })),
+                                            token.clone(),
+                                            ctx,
+                                        );
+                                    }
+                                }
+                            });
+                    }
+                });
+            });
+        }
+    }
+
+    fn place_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        home: &HomeInfo,
+        places: &[Place],
+        token: &Option<String>,
+        ctx: &egui::Context,
+    ) {
+        section(ui, "Where the house is");
+        match &home.settings.place {
+            Some(pl) => note(ui, &format!("{} (for the weather)", pl.label()), TEXT),
+            None => note(
+                ui,
+                "Not set: type your suburb or town for the weather.",
+                TEXT_2,
+            ),
+        }
+        ui.horizontal(|ui| {
+            let edit = ui.add(
+                egui::TextEdit::singleline(&mut self.place_query)
+                    .hint_text("Suburb or town")
+                    .desired_width(220.0),
+            );
+            BUTTONS.with(|b| {
+                let r = edit.rect;
+                b.borrow_mut()
+                    .push(("place".into(), [r.min.x, r.min.y, r.width(), r.height()]))
+            });
+            let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let ok = self.place_query.trim().chars().count() >= 2;
+            if (pill(ui, "Find", "find-place", Kind::Plain, ok).clicked() || enter) && ok {
+                self.find_places(self.place_query.trim().to_owned(), token.clone(), ctx);
+            }
+        });
+        let mut picked = None;
+        for (i, pl) in places.iter().enumerate() {
+            let label = pl.label();
+            let resp = ui.add(
+                egui::Label::new(
+                    egui::RichText::new(&label)
+                        .font(theme::regular(13.5))
+                        .color(ACCENT),
+                )
+                .sense(Sense::click()),
+            );
+            BUTTONS.with(|b| {
+                let r = resp.rect;
+                b.borrow_mut().push((
+                    format!("place-{i}"),
+                    [r.min.x, r.min.y, r.width(), r.height()],
+                ))
+            });
+            if resp.clicked() {
+                picked = Some(pl.clone());
+            }
+        }
+        if let Some(pl) = picked {
+            self.shared.borrow_mut().places.clear();
+            self.place_query.clear();
+            self.save(
+                "PUT",
+                "/api/home/settings".into(),
+                Some(json!({ "place": pl })),
+                token.clone(),
+                ctx,
+            );
+        }
+    }
+
+    fn night_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        home: &HomeInfo,
+        token: &Option<String>,
+        ctx: &egui::Context,
+    ) {
+        section(ui, "Night");
+        let night = self
+            .night
+            .get_or_insert_with(|| home.settings.night.clone());
+        note(
+            ui,
+            "The fridge goes dark and shows only the clock. A touch wakes it for a minute.",
+            TEXT_2,
+        );
+        let mut changed = false;
+        ui.horizontal(|ui| {
+            let (label, kind) = if night.enabled {
+                ("On", Kind::Primary)
+            } else {
+                ("Off", Kind::Plain)
+            };
+            if pill(ui, label, "night-toggle", kind, true).clicked() {
+                night.enabled = !night.enabled;
+                changed = true;
+            }
+            ui.label(egui::RichText::new("from").color(TEXT_2));
+            let a = ui.add(egui::TextEdit::singleline(&mut night.from).desired_width(56.0));
+            ui.label(egui::RichText::new("to").color(TEXT_2));
+            let b = ui.add(egui::TextEdit::singleline(&mut night.to).desired_width(56.0));
+            if a.lost_focus() || b.lost_focus() {
+                changed = true;
+            }
+        });
+        let valid = parse_hm(&night.from).is_some() && parse_hm(&night.to).is_some();
+        if !valid {
+            note(ui, "Times are like 22:00.", ALERT);
+        }
+        if changed && valid && *night != home.settings.night {
+            let body = json!({ "night": night.clone() });
+            self.save(
+                "PUT",
+                "/api/home/settings".into(),
+                Some(body),
+                token.clone(),
+                ctx,
+            );
+        }
+    }
+
+    fn doorbell_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        home: &HomeInfo,
+        token: &Option<String>,
+        ctx: &egui::Context,
+    ) {
+        section(ui, "Doorbell");
+        note(
+            ui,
+            "When this camera sees someone, the fridge shows them full screen.",
+            TEXT_2,
+        );
+        ui.horizontal_wrapped(|ui| {
+            let none = home.settings.doorbell.is_none();
+            if pill(
+                ui,
+                "None",
+                "doorbell-none",
+                if none { Kind::Primary } else { Kind::Plain },
+                true,
+            )
+            .clicked()
+                && !none
+            {
+                self.save(
+                    "PUT",
+                    "/api/home/settings".into(),
+                    Some(json!({ "doorbell": null })),
+                    token.clone(),
+                    ctx,
+                );
+            }
+            for cam in &home.cameras {
+                let on = home.settings.doorbell.as_deref() == Some(cam);
+                if pill(
+                    ui,
+                    cam,
+                    &format!("doorbell-{cam}"),
+                    if on { Kind::Primary } else { Kind::Plain },
+                    true,
+                )
+                .clicked()
+                    && !on
+                {
+                    self.save(
+                        "PUT",
+                        "/api/home/settings".into(),
+                        Some(json!({ "doorbell": cam })),
+                        token.clone(),
+                        ctx,
+                    );
+                }
+            }
+        });
+        ui.add_space(16.0);
+    }
+}
+
+fn note(ui: &mut egui::Ui, text: &str, color: Color32) {
+    ui.add(
+        egui::Label::new(
+            egui::RichText::new(text)
+                .font(theme::regular(12.5))
+                .color(color),
+        )
+        .wrap(),
+    );
+}
+
+fn section(ui: &mut egui::Ui, title: &str) {
+    ui.add_space(10.0);
+    let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
+    ui.painter()
+        .hline(r.x_range(), r.center().y, Stroke::new(1.0, LINE));
+    ui.add_space(4.0);
+    ui.label(
+        egui::RichText::new(title)
+            .font(theme::semibold(14.0))
+            .color(TEXT),
+    );
+}

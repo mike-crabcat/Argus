@@ -10,6 +10,7 @@
 //! statistics helpers below are plain Rust and tested natively.
 
 pub mod garage;
+pub mod home;
 pub mod layout;
 pub mod plandoc;
 pub mod sensormap;
@@ -97,6 +98,27 @@ pub struct Device {
     pub name: String,
     pub created_ms: i64,
     pub last_used_ms: Option<i64>,
+    /// "phone" or "fridge".
+    #[serde(default = "phone")]
+    pub kind: String,
+    /// The person who carries it.
+    #[serde(default)]
+    pub person: Option<String>,
+}
+
+fn phone() -> String {
+    "phone".into()
+}
+
+/// The signed-in device, as `/api/info` describes it.
+#[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
+pub struct InfoDevice {
+    pub id: String,
+    pub name: String,
+    #[serde(default = "phone")]
+    pub kind: String,
+    #[serde(default)]
+    pub person: Option<home::Person>,
 }
 
 #[derive(Debug, serde::Deserialize)]
@@ -116,6 +138,16 @@ pub struct ServerInfo {
     /// "2026-12-13 08:22 AWST".
     #[serde(default)]
     pub built: Option<String>,
+    /// Device tokens only: which device this is.
+    #[serde(default)]
+    pub device: Option<InfoDevice>,
+}
+
+impl ServerInfo {
+    /// Whether this is the fridge tablet (it opens on the Today screen).
+    pub fn is_fridge(&self) -> bool {
+        self.device.as_ref().is_some_and(|d| d.kind == "fridge")
+    }
 }
 
 impl ServerInfo {
