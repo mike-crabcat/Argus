@@ -278,6 +278,7 @@ dependencies = [
  "object_store",
  "p256",
  "reqwest 0.12.28",
+ "ring",
  "rumqttc",
  "serde",
  "serde_json",

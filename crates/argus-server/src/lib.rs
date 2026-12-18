@@ -2,6 +2,7 @@ pub mod agent;
 pub mod alerts;
 pub mod alerts_api;
 pub mod brief;
+pub mod calendar;
 pub mod config;
 pub mod detect;
 pub mod devices;

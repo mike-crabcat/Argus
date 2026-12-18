@@ -44,6 +44,8 @@
 //! * `/api/sensors/...`: sensor readings and history (see [`crate::sensors`]).
 //! * `/api/home/...`, `GET /api/weather`: the household and the forecast
 //!   for the fridge screen (see [`crate::home`]).
+//! * `/api/calendar/...`: the family calendar, kept in Google (see
+//!   [`crate::calendar`]).
 //! * `/api/garage/...`: the garage door: state, open, close, stop (any
 //!   token; see [`crate::garage`]).
 //! * Anything else: static files from `[http] web_root` (the browser app),
@@ -116,6 +118,8 @@ pub struct AppState {
     /// The household: people, fridge settings, weather. None disables
     /// the home routes.
     pub home: Option<Arc<crate::home::Home>>,
+    /// The family calendar (Google). None disables the calendar routes.
+    pub calendar: Option<Arc<crate::calendar::Calendars>>,
 }
 
 /// Who made a request, set by the auth middleware.
@@ -305,6 +309,29 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/home/places", get(crate::home::http::places))
         .route("/api/weather", get(crate::home::http::weather))
+        .route("/api/calendar", get(crate::calendar::http::status))
+        .route(
+            "/api/calendar/key",
+            axum::routing::put(crate::calendar::http::put_key)
+                .delete(crate::calendar::http::delete_key),
+        )
+        .route(
+            "/api/calendar/calendars",
+            axum::routing::post(crate::calendar::http::add_calendar),
+        )
+        .route(
+            "/api/calendar/calendars/{id}",
+            axum::routing::put(crate::calendar::http::edit_calendar)
+                .delete(crate::calendar::http::remove_calendar),
+        )
+        .route(
+            "/api/calendar/events",
+            get(crate::calendar::http::events).post(crate::calendar::http::create),
+        )
+        .route(
+            "/api/calendar/events/{calendar}/{id}",
+            axum::routing::put(crate::calendar::http::update).delete(crate::calendar::http::delete),
+        )
         .route("/api/zigbee", get(crate::zigbee::http::status))
         .route(
             "/api/zigbee/permit_join",
