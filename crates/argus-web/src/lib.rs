@@ -13,6 +13,7 @@ pub mod calendar;
 pub mod garage;
 pub mod home;
 pub mod layout;
+pub mod lists;
 pub mod plandoc;
 pub mod sensormap;
 pub mod spend;

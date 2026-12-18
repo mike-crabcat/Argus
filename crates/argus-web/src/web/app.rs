@@ -14,6 +14,7 @@ use super::alerts::{AlertAction, Alerts};
 use super::family::Family;
 use super::fridge::{Fridge, FridgeAction};
 use super::garage::Garage;
+use super::lists::ListsPanel;
 use super::phones::Phones;
 use super::plan::{MapAction, PlanView};
 use super::plans::Plans;
@@ -129,6 +130,9 @@ pub struct App {
     plans: Plans,
     /// The calendar changes the Today card has caught up with.
     plans_seen: u64,
+    /// The shopping list, other lists and reminders (from Today).
+    lists: ListsPanel,
+    lists_seen: u64,
 }
 
 impl App {
@@ -199,6 +203,8 @@ impl App {
             family: Family::default(),
             plans: Plans::default(),
             plans_seen: 0,
+            lists: ListsPanel::default(),
+            lists_seen: 0,
         }
     }
 
@@ -285,6 +291,7 @@ impl App {
         self.fridge.stop();
         self.family.close();
         self.plans.close();
+        self.lists.close();
         if let Some(mut t) = self.visitor_tile.take() {
             t.release(rs);
         }
@@ -597,6 +604,8 @@ impl App {
             "family_buttons": super::family::buttons(),
             "plans": self.plans.stats(),
             "plans_buttons": super::plans::buttons(),
+            "lists": self.lists.stats(),
+            "lists_buttons": super::lists::buttons(),
         })
         .to_string();
         if let Some(w) = web_sys::window() {
@@ -1567,20 +1576,29 @@ impl eframe::App for App {
                         Some(FridgeAction::Garage) => {
                             self.family.close();
                             self.plans.close();
+                            self.lists.close();
                             self.garage.show();
                         }
                         Some(FridgeAction::Cameras) => {
                             self.today = false;
                             self.last_touch_ms = now_ms();
                         }
+                        Some(FridgeAction::Lists(reminders)) => {
+                            self.garage.close();
+                            self.family.close();
+                            self.plans.close();
+                            self.lists.show(self.token.clone(), ui.ctx(), reminders);
+                        }
                         Some(FridgeAction::Calendar) => {
                             self.garage.close();
                             self.family.close();
+                            self.lists.close();
                             self.plans.show(self.token.clone(), ui.ctx(), false);
                         }
                         Some(FridgeAction::Setup) => {
                             self.garage.close();
                             self.plans.close();
+                            self.lists.close();
                             self.family.show(self.token.clone(), ui.ctx());
                         }
                         None => {}
@@ -1798,6 +1816,29 @@ impl eframe::App for App {
                         self.plans.ui(ui, panel, token);
                     });
             }
+        }
+        if self.lists.is_open() {
+            if !self.today || self.garage.is_open() || self.family.is_open() || self.plans.is_open()
+            {
+                self.lists.close();
+            } else {
+                let c = ctx.content_rect();
+                let w = c.width().min(super::lists::WIDTH);
+                let top = if bare { c.top() } else { c.top() + 44.0 };
+                let panel = Rect::from_min_max(pos2(c.right() - w, top), c.max);
+                let token = self.token.clone();
+                egui::Area::new(egui::Id::unique("argus-lists"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(panel.min)
+                    .show(ctx, |ui| {
+                        ui.set_min_size(panel.size());
+                        self.lists.ui(ui, panel, token);
+                    });
+            }
+        }
+        if self.lists.changes() != self.lists_seen {
+            self.lists_seen = self.lists.changes();
+            self.fridge.poke_calendar();
         }
         if self.plans.changes() != self.plans_seen {
             self.plans_seen = self.plans.changes();
