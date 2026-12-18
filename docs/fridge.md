@@ -65,6 +65,21 @@ reviews the app, a service account key keeps working.
    calendar* in its settings), and say whose it is. A calendar with no one
    is the family's; each person's events show in their colour.
 
+## Lists and reminders
+
+**Shopping · 6** (or **Lists**) on Today opens the lists. Type "milk, eggs"
+to add two things; tap one to tick it off, **Clear** to drop what's ticked.
+Something already on the list isn't added twice. **+ List** makes another
+list (hardware, packing). A phone that belongs to someone shows their name
+next to what they added. Changes show on every screen within a moment.
+
+**Reminders** are for one person or everyone, once or repeating (every day,
+weekdays, every week, every month, at the same local time). When one comes
+due, Argus sends a notification to that person's phones (everyone's for a
+family reminder, or if they have no phone with notifications on) and shows
+it at the top of Today until someone ticks it off. A repeating one moves to
+its next time when ticked, and rings again next time even if nobody did.
+
 ## Tablet
 
 A Samsung Galaxy Tab A11+ (or any Android tablet) running
@@ -79,6 +94,12 @@ battery protection.
 `PUT|DELETE /api/home/people/{id}`, `GET /api/home/places?q=`,
 `GET /api/weather` and `PUT /api/devices/{id}`. See
 `crates/argus-server/src/home.rs`.
+
+Lists: `GET|POST /api/lists` (`?after=version` long-polls),
+`PUT|DELETE /api/lists/{id}`, `POST /api/lists/{id}/items`,
+`PUT|DELETE /api/lists/{id}/items/{item}`, `POST /api/lists/{id}/clear`.
+Reminders: `GET|POST /api/reminders`, `PUT|DELETE /api/reminders/{id}`.
+See `crates/argus-server/src/lists.rs` and `reminders.rs`.
 
 The calendar: `GET /api/calendar`, `PUT|DELETE /api/calendar/key`,
 `POST /api/calendar/calendars`, `PUT|DELETE /api/calendar/calendars/{id}`,

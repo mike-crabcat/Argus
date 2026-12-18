@@ -475,6 +475,25 @@ async fn run(cfg: Config) -> Result<()> {
             argus_server::calendar::Google::default(),
         )?);
         background.push(calendar.clone().spawn());
+        // The household, its lists and reminders.
+        let home = Arc::new(argus_server::home::Home::open(
+            &cfg.storage.root,
+            cfg.cameras.iter().map(|c| c.name.clone()).collect(),
+            argus_server::weather::Client::default(),
+        )?);
+        let lists = Arc::new(argus_server::lists::Lists::open(
+            &cfg.storage.root,
+            chrono::Utc::now().timestamp_millis(),
+        )?);
+        let reminders = Arc::new(argus_server::reminders::Reminders::open(
+            &cfg.storage.root,
+            tz,
+        )?);
+        background.push(reminders.clone().spawn(
+            Some(alerts.notifier.clone()),
+            Some(devices.clone()),
+            Some(home.clone()),
+        ));
         let state = http::AppState {
             live: live.clone(),
             token: h.token.as_deref().map(Arc::from),
@@ -501,12 +520,10 @@ async fn run(cfg: Config) -> Result<()> {
             zigbee: zigbee.clone(),
             sensors: sensors.clone(),
             garage,
-            home: Some(Arc::new(argus_server::home::Home::open(
-                &cfg.storage.root,
-                cfg.cameras.iter().map(|c| c.name.clone()).collect(),
-                argus_server::weather::Client::default(),
-            )?)),
+            home: Some(home),
             calendar: Some(calendar),
+            lists: Some(lists),
+            reminders: Some(reminders),
             public_url: h
                 .public_url
                 .as_deref()

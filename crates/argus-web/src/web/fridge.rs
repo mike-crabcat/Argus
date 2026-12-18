@@ -22,11 +22,12 @@ use eframe::egui::{
 use super::plans;
 use super::theme::{self, ACCENT, BG, LINE, SURFACE, TEMP_WARM, TEXT, TEXT_2, TEXT_3};
 use super::{UNAUTHORIZED, get_text, now_ms, sleep_ms};
-use crate::calendar::{CalStatus, Event, EventList as CalEvents};
+use crate::calendar::{CalStatus, Event, EventList as CalEvents, clock12};
 use crate::home::{
     EventList, HomeInfo, Sky, Weather, colour_rgb, condition, deg, greeting, long_date,
     new_visitor, rain_line, short_hour,
 };
+use crate::lists::{ListsInfo, Reminder, RemindersInfo, for_today};
 use crate::sensormap::SensorList;
 
 /// How long a touch keeps the screen awake at night, ms.
@@ -54,6 +55,8 @@ fn remember(key: &str, r: Rect) {
 pub enum FridgeAction {
     Garage,
     Calendar,
+    /// The Lists panel; true opens it on reminders.
+    Lists(bool),
     Cameras,
     Setup,
 }
@@ -74,6 +77,8 @@ struct Shared {
     events: Vec<Event>,
     /// Set to read the calendar again now.
     cal_poke: bool,
+    lists: Option<ListsInfo>,
+    reminders: Option<RemindersInfo>,
     generation: u64,
 }
 
@@ -84,6 +89,7 @@ pub struct Fridge {
     awake_until: f64,
     /// How tall the one-column layout drew last frame.
     content_h: f32,
+    token: Option<String>,
 }
 
 /// Local wall-clock parts now: (hour, minute, weekday, day, month).
@@ -139,6 +145,7 @@ impl Fridge {
     /// Starts following the household, weather, sensors and doorbell
     /// while signed in. Safe to call again after signing in afresh.
     pub fn start(&mut self, token: Option<String>, ctx: &egui::Context) {
+        self.token = token.clone();
         let generation = {
             let mut s = self.shared.borrow_mut();
             let g = s.generation + 1;
@@ -242,6 +249,13 @@ impl Fridge {
                     } else {
                         sh.borrow_mut().events.clear();
                     }
+                    // Reminders and lists ride along.
+                    if let Ok(b) = get_text("/api/reminders", token.as_deref()).await {
+                        sh.borrow_mut().reminders = serde_json::from_str(&b).ok();
+                    }
+                    if let Ok(b) = get_text("/api/lists", token.as_deref()).await {
+                        sh.borrow_mut().lists = serde_json::from_str(&b).ok();
+                    }
                     ctx.request_repaint();
                     for _ in 0..60 {
                         if !alive() || sh.borrow().cal_poke {
@@ -302,9 +316,23 @@ impl Fridge {
         }
     }
 
-    /// Reads the calendar again now (after a change in the panel).
+    /// Reads the calendar, reminders and lists again now (after a change
+    /// in a panel).
     pub fn poke_calendar(&self) {
         self.shared.borrow_mut().cal_poke = true;
+    }
+
+    /// Ticks a reminder off from the Today card.
+    fn tick_reminder(&self, id: &str) {
+        let (sh, token) = (self.shared.clone(), self.token.clone());
+        if let Some(r) = sh.borrow_mut().reminders.as_mut() {
+            r.reminders.retain(|x| x.id != id);
+        }
+        let path = format!("/api/reminders/{id}");
+        wasm_bindgen_futures::spawn_local(async move {
+            let _ = super::request("PUT", &path, Some(r#"{"done":true}"#), token.as_deref()).await;
+            sh.borrow_mut().cal_poke = true;
+        });
     }
 
     pub fn stop(&mut self) {
@@ -341,6 +369,7 @@ impl Fridge {
             "night": night,
             "calendar": s.cal.as_ref().is_some_and(|c| c.connected),
             "events": s.events.len(),
+            "reminders": s.reminders.as_ref().map_or(0, |r| r.reminders.len()),
         })
     }
 
@@ -684,16 +713,31 @@ impl Fridge {
             let room = avail - house_min - fam_base - 10.0 * k;
             ((room / plan_row).floor() as i32).clamp(1, 6) as usize
         };
-        let shown = if plan.1.len() > most {
+        // Today's reminders come first.
+        let rems: Vec<&Reminder> = s
+            .reminders
+            .as_ref()
+            .map(|r| for_today(&r.reminders, plans::midnight(now, 1) as i64))
+            .unwrap_or_default();
+        let (heading, plan) = if !rems.is_empty() && heading == "Tomorrow" {
+            ("Today", (plan.0, Vec::new()))
+        } else {
+            (heading, plan)
+        };
+        let any = cal_on || !rems.is_empty();
+        let total = rems.len() + plan.1.len();
+        let fit = if total > most {
             (most - 1).max(1)
         } else {
-            plan.1.len()
+            total
         };
-        let more = plan.1.len() - shown;
-        let lines = if !cal_on || plan.1.is_empty() {
+        let shown_rems = rems.len().min(fit);
+        let shown = fit - shown_rems;
+        let more = total - fit;
+        let lines = if !any || total == 0 {
             1
         } else {
-            shown + (more > 0) as usize
+            fit + (more > 0) as usize
         };
         let fam = card(y, fam_base + plan_row * lines as f32 + 10.0 * k);
         if !column {
@@ -761,7 +805,8 @@ impl Fridge {
         );
         py += 12.0 * k;
         let inside = fam.width() - 40.0 * k;
-        if !cal_on {
+        let mut ticked = None;
+        if !any {
             p.text(
                 pos2(fam.left() + 20.0 * k, py),
                 Align2::LEFT_TOP,
@@ -782,7 +827,7 @@ impl Fridge {
                 ACCENT,
             );
             py += 28.0 * k;
-            if plan.1.is_empty() {
+            if total == 0 {
                 p.text(
                     pos2(fam.left() + 20.0 * k, py + plan_row / 2.0),
                     Align2::LEFT_CENTER,
@@ -792,6 +837,60 @@ impl Fridge {
                 );
             }
             let time_w = 150.0 * k;
+            for r in rems.iter().take(shown_rems) {
+                let cy = py + plan_row / 2.0;
+                let due = r.due_ms as f64 <= now;
+                let c = super::lists::person_colour(r.person.as_deref(), &people);
+                let tick = Rect::from_center_size(
+                    pos2(fam.left() + 24.0 * k, cy),
+                    vec2(30.0 * k, 30.0 * k),
+                );
+                remember(&format!("tick-{}", r.text), tick.expand(6.0 * k));
+                if super::lists::tick_box(ui, p, tick, false, &r.text) {
+                    ticked = Some(r.id.clone());
+                }
+                let d = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(r.due_ms as f64));
+                p.text(
+                    pos2(fam.left() + 44.0 * k, cy),
+                    Align2::LEFT_CENTER,
+                    if due {
+                        "Now".to_string()
+                    } else {
+                        clock12(d.get_hours(), d.get_minutes())
+                    },
+                    theme::regular(15.0 * k),
+                    if due { super::theme::ALERT } else { TEXT_2 },
+                );
+                let who = r
+                    .person
+                    .as_deref()
+                    .and_then(|id| people.iter().find(|p| p.id == id))
+                    .map(|o| o.name.clone());
+                let who_w = who.as_ref().map_or(0.0, |w| {
+                    p.layout_no_wrap(w.clone(), theme::regular(15.0 * k), c)
+                        .size()
+                        .x
+                        + 12.0 * k
+                });
+                let room = inside - time_w - 14.0 * k - who_w;
+                let tr = p.text(
+                    pos2(fam.left() + 34.0 * k + time_w, cy),
+                    Align2::LEFT_CENTER,
+                    fit_text(p, &r.text, theme::semibold(17.0 * k), room),
+                    theme::semibold(17.0 * k),
+                    TEXT,
+                );
+                if let Some(w) = who {
+                    p.text(
+                        pos2(tr.right() + 12.0 * k, cy),
+                        Align2::LEFT_CENTER,
+                        w,
+                        theme::regular(15.0 * k),
+                        c,
+                    );
+                }
+                py += plan_row;
+            }
             for e in plan.1.iter().take(shown) {
                 let cy = py + plan_row / 2.0;
                 let c = plans::colour(e, &people);
@@ -848,8 +947,13 @@ impl Fridge {
             }
         }
         let mut action = None;
-        if fam_resp.clicked() {
-            action = Some(FridgeAction::Calendar);
+        // (The tick is sent once the screen's state is let go, below.)
+        if ticked.is_none() && fam_resp.clicked() {
+            action = Some(if cal_on {
+                FridgeAction::Calendar
+            } else {
+                FridgeAction::Lists(true)
+            });
         }
         y = fam.bottom() + 16.0 * k;
 
@@ -946,7 +1050,11 @@ impl Fridge {
                 TEXT_2,
             );
         }
+        let s_lists = s.lists.clone();
         drop(s);
+        if let Some(id) = ticked {
+            self.tick_reminder(&id);
+        }
 
         // Bottom right (or under the house): the cameras, and the setup
         // for the computer.
@@ -981,6 +1089,13 @@ impl Fridge {
         };
         if cal_on && button("Calendar", "calendar") {
             action = Some(FridgeAction::Calendar);
+        }
+        let lists_label = match s_lists.as_ref().and_then(|l| l.lists.first()) {
+            Some(l) if l.open().count() > 0 => format!("{} · {}", l.name, l.open().count()),
+            _ => "Lists".to_string(),
+        };
+        if button(&lists_label, "lists") {
+            action = Some(FridgeAction::Lists(false));
         }
         if button("Cameras", "cameras") {
             action = Some(FridgeAction::Cameras);

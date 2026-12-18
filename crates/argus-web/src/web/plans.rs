@@ -60,7 +60,7 @@ pub fn midnight(ms: f64, add: i32) -> f64 {
 }
 
 /// A local time on the day of `mid`.
-fn at(mid: f64, h: u32, m: u32) -> f64 {
+pub(super) fn at(mid: f64, h: u32, m: u32) -> f64 {
     let d = date(mid);
     js_sys::Date::new_with_year_month_day_hr_min(
         d.get_full_year(),

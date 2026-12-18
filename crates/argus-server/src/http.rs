@@ -44,6 +44,8 @@
 //! * `/api/sensors/...`: sensor readings and history (see [`crate::sensors`]).
 //! * `/api/home/...`, `GET /api/weather`: the household and the forecast
 //!   for the fridge screen (see [`crate::home`]).
+//! * `/api/lists/...`, `/api/reminders/...`: the family's lists and
+//!   reminders (see [`crate::lists`], [`crate::reminders`]).
 //! * `/api/calendar/...`: the family calendar, kept in Google (see
 //!   [`crate::calendar`]).
 //! * `/api/garage/...`: the garage door: state, open, close, stop (any
@@ -120,6 +122,10 @@ pub struct AppState {
     pub home: Option<Arc<crate::home::Home>>,
     /// The family calendar (Google). None disables the calendar routes.
     pub calendar: Option<Arc<crate::calendar::Calendars>>,
+    /// The family's lists. None disables the list routes.
+    pub lists: Option<Arc<crate::lists::Lists>>,
+    /// Reminders. None disables the reminder routes.
+    pub reminders: Option<Arc<crate::reminders::Reminders>>,
 }
 
 /// Who made a request, set by the auth middleware.
@@ -309,6 +315,36 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/home/places", get(crate::home::http::places))
         .route("/api/weather", get(crate::home::http::weather))
+        .route(
+            "/api/lists",
+            get(crate::lists::http::get).post(crate::lists::http::add_list),
+        )
+        .route(
+            "/api/lists/{id}",
+            axum::routing::put(crate::lists::http::rename_list)
+                .delete(crate::lists::http::remove_list),
+        )
+        .route(
+            "/api/lists/{id}/items",
+            axum::routing::post(crate::lists::http::add_items),
+        )
+        .route(
+            "/api/lists/{id}/items/{item}",
+            axum::routing::put(crate::lists::http::edit_item)
+                .delete(crate::lists::http::remove_item),
+        )
+        .route(
+            "/api/lists/{id}/clear",
+            axum::routing::post(crate::lists::http::clear),
+        )
+        .route(
+            "/api/reminders",
+            get(crate::reminders::http::get).post(crate::reminders::http::add),
+        )
+        .route(
+            "/api/reminders/{id}",
+            axum::routing::put(crate::reminders::http::edit).delete(crate::reminders::http::remove),
+        )
         .route("/api/calendar", get(crate::calendar::http::status))
         .route(
             "/api/calendar/key",

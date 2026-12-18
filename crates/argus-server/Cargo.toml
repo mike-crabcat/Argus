@@ -40,6 +40,7 @@ futures.workspace = true
 getrandom.workspace = true
 object_store.workspace = true
 reqwest.workspace = true
+rusqlite.workspace = true
 rumqttc = { version = "0.25", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
