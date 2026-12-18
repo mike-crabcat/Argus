@@ -16,6 +16,7 @@ use super::fridge::{Fridge, FridgeAction};
 use super::garage::Garage;
 use super::phones::Phones;
 use super::plan::{MapAction, PlanView};
+use super::plans::Plans;
 use super::replay::Replay;
 use super::search::{Search, SearchAction};
 use super::signin::CodeSignIn;
@@ -124,6 +125,10 @@ pub struct App {
     last_touch_ms: f64,
     /// People, devices, place, night, doorbell (admin only).
     family: Family,
+    /// The family's week from Google Calendar (from Today).
+    plans: Plans,
+    /// The calendar changes the Today card has caught up with.
+    plans_seen: u64,
 }
 
 impl App {
@@ -192,6 +197,8 @@ impl App {
             visitor_tile: None,
             last_touch_ms: 0.0,
             family: Family::default(),
+            plans: Plans::default(),
+            plans_seen: 0,
         }
     }
 
@@ -277,6 +284,7 @@ impl App {
         }
         self.fridge.stop();
         self.family.close();
+        self.plans.close();
         if let Some(mut t) = self.visitor_tile.take() {
             t.release(rs);
         }
@@ -587,6 +595,8 @@ impl App {
             "fridge_buttons": super::fridge::buttons(),
             "family_open": self.family.is_open(),
             "family_buttons": super::family::buttons(),
+            "plans": self.plans.stats(),
+            "plans_buttons": super::plans::buttons(),
         })
         .to_string();
         if let Some(w) = web_sys::window() {
@@ -1556,14 +1566,21 @@ impl eframe::App for App {
                     match action {
                         Some(FridgeAction::Garage) => {
                             self.family.close();
+                            self.plans.close();
                             self.garage.show();
                         }
                         Some(FridgeAction::Cameras) => {
                             self.today = false;
                             self.last_touch_ms = now_ms();
                         }
+                        Some(FridgeAction::Calendar) => {
+                            self.garage.close();
+                            self.family.close();
+                            self.plans.show(self.token.clone(), ui.ctx(), false);
+                        }
                         Some(FridgeAction::Setup) => {
                             self.garage.close();
+                            self.plans.close();
                             self.family.show(self.token.clone(), ui.ctx());
                         }
                         None => {}
@@ -1763,6 +1780,28 @@ impl eframe::App for App {
                         self.family.ui(ui, panel, token);
                     });
             }
+        }
+        if self.plans.is_open() {
+            if !self.today || self.garage.is_open() || self.family.is_open() {
+                self.plans.close();
+            } else {
+                let c = ctx.content_rect();
+                let w = c.width().min(super::plans::WIDTH);
+                let top = if bare { c.top() } else { c.top() + 44.0 };
+                let panel = Rect::from_min_max(pos2(c.right() - w, top), c.max);
+                let token = self.token.clone();
+                egui::Area::new(egui::Id::unique("argus-plans"))
+                    .order(egui::Order::Foreground)
+                    .fixed_pos(panel.min)
+                    .show(ctx, |ui| {
+                        ui.set_min_size(panel.size());
+                        self.plans.ui(ui, panel, token);
+                    });
+            }
+        }
+        if self.plans.changes() != self.plans_seen {
+            self.plans_seen = self.plans.changes();
+            self.fridge.poke_calendar();
         }
         if self.search.open {
             if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {

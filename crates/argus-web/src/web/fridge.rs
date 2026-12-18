@@ -4,9 +4,12 @@
 //! door). At night it goes dark to a dim clock; a touch wakes it. When
 //! someone comes to the doorbell, their camera pops up full screen.
 //!
+//! The family card lists today's plans from Google Calendar (tomorrow's
+//! once today's are done); a tap opens the week in [`super::plans`].
+//!
 //! Everything here is read-only and comes from `/api/home`,
-//! `/api/weather`, `/api/sensors` and `/api/events`; the setup lives in
-//! [`super::family`].
+//! `/api/weather`, `/api/sensors`, `/api/calendar` and `/api/events`; the
+//! setup lives in [`super::family`].
 
 use std::cell::RefCell;
 use std::f32::consts::TAU;
@@ -16,8 +19,10 @@ use eframe::egui::{
     self, Align2, Color32, CornerRadius, Pos2, Rect, Sense, Stroke, StrokeKind, Vec2, pos2, vec2,
 };
 
+use super::plans;
 use super::theme::{self, ACCENT, BG, LINE, SURFACE, TEMP_WARM, TEXT, TEXT_2, TEXT_3};
 use super::{UNAUTHORIZED, get_text, now_ms, sleep_ms};
+use crate::calendar::{CalStatus, Event, EventList as CalEvents};
 use crate::home::{
     EventList, HomeInfo, Sky, Weather, colour_rgb, condition, deg, greeting, long_date,
     new_visitor, rain_line, short_hour,
@@ -48,6 +53,7 @@ fn remember(key: &str, r: Rect) {
 /// What the screen asks the app to do.
 pub enum FridgeAction {
     Garage,
+    Calendar,
     Cameras,
     Setup,
 }
@@ -63,6 +69,11 @@ struct Shared {
     last_visitor_ms: Option<i64>,
     /// Showing a visitor: (camera, since, page ms).
     visitor: Option<(String, f64)>,
+    /// The calendar, and the events from today to the day after tomorrow.
+    cal: Option<CalStatus>,
+    events: Vec<Event>,
+    /// Set to read the calendar again now.
+    cal_poke: bool,
     generation: u64,
 }
 
@@ -101,6 +112,23 @@ fn weekday_short(ms: i64, today: bool) -> String {
     }
     let d = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(ms as f64 + 12.0 * 3.6e6));
     ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"][d.get_day() as usize % 7].into()
+}
+
+/// `text`, cut short with "…" to fit `width`.
+pub(super) fn fit_text(p: &egui::Painter, text: &str, font: egui::FontId, width: f32) -> String {
+    let wide = |t: &str| p.layout_no_wrap(t.to_owned(), font.clone(), TEXT).size().x;
+    if wide(text) <= width {
+        return text.to_owned();
+    }
+    let mut chars: Vec<char> = text.chars().collect();
+    while !chars.is_empty() {
+        chars.pop();
+        let t: String = chars.iter().collect::<String>().trim_end().to_owned() + "…";
+        if wide(&t) <= width {
+            return t;
+        }
+    }
+    "…".into()
 }
 
 fn rgb(c: [u8; 3]) -> Color32 {
@@ -180,6 +208,50 @@ impl Fridge {
                 }
             });
         }
+        // The calendar: Argus reads Google every two minutes, so a minute
+        // here is plenty (and a change made here is shown at once).
+        {
+            let (sh, ctx, token, alive) = (
+                self.shared.clone(),
+                ctx.clone(),
+                token.clone(),
+                alive.clone(),
+            );
+            wasm_bindgen_futures::spawn_local(async move {
+                while alive() {
+                    sh.borrow_mut().cal_poke = false;
+                    match get_text("/api/calendar", token.as_deref()).await {
+                        Ok(b) => sh.borrow_mut().cal = serde_json::from_str(&b).ok(),
+                        Err(e) if e == UNAUTHORIZED => return,
+                        Err(_) => {}
+                    }
+                    let on = sh
+                        .borrow()
+                        .cal
+                        .as_ref()
+                        .is_some_and(|c| c.connected && !c.calendars.is_empty());
+                    if on {
+                        let from = plans::midnight(wall_ms(), 0);
+                        let to = plans::midnight(wall_ms(), 3);
+                        let path = format!("/api/calendar/events?from={from}&to={to}");
+                        if let Ok(b) = get_text(&path, token.as_deref()).await
+                            && let Ok(l) = serde_json::from_str::<CalEvents>(&b)
+                        {
+                            sh.borrow_mut().events = l.events;
+                        }
+                    } else {
+                        sh.borrow_mut().events.clear();
+                    }
+                    ctx.request_repaint();
+                    for _ in 0..60 {
+                        if !alive() || sh.borrow().cal_poke {
+                            break;
+                        }
+                        sleep_ms(1_000).await;
+                    }
+                }
+            });
+        }
         // The doorbell: a person there pops up.
         {
             let (sh, ctx) = (self.shared.clone(), ctx.clone());
@@ -230,6 +302,11 @@ impl Fridge {
         }
     }
 
+    /// Reads the calendar again now (after a change in the panel).
+    pub fn poke_calendar(&self) {
+        self.shared.borrow_mut().cal_poke = true;
+    }
+
     pub fn stop(&mut self) {
         self.shared.borrow_mut().generation += 1;
     }
@@ -262,6 +339,8 @@ impl Fridge {
             "weather": s.weather.is_some(),
             "visitor": s.visitor.as_ref().map(|v| v.0.clone()),
             "night": night,
+            "calendar": s.cal.as_ref().is_some_and(|c| c.connected),
+            "events": s.events.len(),
         })
     }
 
@@ -547,15 +626,85 @@ impl Fridge {
             }
             rows
         };
-        let fam = card(
-            y,
-            if people.is_empty() {
-                120.0 * k
+        // The house: garage, rooms, the front door.
+        let mut rooms: Vec<(String, f64)> = s
+            .sensors
+            .as_ref()
+            .map(|l| {
+                l.sensors
+                    .iter()
+                    .filter(|x| x.status != argus_sensors::Freshness::Offline)
+                    .filter_map(|x| Some((x.name.clone(), x.reading.as_ref()?.temperature?)))
+                    .take(4)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let row_h = 52.0 * k;
+        let fixed_rows = garage.is_some() as usize
+            + s.home
+                .as_ref()
+                .is_some_and(|h| h.settings.doorbell.is_some()) as usize;
+
+        // Today's plans (or tomorrow's, once today's are over).
+        let now = wall_ms();
+        let today_mid = plans::midnight(now, 0);
+        let cal_on = s
+            .cal
+            .as_ref()
+            .is_some_and(|c| c.connected && !c.calendars.is_empty());
+        let (heading, plan): (&str, (f64, Vec<&Event>)) = {
+            let left: Vec<&Event> = plans::events_on(&s.events, today_mid)
+                .into_iter()
+                .filter(|e| e.all_day || e.end_ms as f64 > now)
+                .collect();
+            if left.is_empty() && cal_on {
+                let tomorrow = plans::midnight(now, 1);
+                (
+                    "Tomorrow",
+                    (tomorrow, plans::events_on(&s.events, tomorrow)),
+                )
             } else {
-                (122.0 + 46.0 * chip_rows as f32) * k
-            },
-        );
+                ("Today", (today_mid, left))
+            }
+        };
+        let plan_row = 38.0 * k;
+        let chips_h = if people.is_empty() {
+            40.0 * k
+        } else {
+            46.0 * chip_rows as f32 * k
+        };
+        let fam_base = 52.0 * k + chips_h + 40.0 * k;
+        // Two columns share the height: the plans come first, then the
+        // house drops rooms to fit.
+        let avail = right.height() - 16.0 * k - 70.0 * k;
+        let most = if column {
+            6
+        } else {
+            let house_min = 58.0 * k + row_h * fixed_rows.max(1) as f32;
+            let room = avail - house_min - fam_base - 10.0 * k;
+            ((room / plan_row).floor() as i32).clamp(1, 6) as usize
+        };
+        let shown = if plan.1.len() > most {
+            (most - 1).max(1)
+        } else {
+            plan.1.len()
+        };
+        let more = plan.1.len() - shown;
+        let lines = if !cal_on || plan.1.is_empty() {
+            1
+        } else {
+            shown + (more > 0) as usize
+        };
+        let fam = card(y, fam_base + plan_row * lines as f32 + 10.0 * k);
+        if !column {
+            let left = avail - fam.height() - 58.0 * k - row_h * fixed_rows as f32;
+            rooms.truncate((left / row_h).floor().max(0.0) as usize);
+        }
+        let rows = fixed_rows + rooms.len();
+        let house_h = 58.0 * k + row_h * rows.max(1) as f32;
         panel(p, fam);
+        let fam_resp = ui.interact(fam, ui.scope_id().with("fridge-plans"), Sense::click());
+        remember("plans", fam);
         p.text(
             fam.min + vec2(20.0, 18.0) * k,
             Align2::LEFT_TOP,
@@ -604,35 +753,107 @@ impl Fridge {
                 x += w;
             }
         }
-        p.text(
-            pos2(fam.left() + 20.0 * k, fam.bottom() - 18.0 * k),
-            Align2::LEFT_BOTTOM,
-            "Today's plans will show here once Google Calendar is connected.",
-            theme::regular(13.5 * k),
-            TEXT_3,
+        let mut py = fam.top() + 52.0 * k + chips_h + 4.0 * k;
+        p.hline(
+            (fam.left() + 20.0 * k)..=(fam.right() - 20.0 * k),
+            py,
+            Stroke::new(1.0, LINE),
         );
+        py += 12.0 * k;
+        let inside = fam.width() - 40.0 * k;
+        if !cal_on {
+            p.text(
+                pos2(fam.left() + 20.0 * k, py),
+                Align2::LEFT_TOP,
+                if admin {
+                    "Connect Google Calendar in Set up to see the family's plans here."
+                } else {
+                    "The family's plans will show here once Google Calendar is connected."
+                },
+                theme::regular(14.0 * k),
+                TEXT_3,
+            );
+        } else {
+            p.text(
+                pos2(fam.left() + 20.0 * k, py),
+                Align2::LEFT_TOP,
+                heading,
+                theme::semibold(15.0 * k),
+                ACCENT,
+            );
+            py += 28.0 * k;
+            if plan.1.is_empty() {
+                p.text(
+                    pos2(fam.left() + 20.0 * k, py + plan_row / 2.0),
+                    Align2::LEFT_CENTER,
+                    "Nothing planned. Tap to add something.",
+                    theme::regular(16.0 * k),
+                    TEXT_2,
+                );
+            }
+            let time_w = 150.0 * k;
+            for e in plan.1.iter().take(shown) {
+                let cy = py + plan_row / 2.0;
+                let c = plans::colour(e, &people);
+                p.rect_filled(
+                    Rect::from_center_size(
+                        pos2(fam.left() + 22.0 * k, cy),
+                        vec2(4.0 * k, plan_row - 12.0 * k),
+                    ),
+                    CornerRadius::same(2),
+                    c,
+                );
+                p.text(
+                    pos2(fam.left() + 34.0 * k, cy),
+                    Align2::LEFT_CENTER,
+                    plans::when_label(e, plan.0),
+                    theme::regular(15.0 * k),
+                    TEXT_2,
+                );
+                let who = plans::owner(e, &people).map(|o| o.name.clone());
+                let who_w = who.as_ref().map_or(0.0, |w| {
+                    p.layout_no_wrap(w.clone(), theme::regular(15.0 * k), c)
+                        .size()
+                        .x
+                        + 12.0 * k
+                });
+                let room = inside - time_w - 14.0 * k - who_w;
+                let title = fit_text(p, &e.title, theme::semibold(17.0 * k), room);
+                let tr = p.text(
+                    pos2(fam.left() + 34.0 * k + time_w, cy),
+                    Align2::LEFT_CENTER,
+                    title,
+                    theme::semibold(17.0 * k),
+                    TEXT,
+                );
+                if let Some(w) = who {
+                    p.text(
+                        pos2(tr.right() + 12.0 * k, cy),
+                        Align2::LEFT_CENTER,
+                        w,
+                        theme::regular(15.0 * k),
+                        c,
+                    );
+                }
+                py += plan_row;
+            }
+            if more > 0 {
+                p.text(
+                    pos2(fam.left() + 34.0 * k, py + plan_row / 2.0),
+                    Align2::LEFT_CENTER,
+                    format!("and {more} more"),
+                    theme::regular(15.0 * k),
+                    TEXT_3,
+                );
+            }
+        }
+        let mut action = None;
+        if fam_resp.clicked() {
+            action = Some(FridgeAction::Calendar);
+        }
         y = fam.bottom() + 16.0 * k;
 
-        // The house: garage, rooms, the front door.
-        let rooms: Vec<(String, f64)> = s
-            .sensors
-            .as_ref()
-            .map(|l| {
-                l.sensors
-                    .iter()
-                    .filter(|x| x.status != argus_sensors::Freshness::Offline)
-                    .filter_map(|x| Some((x.name.clone(), x.reading.as_ref()?.temperature?)))
-                    .take(4)
-                    .collect()
-            })
-            .unwrap_or_default();
-        let row_h = 52.0 * k;
-        let rows = garage.is_some() as usize
-            + rooms.len()
-            + s.home
-                .as_ref()
-                .is_some_and(|h| h.settings.doorbell.is_some()) as usize;
-        let house = card(y, 58.0 * k + row_h * rows.max(1) as f32);
+        let house = card(y, house_h);
         panel(p, house);
         p.text(
             house.min + vec2(20.0, 18.0) * k,
@@ -642,7 +863,6 @@ impl Fridge {
             TEXT,
         );
         let mut ry = house.top() + 52.0 * k;
-        let mut action = None;
         let line = |ry: f32| {
             p.hline(
                 (house.left() + 20.0 * k)..=(house.right() - 20.0 * k),
@@ -759,6 +979,9 @@ impl Fridge {
             bx = r.left() - 12.0 * k;
             resp.clicked()
         };
+        if cal_on && button("Calendar", "calendar") {
+            action = Some(FridgeAction::Calendar);
+        }
         if button("Cameras", "cameras") {
             action = Some(FridgeAction::Cameras);
         }

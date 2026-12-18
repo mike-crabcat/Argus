@@ -469,6 +469,12 @@ async fn run(cfg: Config) -> Result<()> {
             }
             None => None,
         };
+        // The family calendar, kept in Google.
+        let calendar = Arc::new(argus_server::calendar::Calendars::open(
+            &cfg.storage.root,
+            argus_server::calendar::Google::default(),
+        )?);
+        background.push(calendar.clone().spawn());
         let state = http::AppState {
             live: live.clone(),
             token: h.token.as_deref().map(Arc::from),
@@ -500,6 +506,7 @@ async fn run(cfg: Config) -> Result<()> {
                 cfg.cameras.iter().map(|c| c.name.clone()).collect(),
                 argus_server::weather::Client::default(),
             )?)),
+            calendar: Some(calendar),
             public_url: h
                 .public_url
                 .as_deref()

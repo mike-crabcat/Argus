@@ -8,6 +8,7 @@ mod garage;
 mod garage_setup;
 mod phones;
 mod plan;
+mod plans;
 mod replay;
 mod search;
 mod signin;

@@ -1,8 +1,8 @@
 # The fridge screen
 
 Argus has a Today screen meant for an always-on tablet in the kitchen: a big
-clock, the weather, the family, and the house (garage door, room
-temperatures, the front door). At night it goes dark to a dim clock; a
+clock, the weather, the family and today's plans from Google Calendar, and
+the house (garage door, room temperatures, the front door). At night it goes dark to a dim clock; a
 touch wakes it for a minute. When the doorbell camera sees someone, their
 camera pops up full screen for 90 seconds.
 
@@ -24,6 +24,37 @@ camera pops up full screen for 90 seconds.
 Phones can be given to a person under **Devices**; that's what lets Argus
 tell who is asking once voice arrives.
 
+## Google Calendar
+
+The family keeps using Google Calendar on their phones; Argus reads the
+calendars it's given every two minutes and writes new events straight back
+to Google. Tap the plans on Today (or **Calendar**) for the week, to add
+something, or to remove it.
+
+Argus signs in as its own Google robot account, a *service account*. Unlike
+a home-made Google app's sign-in, which runs out after 7 days until Google
+reviews the app, a service account key keeps working.
+
+1. At [console.cloud.google.com](https://console.cloud.google.com), make a
+   project (any name, e.g. "Argus") and turn on the **Google Calendar API**
+   (APIs & Services, Library).
+2. In **IAM & Admin, Service accounts**, create a service account (no roles
+   needed). Open it, then **Keys, Add key, Create new key, JSON**. A file
+   downloads. (A Google Workspace organisation may block keys with the
+   `iam.disableServiceAccountKeyCreation` policy; a project in a personal
+   account isn't affected.)
+3. In Argus, **TODAY, Set up, Google Calendar**: paste the whole file and
+   **Connect**. Argus checks it with Google and keeps it in
+   `<storage>/calendar/google.json` (readable only by Argus's user).
+4. Share each calendar with the address Set up shows
+   (`…@….iam.gserviceaccount.com`): in Google Calendar on a computer, the
+   calendar's **Settings and sharing, Share with specific people**, with
+   **Make changes to events** (or **See all event details** for read only).
+5. Back in Set up, add each calendar by its owner's Gmail address (for
+   someone's main calendar) or its **Calendar ID** (under *Integrate
+   calendar* in its settings), and say whose it is. A calendar with no one
+   is the family's; each person's events show in their colour.
+
 ## Tablet
 
 A Samsung Galaxy Tab A11+ (or any Android tablet) running
@@ -38,3 +69,9 @@ battery protection.
 `PUT|DELETE /api/home/people/{id}`, `GET /api/home/places?q=`,
 `GET /api/weather` and `PUT /api/devices/{id}`. See
 `crates/argus-server/src/home.rs`.
+
+The calendar: `GET /api/calendar`, `PUT|DELETE /api/calendar/key`,
+`POST /api/calendar/calendars`, `PUT|DELETE /api/calendar/calendars/{id}`,
+`GET|POST /api/calendar/events`, `PUT|DELETE
+/api/calendar/events/{calendar}/{id}`. See
+`crates/argus-server/src/calendar.rs`.

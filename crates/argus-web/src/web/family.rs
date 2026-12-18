@@ -1,6 +1,7 @@
 //! Set up (computer only): the people Argus knows, which device is the
 //! fridge and whose phone is whose, where the house is (for the weather),
-//! the night hours and the doorbell camera. Opened from the Today screen.
+//! the night hours, the doorbell camera and Google Calendar. Opened from
+//! the Today screen.
 //! Every change is saved as it's made.
 
 use std::cell::RefCell;
@@ -12,6 +13,7 @@ use serde_json::{Value, json};
 use super::phones::{Kind, draw_pill};
 use super::theme::{self, ACCENT, ALERT, BG, LINE, TEXT, TEXT_2, TEXT_3};
 use super::{get_text, request};
+use crate::calendar::CalStatus;
 use crate::home::{HomeInfo, Night, PALETTE, Place, PlaceList, ROLES, colour_rgb, parse_hm};
 use crate::{Device, DeviceList};
 
@@ -42,6 +44,7 @@ struct Shared {
     home: Option<HomeInfo>,
     devices: Vec<Device>,
     places: Vec<Place>,
+    cal: Option<CalStatus>,
     error: Option<String>,
     busy: bool,
 }
@@ -55,6 +58,10 @@ pub struct Family {
     editing: Option<(String, String)>,
     place_query: String,
     night: Option<Night>,
+    /// The service account key, pasted.
+    key_text: String,
+    /// A calendar to add: its id or Gmail address.
+    cal_id: String,
 }
 
 fn rgb(c: [u8; 3]) -> Color32 {
@@ -82,6 +89,7 @@ impl Family {
         wasm_bindgen_futures::spawn_local(async move {
             let home = get_text("/api/home", token.as_deref()).await;
             let devices = get_text("/api/devices", token.as_deref()).await;
+            let cal = get_text("/api/calendar", token.as_deref()).await;
             let mut s = sh.borrow_mut();
             match home.and_then(|b| serde_json::from_str::<HomeInfo>(&b).map_err(|e| e.to_string()))
             {
@@ -93,6 +101,9 @@ impl Family {
             {
                 s.devices = d.devices;
             }
+            s.cal = cal
+                .ok()
+                .and_then(|b| serde_json::from_str::<CalStatus>(&b).ok());
             drop(s);
             ctx.request_repaint();
         });
@@ -166,12 +177,13 @@ impl Family {
         p.vline(panel.left() + 0.5, panel.y_range(), Stroke::new(1.0, LINE));
         let _ = ui.interact(panel, ui.scope_id().with("family-bg"), Sense::click());
         let inner = panel.shrink2(vec2(16.0, 12.0));
-        let (home, devices, places, error, busy) = {
+        let (home, devices, places, cal, error, busy) = {
             let s = self.shared.borrow();
             (
                 s.home.clone(),
                 s.devices.clone(),
                 s.places.clone(),
+                s.cal.clone(),
                 s.error.clone(),
                 s.busy,
             )
@@ -208,6 +220,7 @@ impl Family {
                     };
                     self.people_ui(ui, &home, &token, &ctx);
                     self.devices_ui(ui, &home, &devices, &token, &ctx);
+                    self.calendar_ui(ui, &home, cal.as_ref(), &token, &ctx);
                     self.place_ui(ui, &home, &places, &token, &ctx);
                     self.night_ui(ui, &home, &token, &ctx);
                     self.doorbell_ui(ui, &home, &token, &ctx);
@@ -401,6 +414,195 @@ impl Family {
                     "POST",
                     "/api/home/people".into(),
                     Some(json!({ "name": name.trim() })),
+                    token.clone(),
+                    ctx,
+                );
+            }
+        });
+    }
+
+    fn calendar_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        home: &HomeInfo,
+        cal: Option<&CalStatus>,
+        token: &Option<String>,
+        ctx: &egui::Context,
+    ) {
+        section(ui, "Google Calendar");
+        let Some(cal) = cal else {
+            note(ui, "Not available.", TEXT_3);
+            return;
+        };
+        let Some(email) = cal.email.clone().filter(|_| cal.connected) else {
+            note(
+                ui,
+                "Argus keeps the family calendar in Google, signed in as its own Google robot \
+                 account (a service account), so it never needs signing in again.",
+                TEXT_2,
+            );
+            note(
+                ui,
+                "1. At console.cloud.google.com, make a project and turn on the Google \
+                 Calendar API.\n2. In IAM & Admin, Service accounts: create one, then Keys, \
+                 Add key, JSON.\n3. Open the file it downloads, copy all of it and paste it \
+                 here.",
+                TEXT_2,
+            );
+            let edit = ui.add(
+                egui::TextEdit::multiline(&mut self.key_text)
+                    .hint_text("Paste the key file here")
+                    .font(theme::regular(11.5))
+                    .desired_rows(3)
+                    .desired_width(f32::INFINITY),
+            );
+            BUTTONS.with(|b| {
+                let r = edit.rect;
+                b.borrow_mut()
+                    .push(("key".into(), [r.min.x, r.min.y, r.width(), r.height()]))
+            });
+            let ok = !self.key_text.trim().is_empty();
+            if pill(ui, "Connect", "connect-google", Kind::Primary, ok).clicked() && ok {
+                match serde_json::from_str::<Value>(self.key_text.trim()) {
+                    Ok(v) => {
+                        self.key_text.clear();
+                        self.save(
+                            "PUT",
+                            "/api/calendar/key".into(),
+                            Some(v),
+                            token.clone(),
+                            ctx,
+                        );
+                    }
+                    Err(_) => {
+                        self.shared.borrow_mut().error =
+                            Some("That isn't the whole key file. Copy all of it.".into());
+                    }
+                }
+            }
+            return;
+        };
+        note(
+            ui,
+            &format!(
+                "Connected as {email}. Share each calendar with this address: in Google \
+                 Calendar on a computer, the calendar's Settings and sharing, Share with \
+                 specific people, \"Make changes to events\"."
+            ),
+            TEXT_2,
+        );
+        ui.horizontal(|ui| {
+            if pill(ui, "Copy address", "copy-email", Kind::Plain, true).clicked() {
+                ui.ctx().copy_text(email.clone());
+            }
+            if pill(ui, "Disconnect", "disconnect-google", Kind::Danger, true).clicked() {
+                self.save(
+                    "DELETE",
+                    "/api/calendar/key".into(),
+                    None,
+                    token.clone(),
+                    ctx,
+                );
+            }
+        });
+        if let Some(e) = &cal.error {
+            note(ui, e, ALERT);
+        }
+        for c in &cal.calendars {
+            ui.horizontal(|ui| {
+                let who = c
+                    .person
+                    .as_deref()
+                    .and_then(|id| home.people.iter().find(|p| p.id == id));
+                let dot = rgb(colour_rgb(who.map_or("slate", |p| p.colour.as_str())));
+                let (r, _) = ui.allocate_exact_size(vec2(12.0, 28.0), Sense::hover());
+                ui.painter().circle_filled(r.center(), 5.0, dot);
+                ui.label(
+                    egui::RichText::new(&c.name)
+                        .font(theme::regular(14.0))
+                        .color(TEXT),
+                );
+                if !c.can_write {
+                    ui.label(
+                        egui::RichText::new("read only")
+                            .font(theme::regular(12.0))
+                            .color(TEXT_3),
+                    );
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let path = format!(
+                        "/api/calendar/calendars/{}",
+                        js_sys::encode_uri_component(&c.id)
+                    );
+                    if pill(
+                        ui,
+                        "Remove",
+                        &format!("remove-cal-{}", c.name),
+                        Kind::Danger,
+                        true,
+                    )
+                    .clicked()
+                    {
+                        self.save("DELETE", path.clone(), None, token.clone(), ctx);
+                    }
+                    egui::ComboBox::from_id_salt(("cal-person", &c.id))
+                        .selected_text(who.map_or("Family".to_string(), |p| p.name.clone()))
+                        .width(110.0)
+                        .show_ui(ui, |ui| {
+                            if ui.selectable_label(who.is_none(), "Family").clicked() {
+                                self.save(
+                                    "PUT",
+                                    path.clone(),
+                                    Some(json!({ "person": null })),
+                                    token.clone(),
+                                    ctx,
+                                );
+                            }
+                            for p in &home.people {
+                                let on = c.person.as_deref() == Some(&p.id);
+                                if ui.selectable_label(on, &p.name).clicked() {
+                                    self.save(
+                                        "PUT",
+                                        path.clone(),
+                                        Some(json!({ "person": p.id })),
+                                        token.clone(),
+                                        ctx,
+                                    );
+                                }
+                            }
+                        });
+                });
+            });
+        }
+        if cal.calendars.is_empty() {
+            note(
+                ui,
+                "No calendars yet. Share one with the address above, then add it here by its \
+                 owner's Gmail address (or the calendar ID from its settings).",
+                TEXT_2,
+            );
+        }
+        ui.horizontal(|ui| {
+            let edit = ui.add(
+                egui::TextEdit::singleline(&mut self.cal_id)
+                    .hint_text("Gmail address or calendar ID")
+                    .desired_width(250.0),
+            );
+            BUTTONS.with(|b| {
+                let r = edit.rect;
+                b.borrow_mut()
+                    .push(("cal-id".into(), [r.min.x, r.min.y, r.width(), r.height()]))
+            });
+            let enter = edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            let ok = !self.cal_id.trim().is_empty();
+            if (pill(ui, "Add calendar", "add-calendar", Kind::Primary, ok).clicked() || enter)
+                && ok
+            {
+                let id = std::mem::take(&mut self.cal_id);
+                self.save(
+                    "POST",
+                    "/api/calendar/calendars".into(),
+                    Some(json!({ "id": id.trim() })),
                     token.clone(),
                     ctx,
                 );
