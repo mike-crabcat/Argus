@@ -5,7 +5,10 @@ two Zigbee devices on its own network (see [zigbee.md](zigbee.md)) and the
 garage camera:
 
 - **A switch that pulses the opener.** The opener only toggles: one pulse
-  starts the door, another stops it, the next reverses it.
+  starts the door, another stops it, the next reverses it. It can be one
+  channel of a multi-channel switch; Argus only ever switches that
+  channel, and the Zigbee panel can't switch it (the others work as
+  before).
 - **A contact sensor on the door.** It only knows "shut" or "not shut".
 - **The garage camera, with Argus's detection running on it.** It watches
   the doorway before and during a close.
@@ -25,11 +28,11 @@ button named by what it will do:
 
 Argus pulses only when the sensor says the door isn't already where you
 asked for it, so "close" on a shut door does nothing. Between "shut" and
-"not shut" it keeps time against `travel_seconds`, so it can show opening
-and closing, and say when something didn't happen:
+"not shut" it keeps time against the travel time the door test measured,
+so it can show opening and closing, and say when something didn't happen:
 
-- **Didn't open:** pulsed, but the sensor didn't change within
-  `start_seconds`.
+- **Didn't open:** pulsed, but the sensor didn't change in time (a few
+  seconds more than the door test saw).
 - **Didn't close:** pulsed, but not shut within the travel time plus 10 s.
 
 Moves that Argus didn't ask for (the wall button, a car remote) are
@@ -40,24 +43,29 @@ noticed from the sensor and logged as "Wall button or remote".
 The opener has no safety beam, so the camera check is the only thing
 watching the doorway. A close is never blind:
 
-1. **It waits for an empty doorway.** A close is armed, then fires once
-   detection has shown no person or animal (`block`) in the doorway zone
-   (`doorway`) for `clear_seconds`. If that doesn't happen within
-   `arm_seconds` (2 min), the close is dropped and the panel says why.
-2. **No camera, no close.** Without fresh detections from the garage
-   camera (camera offline, detection off or behind by more than
-   `detect_max_age_seconds`), Argus doesn't close the door, by hand or by
-   auto-close. Opening still works. Use the wall button.
-3. **Someone walks in while it closes:** Argus pulses once more, which
-   stops most openers, logs "Stopped" and sends a notification.
-   *Check once that a pulse mid-close stops your opener rather than
-   reversing it.*
+1. **No door test, no close.** Until the door test (below) has passed,
+   Argus only opens the door. Changing the switch, the sensor or the
+   camera needs a new test.
+2. **It waits for an empty doorway.** A close is armed, then fires once
+   detection has shown nothing that blocks a close (people and animals,
+   unless you change it) in the doorway zone for 3 s. If that doesn't
+   happen within 2 min, the close is dropped and the panel says why.
+3. **No camera, no close.** Without fresh detections from the garage
+   camera (camera offline, detection off or more than 5 s behind), Argus
+   doesn't close the door, by hand or by auto-close. Opening still works.
+   Use the wall button.
+4. **Someone walks in while it closes:** Argus pulses once more, which
+   stops most openers, logs "Stopped" and sends a notification. The door
+   test checks what your opener does with that pulse; if it keeps
+   closing, Argus doesn't rely on it.
 
 There's no override in the app. If detection is wrong about someone being
 there, use the wall button.
 
-Detection must run on the garage camera: list it in `[detect] cameras` (or
-leave that empty for all), with a model.
+Detection must be set up (`[detect]` with a model in argus.toml). Picking
+the garage camera in the setup turns detection on for it, even if
+`[detect] cameras` doesn't list it (it then feeds only the doorway check,
+not events).
 
 ## Notifications
 
@@ -65,8 +73,9 @@ All garage notifications share one tag, so a newer one replaces the older
 one. Tapping one opens the garage panel (`/?garage=1`). They never move
 the door themselves.
 
-- **Still open** after `left_open_minutes`, then every `repeat_minutes`.
-- **Opened at night** (in `night` hours) by the wall button or a remote.
+- **Still open** after the minutes you set, then every 30 min.
+- **Opened at night** (in the hours you set) by the wall button or a
+  remote.
 - **Didn't open, didn't close, stopped closing.**
 - **Closes in 2 min** before an auto-close, and "auto-close gave up".
 - **Device offline:** the sensor or switch, after 10 minutes.
@@ -76,14 +85,14 @@ alerts and auto-close.
 
 ## Auto-close (off unless set)
 
-- `auto_close_at = "22:00"`: close if still open at that local time (for an
-  hour after it, so a restart doesn't skip it).
-- `auto_close_empty_minutes = 30`: close once it's been open that long with
-  no person seen by the garage camera for as long.
+- **At a set time** (e.g. 22:00): close if still open at that local time
+  (for an hour after it, so a restart doesn't skip it).
+- **When the garage is empty** (e.g. 30 min): close once it's been open
+  that long with no person seen by the garage camera for as long.
 
-Both warn `auto_close_warn_minutes` (2) before, and both wait for an empty
-doorway like any close. After an auto-close fails, it doesn't try again
-until the door has been shut.
+Both warn 2 min before, and both wait for an empty doorway like any
+close. Neither runs before the door test has passed. After an auto-close
+fails, it doesn't try again until the door has been shut.
 
 ## The log
 
@@ -96,27 +105,38 @@ devices.
 
 ## Setting it up
 
-1. Pair the switch and the sensor (Zigbee panel), and name them.
-2. Check what they report in the Zigbee panel: the switch's setting is
-   usually `state` (`ON`/`OFF`), and a contact sensor's `contact` is `true`
-   when shut. If your switch turns itself off (an "inching" setting), set
-   `send_off = false`.
-3. Add to `argus.toml` and restart Argus:
+Everything is set up in the app, from the computer (the main token).
+Phones see the settings but can't change them. There's no `[garage]` in
+argus.toml any more; an old one stops Argus with a message saying so.
 
-   ```toml
-   [garage]
-   switch = "Garage relay"
-   sensor = "Garage door contact"
-   camera = "garage"
-   travel_seconds = 15
-   doorway = [0.2, 0.1, 0.8, 1.0]   # left, top, right, bottom, as fractions
-   ```
+1. **Pair the switch and the door sensor** in the Zigbee panel and name
+   them. Once a switch and a contact sensor are paired, the top bar shows
+   **Garage · set up**.
+2. **Devices.** Pick the switch and, for a multi-channel switch, the
+   channel wired to the opener. Each channel shows its value now. Pick
+   the door sensor; open the door at the wall to see its row change.
+3. **Doorway.** Pick the camera (detection turns on for it at once) and
+   drag the doorway zone on the live picture. Be generous: anything in it
+   blocks a close. What detection sees is drawn live, with the check a
+   close would make. Choose what blocks a close (people and animals by
+   default; a parked car doesn't unless you add vehicles). **Save and
+   test** saves the settings.
+4. **Test, with you watching.** Argus opens the door (you tap "It's fully
+   open", which sets the travel time), starts a close and pulses again
+   halfway, asks what the door did (stopped, went back up, kept closing),
+   opens it fully again if it stopped part-way, and closes it. Until this
+   passes, Argus doesn't close the door.
+5. **Alerts and auto-close.** The name, left-open and night alerts, and
+   auto-close (off unless you turn it on).
 
-4. Time the door with a stopwatch and set `travel_seconds`.
-5. Draw the doorway zone generously: anything in it blocks a close. A car
-   parked in the zone doesn't, unless you add `"vehicle"` to `block`.
+Later, **Settings** in the garage panel shows each part with **Change**
+(or **Run again** for the test), the history of changes, **Undo last
+change** and **Remove garage door** (which keeps the log and stills).
+Every change applies at once, without restarting Argus, but not while the
+door moves, a close waits or the test runs.
 
-Every option, with its default, is in `argus.example.toml`.
+The settings, the test's result and the history are in
+`<storage root>/garage/settings.json`.
 
 ## API
 
@@ -129,3 +149,12 @@ Any token (the main one or a phone's):
 - `POST /api/garage/snooze` with `{"minutes": 60}` or
   `{"until": "morning"}`; `DELETE /api/garage/snooze`.
 - `GET /api/garage/stills/{id}`: a log entry's still.
+
+Setting it up: `GET /api/garage/settings` (any token: the settings, the
+test's result, the history, and the switches, channels, sensors and
+cameras to pick from); with the main token only, `PUT` (save and apply)
+and `DELETE` it, `POST /api/garage/settings/undo`, `POST /api/garage/test`
+with `{"step": "start" | "opened" | "stop_check" | "answer" | "reopen" |
+"reopened" | "close"}` (`"stop"` with `answer`), `DELETE /api/garage/test`.
+`GET /api/garage/detections/{camera}` shows what detection sees (`POST`
+turns it on for that camera).

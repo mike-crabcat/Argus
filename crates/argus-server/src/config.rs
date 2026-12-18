@@ -26,9 +26,10 @@ pub struct Config {
     pub zigbee: Option<crate::zigbee::ZigbeeConfig>,
     /// How sensor readings are judged and kept (with `[zigbee]`).
     pub sensors: Option<crate::sensors::SensorsConfig>,
-    /// The garage door: a Zigbee switch and contact sensor (with
-    /// `[zigbee]`). Off without this section.
-    pub garage: Option<crate::garage::GarageConfig>,
+    /// No longer here: the garage door is set up in the app. Kept so an
+    /// old `[garage]` gets a clear message instead of "unknown field".
+    #[serde(default)]
+    pub garage: Option<toml::Value>,
 }
 
 /// `[detect]`.
@@ -565,16 +566,10 @@ impl Config {
         if let Some(s) = &cfg.sensors {
             s.validate()?;
         }
-        if let Some(g) = &cfg.garage {
-            if cfg.zigbee.is_none() {
-                bail!("[garage] needs [zigbee]");
-            }
-            g.validate()?;
-            if let Some(cam) = &g.camera
-                && !cfg.cameras.iter().any(|c| &c.name == cam)
-            {
-                bail!("[garage] camera {cam:?} isn't a configured camera");
-            }
+        if cfg.garage.is_some() {
+            bail!(
+                "[garage] isn't read from argus.toml any more: remove it, and set the garage door up in the app (Zigbee panel, \"Set up garage door\")"
+            );
         }
         if let Some(s3) = &cfg.s3 {
             if s3.access_key_id.is_some() != s3.secret_access_key.is_some() {
@@ -638,37 +633,19 @@ mod tests {
     }
 
     #[test]
-    fn garage_needs_zigbee_and_a_real_camera() {
+    fn garage_is_set_up_in_the_app() {
         let base = r#"
             [storage]
             root = "/tmp"
             [[camera]]
             name = "garage"
             streams = { main = "http://a" }
-        "#;
-        let garage = r#"
+            [zigbee]
             [garage]
             switch = "Garage relay"
-            sensor = "Garage contact"
-            camera = "garage"
-            auto_close_at = "22:00"
         "#;
-        let zigbee = "[zigbee]\n";
-        let err = Config::parse(&format!("{base}{garage}")).unwrap_err();
-        assert!(format!("{err:#}").contains("needs [zigbee]"), "{err:#}");
-        let cfg = Config::parse(&format!("{base}{zigbee}{garage}")).unwrap();
-        let g = cfg.garage.unwrap();
-        assert_eq!(g.travel_seconds, 15);
-        assert_eq!(g.auto_close_at.as_deref(), Some("22:00"));
-        let err = Config::parse(&format!(
-            "{base}{zigbee}{}",
-            garage.replace("\"garage\"", "\"shed\"")
-        ))
-        .unwrap_err();
-        assert!(
-            format!("{err:#}").contains("isn't a configured camera"),
-            "{err:#}"
-        );
+        let err = Config::parse(base).unwrap_err();
+        assert!(format!("{err:#}").contains("in the app"), "{err:#}");
     }
 
     #[test]

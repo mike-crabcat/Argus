@@ -16,6 +16,7 @@ use eframe::egui::{
 };
 use serde_json::{Value, json};
 
+use super::garage_setup::{Outcome, Page, Setup, StatusSink, worth_offering};
 use super::phones::{Kind, draw_pill};
 use super::theme::{self, ACCENT, ALERT, BG, LINE, SURFACE, TEMP_WARM, TEXT, TEXT_2, TEXT_3};
 use super::{UNAUTHORIZED, get_text, now_ms, sleep_ms};
@@ -57,11 +58,19 @@ struct Shared {
     hold_since: Option<f64>,
     held: bool,
     generation: u64,
+    /// Not set up, but a switch and a door sensor are paired and this is
+    /// the computer: the top bar offers to set it up.
+    offer: bool,
+    /// A setup page to open at the next frame.
+    pending: Option<Page>,
+    /// Open the Zigbee panel (from the setup, to pair a device).
+    want_zigbee: bool,
 }
 
 #[derive(Default)]
 pub struct Garage {
     shared: Rc<RefCell<Shared>>,
+    setup: Setup,
 }
 
 /// The local "HH:MM" for Unix ms (the device's time zone).
@@ -127,6 +136,9 @@ impl Garage {
         if !s.open {
             return None;
         }
+        if self.setup.is_open() {
+            return self.setup.camera();
+        }
         s.status.as_ref().and_then(|s| s.camera.clone())
     }
 
@@ -134,12 +146,24 @@ impl Garage {
         let mut s = self.shared.borrow_mut();
         s.open = false;
         s.hold_since = None;
+        s.pending = None;
+        drop(s);
+        self.setup.close();
     }
 
     pub fn show(&mut self) {
         let mut s = self.shared.borrow_mut();
         s.open = true;
         s.error = None;
+        let configured = s.status.as_ref().is_some_and(|s| s.configured);
+        if !configured && s.offer {
+            s.pending = Some(Page::Devices);
+        }
+    }
+
+    /// The setup asked for the Zigbee panel.
+    pub fn take_want_zigbee(&mut self) -> bool {
+        std::mem::take(&mut self.shared.borrow_mut().want_zigbee)
     }
 
     pub fn forget(&mut self) {
@@ -148,6 +172,7 @@ impl Garage {
             generation,
             ..Shared::default()
         };
+        self.setup.close();
     }
 
     /// After signing in: whether there's a garage door, and follow it
@@ -169,14 +194,34 @@ impl Garage {
                 match get_text(&path, token.as_deref()).await {
                     Ok(body) => match serde_json::from_str::<Status>(&body) {
                         Ok(st) => {
-                            let configured = st.configured;
-                            after = Some(st.version);
+                            let (configured, can_set_up) = (st.configured, st.can_set_up);
+                            after = configured.then_some(st.version);
                             if !set_status(&sh, generation, st) {
                                 return;
                             }
                             ctx.request_repaint();
                             if !configured {
-                                return;
+                                if !can_set_up {
+                                    return;
+                                }
+                                // Not set up: whether to offer it, then
+                                // look again now and then.
+                                let offer = match get_text("/api/garage/settings", token.as_deref())
+                                    .await
+                                {
+                                    Ok(b) => serde_json::from_str::<crate::garage::Settings>(&b)
+                                        .is_ok_and(|st| worth_offering(&st)),
+                                    Err(_) => false,
+                                };
+                                {
+                                    let mut s = sh.borrow_mut();
+                                    if s.generation != generation {
+                                        return;
+                                    }
+                                    s.offer = offer;
+                                }
+                                ctx.request_repaint();
+                                sleep_ms(4000).await;
                             }
                         }
                         Err(_) => return,
@@ -194,6 +239,9 @@ impl Garage {
     /// The top bar pill's state: (text, dot colour), if there's a door.
     pub fn pill(&self) -> Option<(String, Color32)> {
         let s = self.shared.borrow();
+        if s.offer && s.status.as_ref().is_some_and(|s| !s.configured) {
+            return Some(("set up".into(), TEXT_3));
+        }
         let st = s.status.as_ref().filter(|s| s.configured)?;
         let now = now_wall() + s.skew_ms;
         let t = tone(st);
@@ -215,7 +263,12 @@ impl Garage {
             "armed": s.status.as_ref().is_some_and(|s| s.armed.is_some()),
             "error": s.error.as_ref().map(|e| e.0.clone()),
             "holding": s.hold_since.is_some(),
+            "offer": s.offer,
+            "tested": s.status.as_ref().is_some_and(|s| s.tested),
+            "test_stage": s.status.as_ref().and_then(|s| s.test.as_ref().map(|t| t.stage.clone())),
+            "setup": self.setup.stats(),
             "buttons": BUTTONS.with(|b| b.borrow().clone()),
+            "setup_buttons": super::garage_setup::buttons(),
         })
     }
 
@@ -284,6 +337,70 @@ impl Garage {
         let now = now_wall() + skew;
         let mut send: Option<(&'static str, Option<Value>, &'static str)> = None;
         let mut close_panel = false;
+        let mut open_page: Option<Page> = None;
+        // A setup page asked for.
+        let pending = self.shared.borrow_mut().pending.take();
+        if let Some(page) = pending {
+            self.setup.open(
+                if page == Page::Test {
+                    Page::Settings
+                } else {
+                    page
+                },
+                token.clone(),
+                ui.ctx(),
+            );
+            if page == Page::Test {
+                self.setup.open_page_from_settings(Page::Test);
+            }
+        }
+        if self.setup.is_open() {
+            let sh = self.shared.clone();
+            let c = ui.ctx().clone();
+            let sink: StatusSink = Rc::new(move |text: String| {
+                if let Ok(st) = serde_json::from_str::<Status>(&text) {
+                    let generation = sh.borrow().generation;
+                    set_status(&sh, generation, st);
+                    c.request_repaint();
+                }
+            });
+            let mut outcome = None;
+            ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width() - 10.0);
+                        ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
+                        outcome = self
+                            .setup
+                            .ui(ui, status.as_ref(), token.clone(), video, &sink);
+                    });
+            });
+            let configured = status.as_ref().is_some_and(|s| s.configured);
+            match outcome {
+                Some(Outcome::Done) => {
+                    self.setup.close();
+                    if !configured {
+                        self.close();
+                    }
+                }
+                Some(Outcome::Saved) => {
+                    // Follow the door again: it may be newly set up.
+                    let open = self.is_open();
+                    self.probe(token.clone(), ui.ctx());
+                    self.shared.borrow_mut().open = open;
+                }
+                Some(Outcome::Zigbee) => {
+                    self.shared.borrow_mut().want_zigbee = true;
+                    self.close();
+                }
+                None => {}
+            }
+            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                self.close();
+            }
+            return;
+        }
         ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
@@ -308,6 +425,13 @@ impl Garage {
                             if r.clicked() {
                                 close_panel = true;
                             }
+                            if status.as_ref().is_some_and(|s| s.configured) {
+                                let r = draw_pill(ui, "Settings", Kind::Plain, true);
+                                remember("settings", r.rect);
+                                if r.clicked() {
+                                    open_page = Some(Page::Settings);
+                                }
+                            }
                         });
                     });
                     let Some(st) = status.clone() else {
@@ -318,6 +442,20 @@ impl Garage {
                         return;
                     };
                     hero(ui, &st, now);
+                    if !st.tested {
+                        ui.horizontal_wrapped(|ui| {
+                            note(
+                                ui,
+                                "Argus doesn't close this door until the door test has passed.",
+                                TEMP_WARM,
+                            );
+                            let r = draw_pill(ui, "Run the door test", Kind::Primary, true);
+                            remember("run-test", r.rect);
+                            if r.clicked() {
+                                open_page = Some(Page::Test);
+                            }
+                        });
+                    }
                     if let Some(f) = &st.fault
                         && st.phase != "closed"
                     {
@@ -369,6 +507,10 @@ impl Garage {
                     history(ui, &st, now);
                 });
         });
+        if let Some(page) = open_page {
+            self.shared.borrow_mut().pending = Some(page);
+            ui.ctx().request_repaint();
+        }
         if let Some((cmd, body, method)) = send {
             self.send(&format!("/api/garage/{cmd}"), body, method, token, ui.ctx());
         }

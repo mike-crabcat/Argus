@@ -260,6 +260,25 @@ pub fn router(state: AppState) -> Router {
             axum::routing::post(crate::garage::http::snooze).delete(crate::garage::http::unsnooze),
         )
         .route("/api/garage/stills/{id}", get(crate::garage::http::still))
+        .route(
+            "/api/garage/settings",
+            get(crate::garage::setup::http::get)
+                .put(crate::garage::setup::http::put)
+                .delete(crate::garage::setup::http::delete),
+        )
+        .route(
+            "/api/garage/settings/undo",
+            axum::routing::post(crate::garage::setup::http::undo),
+        )
+        .route(
+            "/api/garage/test",
+            axum::routing::post(crate::garage::setup::http::test)
+                .delete(crate::garage::setup::http::test_stop),
+        )
+        .route(
+            "/api/garage/detections/{camera}",
+            get(crate::garage::setup::http::detections).post(crate::garage::setup::http::detect_on),
+        )
         .route("/api/zigbee", get(crate::zigbee::http::status))
         .route(
             "/api/zigbee/permit_join",

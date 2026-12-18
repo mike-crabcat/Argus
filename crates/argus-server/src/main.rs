@@ -331,9 +331,8 @@ async fn run(cfg: Config) -> Result<()> {
     }
     let mut detect_events = std::collections::HashSet::new();
     let latest_finds = Arc::new(argus_server::detect::Latest::default());
-    let mut detecting = false;
+    let mut detector = None;
     if let Some(d) = &cfg.detect {
-        detecting = d.model.is_some();
         let mut tracking = argus_server::detect::Tracking::new(index.clone(), plan_store.clone());
         for c in &cfg.cameras {
             if d.cameras.is_empty() || d.cameras.contains(&c.name) {
@@ -349,13 +348,14 @@ async fn run(cfg: Config) -> Result<()> {
                 );
             }
         }
-        let streams: Vec<_> = cfg
+        let cameras: Vec<String> = cfg
             .cameras
             .iter()
             .filter(|c| d.cameras.is_empty() || d.cameras.contains(&c.name))
-            .filter_map(|c| live.get(&c.name, &d.stream))
+            .filter(|c| live.get(&c.name, &d.stream).is_some())
+            .map(|c| c.name.clone())
             .collect();
-        info!(cameras = streams.len(), stream = %d.stream, fps = d.fps, "detection: decoding");
+        info!(cameras = cameras.len(), stream = %d.stream, fps = d.fps, "detection: decoding");
         let model = match &d.model {
             Some(path) => Some(argus_server::detect::ModelSpec {
                 path: path.clone(),
@@ -366,7 +366,15 @@ async fn run(cfg: Config) -> Result<()> {
             None => None,
         };
         argus_server::detect::set_report_every(d.log_seconds);
-        argus_server::detect::spawn(streams, d.fps, model, tracking, latest_finds.clone());
+        detector = Some(argus_server::detect::spawn(
+            live.clone(),
+            &d.stream,
+            &cameras,
+            d.fps,
+            model,
+            tracking,
+            latest_finds.clone(),
+        ));
     }
 
     let mut background = Vec::new();
@@ -441,23 +449,25 @@ async fn run(cfg: Config) -> Result<()> {
             brief_time: acfg.brief_time.clone(),
             brief_enabled: acfg.brief,
         });
-        // The garage door, with the camera that watches its doorway.
-        let garage = match (&cfg.garage, &zigbee) {
-            (Some(gc), Some(z)) => {
-                let stills = gc.camera.as_ref().and_then(|c| snapshots.get(c).cloned());
+        // The garage door (with Zigbee), set up in the app.
+        let garage = match &zigbee {
+            Some(z) => {
                 let g = argus_server::garage::Garage::open(
-                    gc.clone(),
-                    z.clone(),
-                    detecting.then(|| latest_finds.clone()),
-                    Some(alerts.notifier.clone()),
-                    stills,
-                    tz,
+                    argus_server::garage::Wiring {
+                        zigbee: z.clone(),
+                        latest: latest_finds.clone(),
+                        detector: detector.clone(),
+                        notifier: Some(alerts.notifier.clone()),
+                        snapshots: snapshots.clone(),
+                        cameras: cfg.cameras.iter().map(|c| c.name.clone()).collect(),
+                        tz,
+                    },
                     &cfg.storage.root,
                 )?;
                 background.push(g.spawn());
                 Some(g)
             }
-            _ => None,
+            None => None,
         };
         let state = http::AppState {
             live: live.clone(),

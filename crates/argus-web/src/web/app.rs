@@ -1354,6 +1354,9 @@ impl eframe::App for App {
             self.spend.probe(self.token.clone(), ctx);
             self.garage.probe(self.token.clone(), ctx);
         }
+        if self.garage.take_want_zigbee() {
+            self.zigbee.show(self.token.clone(), ctx);
+        }
         if self.open_garage && self.garage.available() {
             self.open_garage = false;
             self.garage.show();
