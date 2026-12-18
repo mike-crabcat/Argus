@@ -642,18 +642,9 @@ impl App {
         let pill = |x_right: f32, w: f32| {
             Rect::from_center_size(pos2(x_right - w / 2.0, cy), vec2(w, 26.0))
         };
-        // Wide screens also get TODAY, the fridge screen, first.
-        let with_today = !narrow;
-        let seg = pill(
-            bar.right() - 12.0,
-            if narrow {
-                186.0
-            } else if with_today {
-                288.0
-            } else {
-                216.0
-            },
-        );
+        // TODAY, the fridge screen, comes first.
+        let with_today = true;
+        let seg = pill(bar.right() - 12.0, if narrow { 240.0 } else { 288.0 });
         let (today_r, seg3) = if with_today {
             let (a, b) = seg.split_left_right_at_fraction(0.25);
             (Some(a), b)

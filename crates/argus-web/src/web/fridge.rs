@@ -71,6 +71,8 @@ pub struct Fridge {
     shared: Rc<RefCell<Shared>>,
     /// Awake at night until this page time.
     awake_until: f64,
+    /// How tall the one-column layout drew last frame.
+    content_h: f32,
 }
 
 /// Local wall-clock parts now: (hour, minute, weekday, day, month).
@@ -296,15 +298,56 @@ impl Fridge {
             return None;
         }
 
+        // Phones and upright tablets: one column that scrolls.
+        let column = area.width() < 760.0 || area.height() > area.width() * 1.15;
+        if !column {
+            return self.today(ui, &p, area, garage, admin, false).0;
+        }
+        let mut action = None;
+        let height = self.content_h.max(area.height());
+        ui.scope_builder(egui::UiBuilder::new().max_rect(area), |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("fridge-scroll")
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let (r, _) = ui.allocate_exact_size(vec2(area.width(), height), Sense::hover());
+                    let p = ui.painter().clone();
+                    let (a, bottom) = self.today(ui, &p, r, garage, admin, true);
+                    action = a;
+                    self.content_h = bottom - r.top();
+                });
+        });
+        action
+    }
+
+    /// The day screen into `area`: two columns, or one (`column`) that is
+    /// as tall as it needs. Returns what was asked and where it ended.
+    fn today(
+        &self,
+        ui: &mut egui::Ui,
+        p: &egui::Painter,
+        area: Rect,
+        garage: Option<(String, Color32)>,
+        admin: bool,
+        column: bool,
+    ) -> (Option<FridgeAction>, f32) {
         let s = self.shared.borrow();
         let (h, m, wd, day, month) = clock();
         let pad = (area.width() * 0.035).clamp(20.0, 48.0);
         let inner = area.shrink(pad);
         let split = inner.left() + inner.width() * 0.52;
-        let left = Rect::from_min_max(inner.min, pos2(split - pad * 0.5, inner.bottom()));
-        let right = Rect::from_min_max(pos2(split + pad * 0.5, inner.top()), inner.max);
-        // Scale type to the screen: an 11" tablet is about 1200 px wide.
-        let k = (area.width() / 1200.0).clamp(0.7, 1.4);
+        let left = if column {
+            inner
+        } else {
+            Rect::from_min_max(inner.min, pos2(split - pad * 0.5, inner.bottom()))
+        };
+        // Scale type to the screen: an 11" tablet is about 1200 px wide; a
+        // column is read closer up.
+        let k = if column {
+            (area.width() / 820.0).clamp(0.8, 1.3)
+        } else {
+            (area.width() / 1200.0).clamp(0.7, 1.4)
+        };
 
         // Left: greeting, clock, date.
         let mut y = left.top();
@@ -352,7 +395,7 @@ impl Fridge {
                 let (words, sky) = condition(w.now.code);
                 let icon = 72.0 * k;
                 draw_sky(
-                    &p,
+                    p,
                     pos2(left.left() + icon / 2.0, y + icon / 2.0),
                     icon,
                     sky,
@@ -411,7 +454,7 @@ impl Fridge {
                         TEXT_2,
                     );
                     draw_sky(
-                        &p,
+                        p,
                         pos2(cx, y + 42.0 * k),
                         30.0 * k,
                         condition(hr.code).1,
@@ -440,7 +483,7 @@ impl Fridge {
                         TEXT_2,
                     );
                     draw_sky(
-                        &p,
+                        p,
                         pos2(cx, y + 42.0 * k),
                         30.0 * k,
                         condition(d.code).1,
@@ -454,6 +497,7 @@ impl Fridge {
                         TEXT,
                     );
                 }
+                y += 96.0 * k;
             }
             None => {
                 let msg = match (&s.home, &s.weather_error) {
@@ -470,10 +514,16 @@ impl Fridge {
                     theme::regular(18.0 * k),
                     TEXT_2,
                 );
+                y += 40.0 * k;
             }
         }
 
-        // Right: the family, then the house.
+        // Right (or below): the family, then the house.
+        let right = if column {
+            Rect::from_min_max(pos2(inner.left(), y + 16.0 * k), inner.max)
+        } else {
+            Rect::from_min_max(pos2(split + pad * 0.5, inner.top()), inner.max)
+        };
         let mut y = right.top();
         let card =
             |y: f32, h: f32| Rect::from_min_size(pos2(right.left(), y), vec2(right.width(), h));
@@ -482,8 +532,30 @@ impl Fridge {
             .as_ref()
             .map(|h| h.people.clone())
             .unwrap_or_default();
-        let fam = card(y, if people.is_empty() { 120.0 } else { 168.0 } * k);
-        panel(&p, fam);
+        // How many rows the name chips wrap to, for the card's height.
+        let chip_rows = {
+            let (mut x, mut rows) = (0.0, 1);
+            let room = right.width() - 32.0 * k;
+            for person in &people {
+                let name = p.layout_no_wrap(person.name.clone(), theme::regular(17.0 * k), TEXT);
+                let w = 46.0 * k + name.size().x + 24.0 * k;
+                if x + w > room && x > 0.0 {
+                    x = 0.0;
+                    rows += 1;
+                }
+                x += w;
+            }
+            rows
+        };
+        let fam = card(
+            y,
+            if people.is_empty() {
+                120.0 * k
+            } else {
+                (122.0 + 46.0 * chip_rows as f32) * k
+            },
+        );
+        panel(p, fam);
         p.text(
             fam.min + vec2(20.0, 18.0) * k,
             Align2::LEFT_TOP,
@@ -561,7 +633,7 @@ impl Fridge {
                 .as_ref()
                 .is_some_and(|h| h.settings.doorbell.is_some()) as usize;
         let house = card(y, 58.0 * k + row_h * rows.max(1) as f32);
-        panel(&p, house);
+        panel(p, house);
         p.text(
             house.min + vec2(20.0, 18.0) * k,
             Align2::LEFT_TOP,
@@ -656,9 +728,14 @@ impl Fridge {
         }
         drop(s);
 
-        // Bottom right: the cameras, and the setup for the computer.
+        // Bottom right (or under the house): the cameras, and the setup
+        // for the computer.
         let mut bx = right.right();
-        let by = right.bottom() - 22.0 * k;
+        let by = if column {
+            house.bottom() + 46.0 * k
+        } else {
+            right.bottom() - 22.0 * k
+        };
         let mut button = |label: &str, key: &str| -> bool {
             let g = p.layout_no_wrap(label.into(), theme::regular(16.0 * k), TEXT_2);
             let r = Rect::from_center_size(
@@ -689,7 +766,7 @@ impl Fridge {
             action = Some(FridgeAction::Setup);
         }
         let _ = ry;
-        action
+        (action, by + 22.0 * k + pad)
     }
 
     fn night_ui(&self, p: &egui::Painter, area: Rect) {
