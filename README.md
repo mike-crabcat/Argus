@@ -1,12 +1,30 @@
 # Argus
 
-A Rust NVR built to replace Frigate: zero-transcode recording to S3-compatible
-blob storage, and a WebGPU frontend for frame-locked multi-camera replay.
+Argus is a friendly agent for one family's home. It lives on a tablet on the
+fridge and on everyone's phone, and you can just talk to it. It keeps the
+family calendar, shopping lists and reminders, and it looks after the house:
+cameras, sensors and doors.
 
-**Status:** phase 1 (recording) of 7. See [docs/architecture.md](docs/architecture.md)
-and the [design system](docs/design/README.md).
+* **Talk to it like a person.** Voice first at the fridge, touch and phone
+  everywhere else. Fast replies, interruptible, and it knows who is talking.
+* **It lives in the house.** Calendar, lists, recordings and memory sit on the
+  home server. Cloud models get only what a request needs.
+* **Helpful, not creepy.** It speaks up when it matters and stays quiet
+  otherwise. Everyone can see what it remembers and make it forget.
+* **Safe hands.** Anything physical, like the garage door, goes through
+  deterministic checks. The agent asks; rules decide.
+* **Built on a fast NVR.** Zero-transcode recording, frame-locked
+  multi-camera replay and on-GPU detection stay first-class.
 
-## What works today
+**Status:** Argus already records and replays the cameras with no
+transcoding (it started as a Frigate replacement), summarises and searches
+events, places cameras and sensors on a floor plan, runs its own Zigbee network and opens the garage door. Next is
+the fridge: a family screen, calendar, lists and reminders, then voice
+([plan](https://claude.ai/artifact/1fbXkYFxx9G93ZLjnq4C3B)). See
+[docs/architecture.md](docs/architecture.md) and the
+[design system](docs/design/README.md).
+
+## Recording and replay
 
 * Ingest over **RTSP** (H.264/H.265, via [retina](https://github.com/scottlamb/retina))
   and **HTTP-FLV** (H.264, the reliable path on Reolink cameras).
