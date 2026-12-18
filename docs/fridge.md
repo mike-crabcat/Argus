@@ -40,9 +40,19 @@ reviews the app, a service account key keeps working.
    (APIs & Services, Library).
 2. In **IAM & Admin, Service accounts**, create a service account (no roles
    needed). Open it, then **Keys, Add key, Create new key, JSON**. A file
-   downloads. (A Google Workspace organisation may block keys with the
-   `iam.disableServiceAccountKeyCreation` policy; a project in a personal
-   account isn't affected.)
+   downloads.
+
+   On Google Workspace, newer organisations block keys by default. As an
+   admin, open **IAM & Admin, Organization policies** with the Argus
+   project selected, find **Disable service account key creation**
+   (`iam.disableServiceAccountKeyCreation`, and the managed
+   `iam.managed.disableServiceAccountKeyCreation` if listed), choose
+   **Manage policy, Override parent's policy**, set it to **Off** and save.
+   This allows keys in that one project only. You need the *Organization
+   Policy Administrator* role, which a super admin can grant themselves
+   on the organisation. The family calendars can stay in Gmail or
+   Workspace; work Outlook can subscribe to a Google calendar's *secret
+   address in iCal format* (read-only).
 3. In Argus, **TODAY, Set up, Google Calendar**: paste the whole file and
    **Connect**. Argus checks it with Google and keeps it in
    `<storage>/calendar/google.json` (readable only by Argus's user).
