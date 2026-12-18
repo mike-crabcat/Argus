@@ -599,15 +599,92 @@ impl Latest {
     }
 }
 
-/// Starts a decoding thread for each stream and, with a model, the thread
-/// that runs it, feeding `tracking` (and `latest`).
+/// Detection, running: which cameras it decodes, and a way to add one
+/// later (the garage camera, when the garage is set up in the app).
+pub struct Detector {
+    tx: Option<SyncSender<(Arc<str>, Prepared)>>,
+    fps: f64,
+    keep_pictures: bool,
+    live: Arc<crate::live::Live>,
+    stream: String,
+    running: Mutex<std::collections::HashSet<String>>,
+}
+
+impl Detector {
+    /// A model is set up, so decoded pictures turn into detections.
+    pub fn has_model(&self) -> bool {
+        self.tx.is_some()
+    }
+
+    /// Whether detection runs on this camera.
+    pub fn running(&self, camera: &str) -> bool {
+        self.running.lock().unwrap().contains(camera)
+    }
+
+    /// Runs detection on `camera` too, if it doesn't already. Its
+    /// detections feed [`Latest`] (the doorway check); it gets no events
+    /// or tracks unless `[detect] cameras` lists it.
+    pub fn ensure(&self, camera: &str) -> Result<(), String> {
+        if self.tx.is_none() {
+            return Err("detection has no model ([detect] model in argus.toml)".into());
+        }
+        let mut running = self.running.lock().unwrap();
+        if running.contains(camera) {
+            return Ok(());
+        }
+        let s = self.live.get(camera, &self.stream).ok_or_else(|| {
+            format!(
+                "camera {camera:?} has no {:?} stream to detect on",
+                self.stream
+            )
+        })?;
+        self.start(s);
+        running.insert(camera.to_owned());
+        info!(%camera, "detection: added a camera");
+        Ok(())
+    }
+
+    /// Detection that says it runs on `cameras` with a model, and decodes
+    /// nothing: for tests and demos that put detections in [`Latest`]
+    /// themselves.
+    pub fn stub(cameras: &[&str]) -> Arc<Detector> {
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        std::mem::forget(rx);
+        Arc::new(Detector {
+            tx: Some(tx),
+            fps: 1.0,
+            keep_pictures: false,
+            live: Arc::new(crate::live::Live::default()),
+            stream: "sub".into(),
+            running: Mutex::new(cameras.iter().map(|c| c.to_string()).collect()),
+        })
+    }
+
+    fn start(&self, s: Arc<LiveStream>) {
+        let name = format!("detect-{}", s.camera);
+        let sink = sender(&s.camera, self.tx.clone(), self.keep_pictures);
+        let fps = self.fps;
+        let r = std::thread::Builder::new().name(name).spawn(move || {
+            run(&s, fps, sink);
+        });
+        if let Err(e) = r {
+            warn!("detection thread: {e}");
+        }
+    }
+}
+
+/// Starts a decoding thread for each of `cameras` (their `stream`) and,
+/// with a model, the thread that runs it, feeding `tracking` (and
+/// `latest`).
 pub fn spawn(
-    streams: Vec<Arc<LiveStream>>,
+    live: Arc<crate::live::Live>,
+    stream: &str,
+    cameras: &[String],
     fps: f64,
     model: Option<ModelSpec>,
     mut tracking: Tracking,
     latest: Arc<Latest>,
-) {
+) -> Arc<Detector> {
     let keep_pictures = model.as_ref().is_some_and(|m| m.pose.is_some());
     let tx = model.map(|spec| {
         let (tx, rx) = std::sync::mpsc::sync_channel(2 * MAX_BATCH);
@@ -657,16 +734,23 @@ pub fn spawn(
         }
         tx
     });
-    for s in streams {
-        let name = format!("detect-{}", s.camera);
-        let sink = sender(&s.camera, tx.clone(), keep_pictures);
-        let r = std::thread::Builder::new().name(name).spawn(move || {
-            run(&s, fps, sink);
-        });
-        if let Err(e) = r {
-            warn!("detection thread: {e}");
+    let d = Arc::new(Detector {
+        tx,
+        fps,
+        keep_pictures,
+        live: live.clone(),
+        stream: stream.to_owned(),
+        running: Mutex::new(Default::default()),
+    });
+    let mut running = d.running.lock().unwrap();
+    for c in cameras {
+        if let Some(s) = live.get(c, stream) {
+            d.start(s);
+            running.insert(c.clone());
         }
     }
+    drop(running);
+    d
 }
 
 #[cfg(test)]

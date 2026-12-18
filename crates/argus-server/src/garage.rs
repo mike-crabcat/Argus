@@ -24,15 +24,20 @@
 //! local disk), and sends notifications: left open, opened at night,
 //! didn't open or close, auto-close warnings, device trouble.
 //!
+//! It's set up in the app, not in argus.toml (see [`setup`]): the settings
+//! live in `<storage root>/garage/settings.json`, and a change applies at
+//! once. Until the door test passes, Argus never closes the door.
+//!
 //! HTTP (any token, so every signed-in phone can use it):
 //! `GET /api/garage` (`?after=V` waits up to 25 s for a change),
 //! `POST /api/garage/open`, `/close`, `/stop`, `/cancel`,
 //! `POST /api/garage/snooze` (`{"minutes": 60}` or `{"until": "morning"}`),
-//! `DELETE /api/garage/snooze`, `GET /api/garage/stills/{id}`.
+//! `DELETE /api/garage/snooze`, `GET /api/garage/stills/{id}`. Setting it
+//! up: see [`setup`].
 
 use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -44,8 +49,10 @@ use tracing::{info, warn};
 use crate::push::{Notification, Notifier};
 use crate::zigbee::Zigbee;
 
-/// `[garage]`.
-#[derive(Clone, Debug, Deserialize)]
+pub mod setup;
+
+/// The garage door's settings, as the app saves them.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct GarageConfig {
     /// What the app calls it.
@@ -53,7 +60,8 @@ pub struct GarageConfig {
     pub name: String,
     /// The switch that pulses the opener: IEEE address or Zigbee name.
     pub switch: String,
-    /// The setting that turns it on, as Zigbee2MQTT names it.
+    /// The setting that turns it on, as Zigbee2MQTT names it: `state`, or
+    /// one channel of a multi-channel switch (`state_l2`).
     #[serde(default = "default_switch_property")]
     pub switch_property: String,
     #[serde(default = "default_on")]
@@ -212,16 +220,16 @@ fn in_span(span: (u32, u32), minute: u32) -> bool {
 impl GarageConfig {
     pub fn validate(&self) -> Result<()> {
         if self.switch.trim().is_empty() || self.sensor.trim().is_empty() {
-            bail!("[garage] needs switch and sensor (IEEE address or Zigbee name)");
+            bail!("Garage: needs switch and sensor (IEEE address or Zigbee name)");
         }
         if !(100..=5000).contains(&self.pulse_ms) {
-            bail!("[garage] pulse_ms must be 100-5000");
+            bail!("Garage: pulse_ms must be 100-5000");
         }
         if !(3..=120).contains(&self.travel_seconds) {
-            bail!("[garage] travel_seconds must be 3-120");
+            bail!("Garage: travel_seconds must be 3-120");
         }
         if !(1..=60).contains(&self.start_seconds) {
-            bail!("[garage] start_seconds must be 1-60");
+            bail!("Garage: start_seconds must be 1-60");
         }
         let [l, t, r, b] = self.doorway;
         if !(0.0..=1.0).contains(&l)
@@ -231,27 +239,29 @@ impl GarageConfig {
             || l >= r
             || t >= b
         {
-            bail!("[garage] doorway is [left, top, right, bottom], fractions 0-1");
+            bail!("Garage: doorway is [left, top, right, bottom], fractions 0-1");
         }
         if !self.night.trim().is_empty() && parse_span(&self.night).is_none() {
-            bail!("[garage] night must look like \"22:00-06:00\"");
+            bail!("Garage: night must look like \"22:00-06:00\"");
         }
         if let Some(a) = &self.auto_close_at
             && parse_hm(a).is_none()
         {
-            bail!("[garage] auto_close_at must look like \"22:00\"");
+            bail!("Garage: auto_close_at must look like \"22:00\"");
         }
         if self.auto_close_empty_minutes == Some(0) {
-            bail!("[garage] auto_close_empty_minutes must be at least 1");
+            bail!("Garage: auto_close_empty_minutes must be at least 1");
         }
         if self.clear_seconds > 60 || self.arm_seconds < 10 || self.arm_seconds > 3600 {
-            bail!("[garage] clear_seconds must be at most 60, arm_seconds 10-3600");
+            bail!("Garage: clear_seconds must be at most 60, arm_seconds 10-3600");
         }
         Ok(())
     }
 
-    fn rules(&self) -> Rules {
+    /// `tested`: the door test has passed, so Argus may close the door.
+    fn rules(&self, tested: bool) -> Rules {
         Rules {
+            close_ok: tested,
             travel_ms: self.travel_seconds as i64 * 1000,
             start_ms: self.start_seconds as i64 * 1000,
             clear_ms: self.clear_seconds as i64 * 1000,
@@ -374,6 +384,29 @@ struct Rules {
     auto_empty_ms: Option<i64>,
     warn_ms: i64,
     camera: bool,
+    /// The door test has passed: closing from Argus is allowed.
+    close_ok: bool,
+}
+
+impl Default for Rules {
+    /// Before the garage is set up: nothing happens.
+    fn default() -> Rules {
+        Rules {
+            travel_ms: 15_000,
+            start_ms: 8_000,
+            clear_ms: 3_000,
+            arm_ms: 120_000,
+            stop_on_intrusion: true,
+            left_open_ms: 0,
+            repeat_ms: 60_000,
+            night: None,
+            auto_close_at: None,
+            auto_empty_ms: None,
+            warn_ms: 120_000,
+            camera: false,
+            close_ok: false,
+        }
+    }
 }
 
 /// What the runner knows each tick.
@@ -438,6 +471,8 @@ pub struct Door {
     trouble_sent: bool,
     pub log: VecDeque<LogEntry>,
     next_id: u64,
+    /// The door test is running: its closes are allowed before it passes.
+    pub testing: bool,
 }
 
 fn mins(ms: i64) -> String {
@@ -480,6 +515,30 @@ impl Door {
             trouble_sent: false,
             log: saved.log,
             next_id: saved.next_id.max(1),
+            testing: false,
+        }
+    }
+
+    /// New settings. A close in progress keeps going.
+    fn set_rules(&mut self, rules: Rules) {
+        self.rules = rules;
+    }
+
+    /// A different sensor: start again from its first reading.
+    fn forget_reading(&mut self) {
+        self.closed = None;
+        self.phase = Phase::Unknown;
+        self.moving = None;
+        self.pending_open = None;
+        self.armed = None;
+        self.sensor_online = false;
+    }
+
+    /// The door test says it's fully open: stop timing the open.
+    fn finish_opening(&mut self) {
+        if self.phase == Phase::Opening {
+            self.phase = Phase::Open;
+            self.moving = None;
         }
     }
 
@@ -638,6 +697,12 @@ impl Door {
                 if !self.rules.camera {
                     return Some(
                         "No camera is set for the doorway check, so Argus won't close the door."
+                            .into(),
+                    );
+                }
+                if !self.rules.close_ok && !self.testing {
+                    return Some(
+                        "Argus closes the door once the door test in Settings has passed. Until then, use the wall button."
                             .into(),
                     );
                 }
@@ -879,7 +944,13 @@ impl Door {
 
     fn auto_close(&mut self, now: &Now, out: &mut Vec<Effect>) {
         let t = now.ms;
-        if !self.is_open() || self.snoozed(t) || self.auto_failed || self.armed.is_some() {
+        if !self.is_open()
+            || self.snoozed(t)
+            || self.auto_failed
+            || self.armed.is_some()
+            || !self.rules.close_ok
+            || self.testing
+        {
             return;
         }
         // At a set time.
@@ -999,18 +1070,42 @@ impl Door {
 // ---------------------------------------------------------------------------
 // The runner: Zigbee, the camera's detections, notifications, stills.
 
-/// The garage door, live.
+/// What the garage needs from the rest of Argus.
+pub struct Wiring {
+    pub zigbee: Arc<Zigbee>,
+    /// The model's latest detections, by camera.
+    pub latest: Arc<crate::detect::Latest>,
+    /// Detection, if `[detect]` is set up: the garage camera is added to
+    /// it.
+    pub detector: Option<Arc<crate::detect::Detector>>,
+    pub notifier: Option<Arc<Notifier>>,
+    /// Where to get each camera's picture now, for the log's stills.
+    pub snapshots: std::collections::HashMap<String, Arc<dyn crate::stills::StillSource>>,
+    /// The configured cameras, by name.
+    pub cameras: Vec<String>,
+    pub tz: chrono_tz::Tz,
+}
+
+/// The garage door, live. It exists whenever Zigbee does; until it's set
+/// up in the app, it does nothing.
 pub struct Garage {
-    cfg: GarageConfig,
+    /// The settings in use. None: not set up.
+    cfg: RwLock<Option<Arc<GarageConfig>>>,
     zigbee: Arc<Zigbee>,
-    latest: Option<Arc<crate::detect::Latest>>,
+    latest: Arc<crate::detect::Latest>,
+    detector: Option<Arc<crate::detect::Detector>>,
     notifier: Option<Arc<Notifier>>,
-    stills: Option<Arc<dyn crate::stills::StillSource>>,
+    snapshots: std::collections::HashMap<String, Arc<dyn crate::stills::StillSource>>,
+    cameras: Vec<String>,
     tz: chrono_tz::Tz,
     dir: PathBuf,
     door: Mutex<Door>,
     seen: Mutex<Seen>,
     changes: tokio::sync::watch::Sender<u64>,
+    /// The saved settings, their test and their history.
+    store: Mutex<setup::Store>,
+    /// The door test, while it runs.
+    test: Mutex<Option<setup::TestRun>>,
 }
 
 /// What the camera has shown, between ticks.
@@ -1026,16 +1121,7 @@ struct Seen {
 }
 
 impl Garage {
-    pub fn open(
-        cfg: GarageConfig,
-        zigbee: Arc<Zigbee>,
-        latest: Option<Arc<crate::detect::Latest>>,
-        notifier: Option<Arc<Notifier>>,
-        stills: Option<Arc<dyn crate::stills::StillSource>>,
-        tz: chrono_tz::Tz,
-        storage_root: &Path,
-    ) -> Result<Arc<Garage>> {
-        cfg.validate()?;
+    pub fn open(w: Wiring, storage_root: &Path) -> Result<Arc<Garage>> {
         let dir = storage_root.join("garage");
         std::fs::create_dir_all(dir.join("stills"))
             .with_context(|| format!("creating {}", dir.display()))?;
@@ -1046,19 +1132,57 @@ impl Garage {
             }),
             Err(_) => Saved::default(),
         };
-        let door = Door::new(cfg.rules(), saved);
-        Ok(Arc::new(Garage {
-            cfg,
-            zigbee,
-            latest,
-            notifier,
-            stills,
-            tz,
+        let store = setup::Store::load(&dir);
+        let cfg = store.config.clone().filter(|c| match c.validate() {
+            Ok(()) => true,
+            Err(e) => {
+                warn!("garage: ignoring saved settings: {e:#}");
+                false
+            }
+        });
+        let rules = cfg
+            .as_ref()
+            .map_or_else(Rules::default, |c| c.rules(store.test.is_some()));
+        let g = Arc::new(Garage {
+            cfg: RwLock::new(cfg.map(Arc::new)),
+            zigbee: w.zigbee,
+            latest: w.latest,
+            detector: w.detector,
+            notifier: w.notifier,
+            snapshots: w.snapshots,
+            cameras: w.cameras,
+            tz: w.tz,
             dir,
-            door: Mutex::new(door),
+            door: Mutex::new(Door::new(rules, saved)),
             seen: Mutex::new(Seen::default()),
             changes: tokio::sync::watch::channel(0).0,
-        }))
+            store: Mutex::new(store),
+            test: Mutex::new(None),
+        });
+        g.watch_camera();
+        Ok(g)
+    }
+
+    /// The settings in use, if it's set up.
+    pub fn cfg(&self) -> Option<Arc<GarageConfig>> {
+        self.cfg.read().unwrap().clone()
+    }
+
+    /// The door test has passed for these settings.
+    pub fn tested(&self) -> bool {
+        self.store.lock().unwrap().test.is_some()
+    }
+
+    /// Detection on the garage camera, so the doorway can be checked.
+    fn watch_camera(&self) {
+        let (Some(cfg), Some(d)) = (self.cfg(), &self.detector) else {
+            return;
+        };
+        if let Some(cam) = &cfg.camera
+            && let Err(e) = d.ensure(cam)
+        {
+            warn!("garage: no detection on {cam:?}: {e}");
+        }
     }
 
     fn find_device(&self, key: &str) -> Option<crate::zigbee::Device> {
@@ -1068,28 +1192,41 @@ impl Garage {
             .find(|d| d.ieee.eq_ignore_ascii_case(key) || d.name == key)
     }
 
+    /// Whether setting `values` on device `ieee` would move the door: the
+    /// garage's channel can only be switched from the garage panel.
+    pub fn owns(&self, ieee: &str, values: &Value) -> bool {
+        let Some(cfg) = self.cfg() else { return false };
+        let Some(d) = self.find_device(&cfg.switch) else {
+            return false;
+        };
+        d.ieee.eq_ignore_ascii_case(ieee)
+            && values
+                .as_object()
+                .is_some_and(|o| o.contains_key(&cfg.switch_property))
+    }
+
     /// The sensor's reading: Some(true) shut, Some(false) not, None unknown.
-    fn read_sensor(&self) -> Option<bool> {
-        let d = self.find_device(&self.cfg.sensor)?;
+    fn read_sensor(&self, cfg: &GarageConfig) -> Option<bool> {
+        let d = self.find_device(&cfg.sensor)?;
         if d.available == Some(false) {
             return None;
         }
-        let v = d.state.as_ref()?.get(&self.cfg.sensor_property)?;
+        let v = d.state.as_ref()?.get(&cfg.sensor_property)?;
         if v.is_null() {
             return None;
         }
-        Some(*v == self.cfg.closed_value)
+        Some(*v == cfg.closed_value)
     }
 
-    fn switch_online(&self) -> bool {
-        self.find_device(&self.cfg.switch)
+    fn switch_online(&self, cfg: &GarageConfig) -> bool {
+        self.find_device(&cfg.switch)
             .is_some_and(|d| d.available != Some(false))
     }
 
     /// What the camera says about the doorway, updating `seen`.
-    fn look(&self, now_ms: i64) -> (Doorway, Option<i64>) {
+    fn look(&self, cfg: &GarageConfig, now_ms: i64) -> (Doorway, Option<i64>) {
         let mut seen = self.seen.lock().unwrap();
-        let (doorway, blocker) = self.doorway_now(now_ms, &mut seen);
+        let (doorway, blocker) = self.doorway_now(cfg, now_ms, &mut seen);
         match &doorway {
             Doorway::Clear { .. } => {
                 let since = *seen.clear_since_ms.get_or_insert(now_ms);
@@ -1104,7 +1241,12 @@ impl Garage {
         (seen.doorway.clone().unwrap(), seen.person_ms)
     }
 
-    fn doorway_now(&self, now_ms: i64, seen: &mut Seen) -> (Doorway, Option<[f32; 4]>) {
+    fn doorway_now(
+        &self,
+        cfg: &GarageConfig,
+        now_ms: i64,
+        seen: &mut Seen,
+    ) -> (Doorway, Option<[f32; 4]>) {
         let unavailable = |r: &str| {
             (
                 Doorway::Unavailable {
@@ -1113,27 +1255,30 @@ impl Garage {
                 None,
             )
         };
-        let Some(cam) = &self.cfg.camera else {
+        let Some(cam) = &cfg.camera else {
             return unavailable("no camera is set for the doorway");
         };
-        let Some(latest) = &self.latest else {
+        let Some(detector) = self.detector.as_ref().filter(|d| d.has_model()) else {
             return unavailable("detection is off");
         };
-        let Some(f) = latest.get(cam) else {
+        if !detector.running(cam) {
+            return unavailable("detection isn't running on the garage camera");
+        }
+        let Some(f) = self.latest.get(cam) else {
             return unavailable("no detections from the garage camera yet");
         };
         let age_ms = now_ms - f.wall_us / 1000;
-        if age_ms > self.cfg.detect_max_age_seconds as i64 * 1000 {
+        if age_ms > cfg.detect_max_age_seconds as i64 * 1000 {
             return unavailable("detection on the garage camera is behind");
         }
         let (w, h) = (f.width.max(1) as f32, f.height.max(1) as f32);
-        let [zl, zt, zr, zb] = self.cfg.doorway;
+        let [zl, zt, zr, zb] = cfg.doorway;
         let mut blocker: Option<(&str, f32, [f32; 4])> = None;
         for d in &f.detections {
-            if d.label == "person" && d.score >= self.cfg.min_score {
+            if d.label == "person" && d.score >= cfg.min_score {
                 seen.person_ms = Some(f.wall_us / 1000);
             }
-            if d.score < self.cfg.min_score || !self.cfg.block.iter().any(|b| b == d.label) {
+            if d.score < cfg.min_score || !cfg.block.iter().any(|b| b == d.label) {
                 continue;
             }
             let b = [d.bbox[0] / w, d.bbox[1] / h, d.bbox[2] / w, d.bbox[3] / h];
@@ -1154,7 +1299,7 @@ impl Garage {
         }
     }
 
-    fn now(&self) -> Now {
+    fn now(&self, cfg: &GarageConfig) -> Now {
         let ms = crate::now_ms();
         let local = self
             .tz
@@ -1166,14 +1311,14 @@ impl Garage {
                     .single()
                     .expect("epoch is a valid time")
             });
-        let (doorway, person_ms) = self.look(ms);
+        let (doorway, person_ms) = self.look(cfg, ms);
         Now {
             ms,
             minute: local.hour() * 60 + local.minute(),
             day: local.date_naive().num_days_from_ce() as i64,
             doorway,
             person_ms,
-            switch_online: self.switch_online(),
+            switch_online: self.switch_online(cfg),
         }
     }
 
@@ -1231,19 +1376,20 @@ impl Garage {
     }
 
     async fn pulse(&self) {
-        let Some(d) = self.find_device(&self.cfg.switch) else {
-            warn!("garage: switch {:?} not found", self.cfg.switch);
+        let Some(cfg) = self.cfg() else { return };
+        let Some(d) = self.find_device(&cfg.switch) else {
+            warn!("garage: switch {:?} not found", cfg.switch);
             return;
         };
-        let prop = &self.cfg.switch_property;
-        info!(switch = %d.name, "garage: pulse");
-        if let Err(e) = self.zigbee.set(&d.ieee, json!({ prop: self.cfg.on })) {
+        let prop = &cfg.switch_property;
+        info!(switch = %d.name, %prop, "garage: pulse");
+        if let Err(e) = self.zigbee.set(&d.ieee, json!({ prop: cfg.on })) {
             warn!("garage: pulse: {e}");
             return;
         }
-        if self.cfg.send_off {
-            tokio::time::sleep(Duration::from_millis(self.cfg.pulse_ms)).await;
-            if let Err(e) = self.zigbee.set(&d.ieee, json!({ prop: self.cfg.off })) {
+        if cfg.send_off {
+            tokio::time::sleep(Duration::from_millis(cfg.pulse_ms)).await;
+            if let Err(e) = self.zigbee.set(&d.ieee, json!({ prop: cfg.off })) {
                 warn!("garage: pulse off: {e}");
             }
         }
@@ -1252,7 +1398,11 @@ impl Garage {
     /// A still from the garage camera for a log entry, a moment after the
     /// move started.
     async fn still(&self, id: u64) {
-        let Some(src) = self.stills.clone() else {
+        let Some(src) = self
+            .cfg()
+            .and_then(|c| c.camera.clone())
+            .and_then(|c| self.snapshots.get(&c).cloned())
+        else {
             return;
         };
         tokio::time::sleep(Duration::from_secs(2)).await;
@@ -1297,8 +1447,9 @@ impl Garage {
 
     /// One step: read the sensor, look at the doorway, let time pass.
     fn step(self: &Arc<Self>) {
-        let now = self.now();
-        let closed = self.read_sensor();
+        let Some(cfg) = self.cfg() else { return };
+        let now = self.now(&cfg);
+        let closed = self.read_sensor(&cfg);
         let (effects, changed) = {
             let mut door = self.door.lock().unwrap();
             let before = status_key(&door);
@@ -1319,14 +1470,20 @@ impl Garage {
             changed
         };
         self.run(effects);
-        if changed || doorway_changed {
+        let test_changed = self.test_step(&cfg, &now);
+        if changed || doorway_changed || test_changed {
             self.bump();
         }
     }
 
     pub fn spawn(self: &Arc<Self>) -> tokio::task::JoinHandle<()> {
         let me = self.clone();
-        info!(name = %me.cfg.name, camera = ?me.cfg.camera, "garage door");
+        match me.cfg() {
+            Some(c) => {
+                info!(name = %c.name, camera = ?c.camera, tested = me.tested(), "garage door")
+            }
+            None => info!("garage door: not set up (set it up in the app)"),
+        }
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_millis(250));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1338,10 +1495,13 @@ impl Garage {
     }
 
     pub fn command(self: &Arc<Self>, cmd: Command, by: &str) -> Result<(), String> {
-        let now = self.now();
+        let Some(cfg) = self.cfg() else {
+            return Err("No garage door is set up.".into());
+        };
+        let now = self.now(&cfg);
         let r = {
             let mut door = self.door.lock().unwrap();
-            let closed = self.read_sensor();
+            let closed = self.read_sensor(&cfg);
             let mut fx = door.sensor(closed, &now);
             let r = door.command(cmd.clone(), by, &now);
             if let Ok(more) = &r {
@@ -1389,12 +1549,17 @@ impl Garage {
 
     pub fn status(&self) -> Value {
         let now = crate::now_ms();
+        let Some(cfg) = self.cfg() else {
+            return json!({ "configured": false, "can_set_up": true, "now_ms": now });
+        };
+        let test = self.test.lock().unwrap().clone();
+        let tested = self.tested();
         let door = self.door.lock().unwrap();
         let seen = self.seen.lock().unwrap();
         let doorway = seen.doorway.clone().unwrap_or(Doorway::Unavailable {
             reason: "starting".into(),
         });
-        let switch_online = self.switch_online();
+        let switch_online = self.switch_online(&cfg);
         let probe = Now {
             ms: now,
             minute: 0,
@@ -1404,37 +1569,40 @@ impl Garage {
             switch_online,
         };
         let why = |c: Command| door.refuse(&c, &probe);
-        let sensor = self.find_device(&self.cfg.sensor);
+        let sensor = self.find_device(&cfg.sensor);
         let battery = sensor
             .as_ref()
             .and_then(|d| d.state.as_ref()?.get("battery")?.as_f64());
         let snooze = door.snooze_until_ms.filter(|u| *u > now);
         json!({
             "configured": true,
-            "name": self.cfg.name,
+            "can_set_up": true,
+            "name": cfg.name,
             "phase": door.phase,
             "since_ms": door.since_ms,
             "moving": door.moving,
             "armed": door.armed,
             "fault": door.fault,
             "doorway": doorway,
-            "doorway_box": self.cfg.doorway,
+            "doorway_box": cfg.doorway,
             "blocker_box": seen.blocker_box,
-            "clear_ms": self.cfg.clear_seconds * 1000,
-            "camera": self.cfg.camera,
+            "clear_ms": cfg.clear_seconds * 1000,
+            "camera": cfg.camera,
             "sensor_online": sensor.as_ref().is_some_and(|d| d.available != Some(false)),
             "sensor_battery": battery,
             "switch_online": switch_online,
-            "travel_ms": self.cfg.travel_seconds * 1000,
+            "travel_ms": cfg.travel_seconds * 1000,
             "snooze_until_ms": snooze,
-            "left_open_minutes": self.cfg.left_open_minutes,
-            "night": self.cfg.night,
-            "auto_close_at": self.cfg.auto_close_at,
-            "auto_close_empty_minutes": self.cfg.auto_close_empty_minutes,
+            "left_open_minutes": cfg.left_open_minutes,
+            "night": cfg.night,
+            "auto_close_at": cfg.auto_close_at,
+            "auto_close_empty_minutes": cfg.auto_close_empty_minutes,
             "can_open": why(Command::Open).is_none(),
             "why_not_open": why(Command::Open),
             "can_close": why(Command::Close).is_none(),
             "why_not_close": why(Command::Close),
+            "tested": tested,
+            "test": test,
             "log": door.log.iter().take(30).collect::<Vec<_>>(),
             "now_ms": now,
         })
@@ -1484,7 +1652,7 @@ pub mod http {
     fn not_set_up() -> Response {
         (
             StatusCode::NOT_FOUND,
-            "No garage door is set up ([garage] in argus.toml)",
+            "No garage door is set up (set it up in the app)",
         )
             .into_response()
     }
@@ -1496,7 +1664,7 @@ pub mod http {
 
     pub async fn status(State(st): State<AppState>, Query(q): Query<StatusQuery>) -> Response {
         let Some(g) = st.garage.clone() else {
-            return Json(json!({ "configured": false })).into_response();
+            return Json(json!({ "configured": false, "can_set_up": false })).into_response();
         };
         let version = match q.after {
             Some(after) => {
@@ -1640,7 +1808,7 @@ mod tests {
 
     fn door(c: &GarageConfig) -> Door {
         c.validate().unwrap();
-        Door::new(c.rules(), Saved::default())
+        Door::new(c.rules(true), Saved::default())
     }
 
     fn at(ms: i64, doorway: Doorway) -> Now {
@@ -1950,5 +2118,43 @@ mod tests {
             d.command(Command::Open, "Phone", &n).unwrap_err(),
             "The garage switch is offline."
         );
+    }
+
+    #[test]
+    fn no_close_until_the_door_test_passes() {
+        let mut c = cfg();
+        c.auto_close_empty_minutes = Some(1);
+        let mut d = Door::new(c.rules(false), Saved::default());
+        d.sensor(Some(false), &clear(0));
+        let err = d
+            .command(Command::Close, "Computer", &clear(1000))
+            .unwrap_err();
+        assert!(err.contains("door test"), "{err}");
+        // Auto-close doesn't arm either.
+        let fx = d.tick(&clear(10 * 60_000));
+        assert!(d.armed.is_none() && pulses(&fx) == 0, "{fx:?}");
+        // Opening still works.
+        let mut d = Door::new(c.rules(false), Saved::default());
+        d.sensor(Some(true), &clear(0));
+        assert_eq!(
+            pulses(&d.command(Command::Open, "Computer", &clear(5000)).unwrap()),
+            1
+        );
+        // The test's own close is allowed.
+        let mut d = Door::new(c.rules(false), Saved::default());
+        d.sensor(Some(false), &clear(0));
+        d.testing = true;
+        assert_eq!(
+            pulses(
+                &d.command(Command::Close, "Door test", &clear(5000))
+                    .unwrap()
+            ),
+            1
+        );
+        // New settings apply to the running door.
+        let mut d = Door::new(c.rules(false), Saved::default());
+        d.sensor(Some(false), &clear(0));
+        d.set_rules(c.rules(true));
+        assert!(d.command(Command::Close, "Computer", &clear(5000)).is_ok());
     }
 }

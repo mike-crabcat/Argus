@@ -1060,6 +1060,13 @@ pub mod http {
         Path(ieee): Path<String>,
         Json(body): Json<Value>,
     ) -> Response {
+        if st.garage.as_ref().is_some_and(|g| g.owns(&ieee, &body)) {
+            return (
+                StatusCode::CONFLICT,
+                "This switch runs the garage door. Use the Garage panel, which checks the doorway first.",
+            )
+                .into_response();
+        }
         match admin(&st, role) {
             Ok(z) => done(z.set(&ieee, body)),
             Err(r) => r.into_response(),
