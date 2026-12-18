@@ -3,7 +3,8 @@
 //! tick things off from the fridge or their phone; a phone that belongs to
 //! someone signs what it adds with their name.
 //!
-//! Kept in `lists.json` in the storage root. There is always at least one
+//! Kept in `household.sqlite` in the storage root. Cleared items stay in
+//! the database as history ("when did we last buy coffee?"). There is always at least one
 //! list; a new household starts with "Shopping".
 //!
 //! HTTP (any token):
@@ -18,10 +19,11 @@
 //!   `DELETE /api/lists/{id}/items/{item}`.
 //! * `POST /api/lists/{id}/clear`: removes what's ticked off.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Mutex;
 
 use anyhow::{Context, Result};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 /// At most this many lists, and items on one list.
@@ -51,14 +53,6 @@ pub struct List {
     pub created_ms: i64,
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-struct File {
-    #[serde(default)]
-    lists: Vec<List>,
-    #[serde(default)]
-    version: u64,
-}
-
 /// Changes to an item.
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct ItemEdit {
@@ -68,9 +62,32 @@ pub struct ItemEdit {
     pub done: Option<bool>,
 }
 
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS lists (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    created_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS list_items (
+    id TEXT PRIMARY KEY,
+    list_id TEXT NOT NULL REFERENCES lists(id) ON DELETE CASCADE,
+    text TEXT NOT NULL,
+    done INTEGER NOT NULL DEFAULT 0,
+    by_person TEXT,
+    added_ms INTEGER NOT NULL,
+    done_ms INTEGER,
+    -- Cleared off the list (kept, so Argus can say when coffee was last
+    -- bought).
+    cleared_ms INTEGER
+);
+CREATE INDEX IF NOT EXISTS list_items_list ON list_items(list_id, cleared_ms);
+CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value INTEGER NOT NULL);
+";
+
+/// The lists, in `household.sqlite` in the storage root (shared with
+/// [`crate::reminders`]).
 pub struct Lists {
-    path: PathBuf,
-    file: Mutex<File>,
+    db: Mutex<Connection>,
     changed: tokio::sync::watch::Sender<u64>,
 }
 
@@ -87,8 +104,7 @@ fn clean(text: &str, what: &str, most: usize) -> Result<String> {
     Ok(t)
 }
 
-/// "milk, eggs\nbread" → ["milk", "eggs", "bread"]. A single item may keep
-/// its commas if it's written in quotes, but nobody does that.
+/// "milk, eggs\nbread" → ["milk", "eggs", "bread"].
 pub fn split_items(text: &str) -> Vec<String> {
     text.split([',', '\n', ';'])
         .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
@@ -96,60 +112,111 @@ pub fn split_items(text: &str) -> Vec<String> {
         .collect()
 }
 
-fn same(a: &str, b: &str) -> bool {
-    a.trim().eq_ignore_ascii_case(b.trim())
+/// Opens (or makes) the household database in `root`.
+pub fn open_db(root: &Path) -> Result<Connection> {
+    let path = root.join("household.sqlite");
+    let db = Connection::open(&path).with_context(|| format!("opening {}", path.display()))?;
+    db.pragma_update(None, "journal_mode", "WAL")?;
+    db.pragma_update(None, "synchronous", "NORMAL")?;
+    db.pragma_update(None, "foreign_keys", "ON")?;
+    db.busy_timeout(std::time::Duration::from_secs(5))?;
+    Ok(db)
+}
+
+fn item_row(r: &rusqlite::Row) -> rusqlite::Result<Item> {
+    Ok(Item {
+        id: r.get(0)?,
+        text: r.get(1)?,
+        done: r.get(2)?,
+        by: r.get(3)?,
+        added_ms: r.get(4)?,
+        done_ms: r.get(5)?,
+    })
+}
+
+const ITEM_COLS: &str = "id, text, done, by_person, added_ms, done_ms";
+
+fn version(tx: &Connection) -> Result<u64> {
+    Ok(tx
+        .query_row("SELECT value FROM meta WHERE key = 'version'", [], |r| {
+            r.get::<_, i64>(0)
+        })
+        .optional()?
+        .unwrap_or(0) as u64)
+}
+
+fn list_exists(tx: &Connection, id: &str) -> Result<bool> {
+    Ok(tx
+        .query_row("SELECT 1 FROM lists WHERE id = ?1", [id], |_| Ok(()))
+        .optional()?
+        .is_some())
 }
 
 impl Lists {
     pub fn open(root: &Path, now_ms: i64) -> Result<Self> {
-        let path = root.join("lists.json");
-        let mut file: File = match std::fs::read(&path) {
-            Ok(b) => {
-                serde_json::from_slice(&b).with_context(|| format!("reading {}", path.display()))?
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => File::default(),
-            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
-        };
-        if file.lists.is_empty() {
-            file.lists.push(List {
-                id: random_id()?,
-                name: "Shopping".into(),
-                items: Vec::new(),
-                created_ms: now_ms,
-            });
+        let db = open_db(root)?;
+        db.execute_batch(SCHEMA)?;
+        let n: i64 = db.query_row("SELECT COUNT(*) FROM lists", [], |r| r.get(0))?;
+        if n == 0 {
+            db.execute(
+                "INSERT INTO lists (id, name, created_ms) VALUES (?1, 'Shopping', ?2)",
+                params![random_id()?, now_ms],
+            )?;
         }
-        let (changed, _) = tokio::sync::watch::channel(file.version);
+        let v = version(&db)?;
+        let (changed, _) = tokio::sync::watch::channel(v);
         Ok(Lists {
-            path,
-            file: Mutex::new(file),
+            db: Mutex::new(db),
             changed,
         })
     }
 
-    fn save(&self, file: &File) -> Result<()> {
-        let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(file)?)?;
-        std::fs::rename(&tmp, &self.path)?;
-        Ok(())
-    }
-
-    /// Applies a change to a copy, saves it, then keeps it.
-    fn change<T>(&self, f: impl FnOnce(&mut File) -> Result<T>) -> Result<T> {
-        let mut cur = self.file.lock().unwrap();
-        let mut next = cur.clone();
-        let out = f(&mut next)?;
-        next.version += 1;
-        self.save(&next)?;
-        let v = next.version;
-        *cur = next;
-        drop(cur);
+    /// Runs a change in one transaction and moves the version on.
+    fn change<T>(&self, f: impl FnOnce(&rusqlite::Transaction) -> Result<T>) -> Result<T> {
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction()?;
+        let out = f(&tx)?;
+        let v = version(&tx)? + 1;
+        tx.execute(
+            "INSERT INTO meta (key, value) VALUES ('version', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            [v as i64],
+        )?;
+        tx.commit()?;
+        drop(db);
         self.changed.send_replace(v);
         Ok(out)
     }
 
     pub fn all(&self) -> (Vec<List>, u64) {
-        let f = self.file.lock().unwrap();
-        (f.lists.clone(), f.version)
+        let db = self.db.lock().unwrap();
+        let read = || -> Result<(Vec<List>, u64)> {
+            let mut lists: Vec<List> = db
+                .prepare("SELECT id, name, created_ms FROM lists ORDER BY created_ms, rowid")?
+                .query_map([], |r| {
+                    Ok(List {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        items: Vec::new(),
+                        created_ms: r.get(2)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<_>>()?;
+            let mut q = db.prepare(&format!(
+                "SELECT {ITEM_COLS} FROM list_items
+                 WHERE list_id = ?1 AND cleared_ms IS NULL ORDER BY rowid"
+            ))?;
+            for l in &mut lists {
+                l.items = q
+                    .query_map([&l.id], item_row)?
+                    .collect::<rusqlite::Result<_>>()?;
+            }
+            Ok((lists, version(&db)?))
+        };
+        read().unwrap_or_else(|e| {
+            tracing::warn!("reading lists: {e:#}");
+            (Vec::new(), 0)
+        })
     }
 
     /// Waits until the version passes `after`, or `wait` passes.
@@ -158,15 +225,27 @@ impl Lists {
         let _ = tokio::time::timeout(wait, rx.wait_for(|v| *v > after)).await;
     }
 
+    fn name_taken(tx: &Connection, name: &str, except: &str) -> Result<bool> {
+        Ok(tx
+            .query_row(
+                "SELECT 1 FROM lists WHERE name = ?1 COLLATE NOCASE AND id != ?2",
+                params![name, except],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some())
+    }
+
     pub fn add_list(&self, name: &str, now_ms: i64) -> Result<List> {
         let name = clean(name, "name", 40)?;
-        self.change(|f| {
+        self.change(|tx| {
+            let n: i64 = tx.query_row("SELECT COUNT(*) FROM lists", [], |r| r.get(0))?;
             anyhow::ensure!(
-                f.lists.len() < MAX_LISTS,
+                (n as usize) < MAX_LISTS,
                 "that's as many lists as Argus keeps"
             );
             anyhow::ensure!(
-                !f.lists.iter().any(|l| same(&l.name, &name)),
+                !Self::name_taken(tx, &name, "")?,
                 "there's already a list called {name}"
             );
             let l = List {
@@ -175,32 +254,41 @@ impl Lists {
                 items: Vec::new(),
                 created_ms: now_ms,
             };
-            f.lists.push(l.clone());
+            tx.execute(
+                "INSERT INTO lists (id, name, created_ms) VALUES (?1, ?2, ?3)",
+                params![l.id, l.name, l.created_ms],
+            )?;
             Ok(l)
         })
     }
 
     pub fn rename_list(&self, id: &str, name: &str) -> Result<Option<List>> {
         let name = clean(name, "name", 40)?;
-        self.change(|f| {
+        self.change(|tx| {
+            if !list_exists(tx, id)? {
+                return Ok(None);
+            }
             anyhow::ensure!(
-                !f.lists.iter().any(|l| l.id != id && same(&l.name, &name)),
+                !Self::name_taken(tx, &name, id)?,
                 "there's already a list called {name}"
             );
-            Ok(f.lists.iter_mut().find(|l| l.id == id).map(|l| {
-                l.name = name;
-                l.clone()
-            }))
-        })
+            tx.execute(
+                "UPDATE lists SET name = ?1 WHERE id = ?2",
+                params![name, id],
+            )?;
+            Ok(Some(()))
+        })?;
+        Ok(self.all().0.into_iter().find(|l| l.id == id))
     }
 
     pub fn remove_list(&self, id: &str) -> Result<bool> {
-        self.change(|f| {
-            if !f.lists.iter().any(|l| l.id == id) {
+        self.change(|tx| {
+            if !list_exists(tx, id)? {
                 return Ok(false);
             }
-            anyhow::ensure!(f.lists.len() > 1, "the last list can't be removed");
-            f.lists.retain(|l| l.id != id);
+            let n: i64 = tx.query_row("SELECT COUNT(*) FROM lists", [], |r| r.get(0))?;
+            anyhow::ensure!(n > 1, "the last list can't be removed");
+            tx.execute("DELETE FROM lists WHERE id = ?1", [id])?;
             Ok(true)
         })
     }
@@ -219,24 +307,44 @@ impl Lists {
         for n in &names {
             clean(n, "item", 120)?;
         }
-        self.change(|f| {
-            let Some(l) = f.lists.iter_mut().find(|l| l.id == list) else {
+        self.change(|tx| {
+            if !list_exists(tx, list)? {
                 return Ok(None);
-            };
+            }
             let mut out = Vec::new();
             for n in names {
-                if let Some(i) = l.items.iter_mut().find(|i| same(&i.text, &n)) {
+                let found: Option<Item> = tx
+                    .query_row(
+                        &format!(
+                            "SELECT {ITEM_COLS} FROM list_items WHERE list_id = ?1
+                             AND cleared_ms IS NULL AND text = ?2 COLLATE NOCASE"
+                        ),
+                        params![list, n],
+                        item_row,
+                    )
+                    .optional()?;
+                if let Some(mut i) = found {
                     // Already there: bring it back if it was ticked off.
                     if i.done {
+                        tx.execute(
+                            "UPDATE list_items SET done = 0, done_ms = NULL, added_ms = ?1,
+                             by_person = ?2 WHERE id = ?3",
+                            params![now_ms, by, i.id],
+                        )?;
                         i.done = false;
                         i.done_ms = None;
                         i.added_ms = now_ms;
                         i.by = by.clone();
                     }
-                    out.push(i.clone());
+                    out.push(i);
                     continue;
                 }
-                anyhow::ensure!(l.items.len() < MAX_ITEMS, "that list is full");
+                let count: i64 = tx.query_row(
+                    "SELECT COUNT(*) FROM list_items WHERE list_id = ?1 AND cleared_ms IS NULL",
+                    [list],
+                    |r| r.get(0),
+                )?;
+                anyhow::ensure!((count as usize) < MAX_ITEMS, "that list is full");
                 let i = Item {
                     id: random_id()?,
                     text: n,
@@ -245,11 +353,28 @@ impl Lists {
                     added_ms: now_ms,
                     done_ms: None,
                 };
-                l.items.push(i.clone());
+                tx.execute(
+                    "INSERT INTO list_items (id, list_id, text, by_person, added_ms)
+                     VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![i.id, list, i.text, i.by, i.added_ms],
+                )?;
                 out.push(i);
             }
             Ok(Some(out))
         })
+    }
+
+    fn item(tx: &Connection, list: &str, item: &str) -> Result<Option<Item>> {
+        Ok(tx
+            .query_row(
+                &format!(
+                    "SELECT {ITEM_COLS} FROM list_items
+                     WHERE list_id = ?1 AND id = ?2 AND cleared_ms IS NULL"
+                ),
+                params![list, item],
+                item_row,
+            )
+            .optional()?)
     }
 
     pub fn edit_item(
@@ -264,49 +389,60 @@ impl Lists {
             .as_deref()
             .map(|t| clean(t, "item", 120))
             .transpose()?;
-        self.change(|f| {
-            let Some(i) = f
-                .lists
-                .iter_mut()
-                .find(|l| l.id == list)
-                .and_then(|l| l.items.iter_mut().find(|i| i.id == item))
-            else {
+        self.change(|tx| {
+            let Some(i) = Self::item(tx, list, item)? else {
                 return Ok(None);
             };
             if let Some(t) = text {
-                i.text = t;
+                tx.execute(
+                    "UPDATE list_items SET text = ?1 WHERE id = ?2",
+                    params![t, i.id],
+                )?;
             }
             if let Some(d) = edit.done
                 && d != i.done
             {
-                i.done = d;
-                i.done_ms = d.then_some(now_ms);
+                tx.execute(
+                    "UPDATE list_items SET done = ?1, done_ms = ?2 WHERE id = ?3",
+                    params![d, d.then_some(now_ms), i.id],
+                )?;
             }
-            Ok(Some(i.clone()))
+            Self::item(tx, list, item)
         })
     }
 
     pub fn remove_item(&self, list: &str, item: &str) -> Result<bool> {
-        self.change(|f| {
-            let Some(l) = f.lists.iter_mut().find(|l| l.id == list) else {
-                return Ok(false);
-            };
-            let before = l.items.len();
-            l.items.retain(|i| i.id != item);
-            Ok(l.items.len() != before)
+        self.change(|tx| {
+            Ok(tx.execute(
+                "DELETE FROM list_items WHERE list_id = ?1 AND id = ?2",
+                params![list, item],
+            )? > 0)
         })
     }
 
-    /// Removes what's ticked off; returns how many.
-    pub fn clear_done(&self, list: &str) -> Result<Option<usize>> {
-        self.change(|f| {
-            let Some(l) = f.lists.iter_mut().find(|l| l.id == list) else {
+    /// Takes what's ticked off off the list (kept as history); returns
+    /// how many.
+    pub fn clear_done(&self, list: &str, now_ms: i64) -> Result<Option<usize>> {
+        self.change(|tx| {
+            if !list_exists(tx, list)? {
                 return Ok(None);
-            };
-            let before = l.items.len();
-            l.items.retain(|i| !i.done);
-            Ok(Some(before - l.items.len()))
+            }
+            Ok(Some(tx.execute(
+                "UPDATE list_items SET cleared_ms = ?1
+                 WHERE list_id = ?2 AND done = 1 AND cleared_ms IS NULL",
+                params![now_ms, list],
+            )?))
         })
+    }
+
+    /// When `text` was last ticked off any list, if ever ("coffee").
+    pub fn last_bought(&self, text: &str) -> Result<Option<i64>> {
+        let db = self.db.lock().unwrap();
+        Ok(db.query_row(
+            "SELECT MAX(done_ms) FROM list_items WHERE done = 1 AND text = ?1 COLLATE NOCASE",
+            [text.trim()],
+            |r| r.get(0),
+        )?)
     }
 }
 
@@ -466,7 +602,7 @@ pub mod http {
             Ok(l) => l,
             Err(r) => return r.into_response(),
         };
-        match l.clear_done(&id) {
+        match l.clear_done(&id, now_ms()) {
             Ok(Some(n)) => Json(json!({ "removed": n })).into_response(),
             Ok(None) => StatusCode::NOT_FOUND.into_response(),
             Err(e) => bad(e),
@@ -514,7 +650,8 @@ mod tests {
         assert_eq!(back[0].id, milk);
 
         l.edit_item(&id, &milk, &done, 6).unwrap();
-        assert_eq!(l.clear_done(&id).unwrap(), Some(1));
+        assert_eq!(l.clear_done(&id, 7).unwrap(), Some(1));
+        assert_eq!(l.last_bought("milk").unwrap(), Some(6));
         assert_eq!(l.all().0[0].items.len(), 1);
         assert!(l.all().1 > v0);
 

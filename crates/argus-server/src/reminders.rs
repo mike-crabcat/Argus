@@ -8,7 +8,8 @@
 //! again. Times repeat in the house's time zone, so "7 pm every Monday"
 //! stays 7 pm.
 //!
-//! Kept in `reminders.json` in the storage root.
+//! Kept in `household.sqlite` in the storage root, with a record of each
+//! time one was ticked off.
 //!
 //! HTTP (any token):
 //! * `GET /api/reminders`: the ones still to do, soonest first, and those
@@ -17,13 +18,14 @@
 //! * `PUT /api/reminders/{id}` `{text, due_ms, person, repeat, done}`.
 //! * `DELETE /api/reminders/{id}`.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
 use chrono::{Datelike, LocalResult, Months, NaiveDateTime, TimeZone, Weekday};
 use chrono_tz::Tz;
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 
 use crate::push::{Notification, Notifier};
@@ -159,49 +161,132 @@ fn clean(text: &str) -> Result<String> {
     Ok(t)
 }
 
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS reminders (
+    id TEXT PRIMARY KEY,
+    text TEXT NOT NULL,
+    due_ms INTEGER NOT NULL,
+    person TEXT,
+    repeat TEXT NOT NULL DEFAULT 'never',
+    rang_ms INTEGER,
+    done_ms INTEGER,
+    by_person TEXT,
+    created_ms INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS reminders_due ON reminders(done_ms, due_ms);
+-- Each time one was ticked off (repeating ones too).
+CREATE TABLE IF NOT EXISTS reminder_done (
+    reminder_id TEXT NOT NULL,
+    due_ms INTEGER NOT NULL,
+    done_ms INTEGER NOT NULL
+);
+";
+
+const COLS: &str = "id, text, due_ms, person, repeat, rang_ms, done_ms, by_person, created_ms";
+
+fn repeat_name(r: Repeat) -> &'static str {
+    match r {
+        Repeat::Never => "never",
+        Repeat::Daily => "daily",
+        Repeat::Weekdays => "weekdays",
+        Repeat::Weekly => "weekly",
+        Repeat::Monthly => "monthly",
+    }
+}
+
+fn parse_repeat(s: &str) -> Repeat {
+    match s {
+        "daily" => Repeat::Daily,
+        "weekdays" => Repeat::Weekdays,
+        "weekly" => Repeat::Weekly,
+        "monthly" => Repeat::Monthly,
+        _ => Repeat::Never,
+    }
+}
+
+fn row(r: &rusqlite::Row) -> rusqlite::Result<Reminder> {
+    Ok(Reminder {
+        id: r.get(0)?,
+        text: r.get(1)?,
+        due_ms: r.get(2)?,
+        person: r.get(3)?,
+        repeat: parse_repeat(&r.get::<_, String>(4)?),
+        rang_ms: r.get(5)?,
+        done_ms: r.get(6)?,
+        by: r.get(7)?,
+        created_ms: r.get(8)?,
+    })
+}
+
+fn save(tx: &Connection, r: &Reminder) -> Result<()> {
+    tx.execute(
+        "UPDATE reminders SET text = ?2, due_ms = ?3, person = ?4, repeat = ?5,
+         rang_ms = ?6, done_ms = ?7 WHERE id = ?1",
+        params![
+            r.id,
+            r.text,
+            r.due_ms,
+            r.person,
+            repeat_name(r.repeat),
+            r.rang_ms,
+            r.done_ms
+        ],
+    )?;
+    Ok(())
+}
+
+/// The reminders, in `household.sqlite` in the storage root (shared with
+/// [`crate::lists`]). Ticked-off ones stay as history.
 pub struct Reminders {
-    path: PathBuf,
-    list: Mutex<Vec<Reminder>>,
+    db: Mutex<Connection>,
     tz: Tz,
 }
 
 impl Reminders {
     pub fn open(root: &Path, tz: Tz) -> Result<Self> {
-        let path = root.join("reminders.json");
-        let list = match std::fs::read(&path) {
-            Ok(b) => {
-                serde_json::from_slice(&b).with_context(|| format!("reading {}", path.display()))?
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
-        };
+        let db = crate::lists::open_db(root)?;
+        db.execute_batch(SCHEMA)?;
         Ok(Reminders {
-            path,
-            list: Mutex::new(list),
+            db: Mutex::new(db),
             tz,
         })
     }
 
-    fn change<T>(&self, f: impl FnOnce(&mut Vec<Reminder>) -> Result<T>) -> Result<T> {
-        let mut cur = self.list.lock().unwrap();
-        let mut next = cur.clone();
-        let out = f(&mut next)?;
-        let tmp = self.path.with_extension("json.tmp");
-        std::fs::write(&tmp, serde_json::to_vec_pretty(&next)?)?;
-        std::fs::rename(&tmp, &self.path)?;
-        *cur = next;
-        Ok(out)
+    fn all(db: &Connection, filter: &str) -> Result<Vec<Reminder>> {
+        Ok(db
+            .prepare(&format!("SELECT {COLS} FROM reminders {filter}"))?
+            .query_map([], row)?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    fn get(db: &Connection, id: &str) -> Result<Option<Reminder>> {
+        Ok(db
+            .query_row(
+                &format!("SELECT {COLS} FROM reminders WHERE id = ?1"),
+                [id],
+                row,
+            )
+            .optional()?)
     }
 
     /// (still to do, soonest first; ticked off in the last day).
     pub fn list(&self, now: i64) -> (Vec<Reminder>, Vec<Reminder>) {
-        let all = self.list.lock().unwrap().clone();
-        let (mut done, mut open): (Vec<_>, Vec<_>) =
-            all.into_iter().partition(|r| r.done_ms.is_some());
-        open.sort_by_key(|r| r.due_ms);
-        done.retain(|r| r.done_ms.is_some_and(|d| d > now - KEEP_DONE_MS));
-        done.sort_by_key(|r| std::cmp::Reverse(r.done_ms));
-        (open, done)
+        let db = self.db.lock().unwrap();
+        let open = Self::all(&db, "WHERE done_ms IS NULL ORDER BY due_ms");
+        let done = Self::all(
+            &db,
+            &format!(
+                "WHERE done_ms > {} ORDER BY done_ms DESC",
+                now - KEEP_DONE_MS
+            ),
+        );
+        match (open, done) {
+            (Ok(o), Ok(d)) => (o, d),
+            (Err(e), _) | (_, Err(e)) => {
+                tracing::warn!("reading reminders: {e:#}");
+                (Vec::new(), Vec::new())
+            }
+        }
     }
 
     pub fn add(&self, e: &ReminderEdit, by: Option<String>, now: i64) -> Result<Reminder> {
@@ -219,40 +304,62 @@ impl Reminders {
             by,
             created_ms: now,
         };
-        self.change(|l| {
-            anyhow::ensure!(
-                l.len() < MAX_REMINDERS,
-                "that's as many reminders as Argus keeps"
-            );
-            l.push(r.clone());
-            Ok(())
-        })?;
+        let db = self.db.lock().unwrap();
+        let n: i64 = db.query_row(
+            "SELECT COUNT(*) FROM reminders WHERE done_ms IS NULL",
+            [],
+            |x| x.get(0),
+        )?;
+        anyhow::ensure!(
+            (n as usize) < MAX_REMINDERS,
+            "that's as many reminders as Argus keeps"
+        );
+        db.execute(
+            &format!("INSERT INTO reminders ({COLS}) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)"),
+            params![
+                r.id,
+                r.text,
+                r.due_ms,
+                r.person,
+                repeat_name(r.repeat),
+                r.rang_ms,
+                r.done_ms,
+                r.by,
+                r.created_ms
+            ],
+        )?;
         Ok(r)
     }
 
     pub fn edit(&self, id: &str, e: &ReminderEdit, now: i64) -> Result<Option<Reminder>> {
         let text = e.text.as_deref().map(clean).transpose()?;
         let tz = self.tz;
-        self.change(|l| {
-            let Some(r) = l.iter_mut().find(|r| r.id == id) else {
-                return Ok(None);
-            };
-            if let Some(t) = text {
-                r.text = t;
-            }
-            if let Some(p) = &e.person {
-                r.person = p.clone();
-            }
-            if let Some(rep) = e.repeat {
-                r.repeat = rep;
-            }
-            if let Some(d) = e.due_ms {
-                r.due_ms = d;
-                r.rang_ms = (d <= now).then_some(d);
-                r.done_ms = None;
-            }
-            match e.done {
-                Some(true) => match r.repeat {
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction()?;
+        let Some(mut r) = Self::get(&tx, id)? else {
+            return Ok(None);
+        };
+        if let Some(t) = text {
+            r.text = t;
+        }
+        if let Some(p) = &e.person {
+            r.person = p.clone();
+        }
+        if let Some(rep) = e.repeat {
+            r.repeat = rep;
+        }
+        if let Some(d) = e.due_ms {
+            r.due_ms = d;
+            r.rang_ms = (d <= now).then_some(d);
+            r.done_ms = None;
+        }
+        match e.done {
+            Some(true) => {
+                tx.execute(
+                    "INSERT INTO reminder_done (reminder_id, due_ms, done_ms) VALUES (?1, ?2, ?3)",
+                    params![r.id, r.due_ms, now],
+                )?;
+                match r.repeat {
                     Repeat::Never => r.done_ms = Some(now),
                     // Done for this time (even if early): on to the next.
                     rep => {
@@ -260,79 +367,58 @@ impl Reminders {
                         r.due_ms = next_time(n, rep, tz).unwrap_or(n);
                         r.rang_ms = None;
                     }
-                },
-                Some(false) => r.done_ms = None,
-                None => {}
+                }
             }
-            Ok(Some(r.clone()))
-        })
+            Some(false) => r.done_ms = None,
+            None => {}
+        }
+        save(&tx, &r)?;
+        tx.commit()?;
+        Ok(Some(r))
     }
 
     pub fn remove(&self, id: &str) -> Result<bool> {
-        self.change(|l| {
-            let before = l.len();
-            l.retain(|r| r.id != id);
-            Ok(l.len() != before)
-        })
+        let db = self.db.lock().unwrap();
+        Ok(db.execute("DELETE FROM reminders WHERE id = ?1", [id])? > 0)
     }
 
     /// Someone left the household: their reminders become the family's.
     pub fn forget_person(&self, person: &str) -> Result<()> {
-        if !self
-            .list
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|r| r.person.as_deref() == Some(person))
-        {
-            return Ok(());
-        }
-        self.change(|l| {
-            for r in l.iter_mut() {
-                if r.person.as_deref() == Some(person) {
-                    r.person = None;
-                }
-            }
-            Ok(())
-        })
+        let db = self.db.lock().unwrap();
+        db.execute(
+            "UPDATE reminders SET person = NULL WHERE person = ?1",
+            [person],
+        )?;
+        Ok(())
     }
 
     /// The reminders that have come due since they last rang. A repeating
-    /// one nobody ticked off moves on to its latest time first. Old
-    /// ticked-off ones are dropped.
+    /// one nobody ticked off moves on to its latest time first.
     pub fn tick(&self, now: i64) -> Result<Vec<Rung>> {
         let tz = self.tz;
-        let needs = {
-            let l = self.list.lock().unwrap();
-            l.iter().any(|r| {
-                (r.done_ms.is_none() && r.due_ms <= now && r.rang_ms != Some(r.due_ms))
-                    || (r.done_ms.is_none()
-                        && r.repeat != Repeat::Never
-                        && next_time(r.due_ms, r.repeat, tz).is_some_and(|n| n <= now))
-                    || r.done_ms.is_some_and(|d| d <= now - KEEP_DONE_MS)
-            })
-        };
-        if !needs {
-            return Ok(Vec::new());
-        }
-        self.change(|l| {
-            l.retain(|r| !r.done_ms.is_some_and(|d| d <= now - KEEP_DONE_MS));
-            let mut rung = Vec::new();
-            for r in l.iter_mut().filter(|r| r.done_ms.is_none()) {
-                if r.repeat != Repeat::Never {
-                    r.due_ms = catch_up(r.due_ms, r.repeat, tz, now);
-                }
-                if r.due_ms <= now && r.rang_ms != Some(r.due_ms) {
-                    r.rang_ms = Some(r.due_ms);
-                    rung.push(Rung {
-                        id: r.id.clone(),
-                        text: r.text.clone(),
-                        person: r.person.clone(),
-                    });
-                }
+        let mut db = self.db.lock().unwrap();
+        let tx = db.transaction()?;
+        let open = Self::all(&tx, &format!("WHERE done_ms IS NULL AND due_ms <= {now}"))?;
+        let mut rung = Vec::new();
+        for mut r in open {
+            let before = r.clone();
+            if r.repeat != Repeat::Never {
+                r.due_ms = catch_up(r.due_ms, r.repeat, tz, now);
             }
-            Ok(rung)
-        })
+            if r.due_ms <= now && r.rang_ms != Some(r.due_ms) {
+                r.rang_ms = Some(r.due_ms);
+                rung.push(Rung {
+                    id: r.id.clone(),
+                    text: r.text.clone(),
+                    person: r.person.clone(),
+                });
+            }
+            if r != before {
+                save(&tx, &r)?;
+            }
+        }
+        tx.commit()?;
+        Ok(rung)
     }
 
     /// Checks the clock every few seconds and rings what's due: the
@@ -565,7 +651,7 @@ mod tests {
         assert_eq!(rung.len(), 1);
         assert_eq!(rung[0].person.as_deref(), Some("p3"));
         assert!(r.tick(sun + 60_000).unwrap().is_empty());
-        // Ticked off: done, and gone a day later.
+        // Ticked off: done, and out of the list a day later.
         r.edit(
             &books.id,
             &ReminderEdit {
@@ -577,7 +663,6 @@ mod tests {
         .unwrap();
         let (open, done) = r.list(sun + 180_000);
         assert_eq!((open.len(), done.len()), (1, 1));
-        r.tick(sun + KEEP_DONE_MS + 200_000).unwrap();
         assert_eq!(r.list(sun + KEEP_DONE_MS + 200_000).1.len(), 0);
 
         // Bins ring Monday; nobody ticks them; next Monday they ring again.

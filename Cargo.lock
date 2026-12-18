@@ -280,6 +280,7 @@ dependencies = [
  "reqwest 0.12.28",
  "ring",
  "rumqttc",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2",
