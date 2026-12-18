@@ -579,7 +579,18 @@ impl Garage {
         let mut sh = self.shared.borrow_mut();
         match act {
             Action::Open | Action::Close => {
-                if resp.is_pointer_button_down_on() {
+                // On a touch screen egui turns a press held for 0.8 s into
+                // a long touch (a right click) and lets go of the button,
+                // so after the press starts, follow the finger itself.
+                let still_held = sh.hold_since.is_some()
+                    && ui.input(|i| {
+                        i.pointer.primary_down()
+                            && i.pointer.press_origin().is_some_and(|o| r.contains(o))
+                            && i.pointer
+                                .latest_pos()
+                                .is_some_and(|at| r.expand(24.0).contains(at))
+                    });
+                if resp.is_pointer_button_down_on() || still_held {
                     let since = *sh.hold_since.get_or_insert(now_ms());
                     let frac = ((now_ms() - since) / HOLD_MS).min(1.0) as f32;
                     let bar = Rect::from_min_size(
