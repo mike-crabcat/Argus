@@ -44,8 +44,24 @@ const stats = async () => {
   return s ? JSON.parse(s) : { tiles: [] };
 };
 
+// Clicks a nav button (rail, tab bar or dock) by its key, e.g. "cameras".
+const clickNav = async (key) => {
+  for (let i = 0; i < 40; i++) {
+    const b = ((await stats()).bar || []).find(([k]) => k === key);
+    if (b) {
+      const [x, y, w, h] = b[1];
+      await page.mouse.click(x + w / 2, y + h / 2);
+      return true;
+    }
+    await page.waitForTimeout(500);
+  }
+  return false;
+};
+
 await page.goto(url);
 const gpu = await probeGpu(page);
+// The app reopens on the last place; the grid is in Cameras.
+if (!(await clickNav("cameras"))) errors.push("no Cameras button in the nav");
 
 // Grid: wait until tiles show frames (or time out), then let it run.
 const start = Date.now();
@@ -73,15 +89,10 @@ await page.screenshot({ path: path.join(out, "focus.png") });
 await page.keyboard.press("Escape");
 await page.waitForTimeout(1500);
 
-// Synced replay: switch with the top bar's REPLAY half, click the
-// timeline at the requested time, and let it play.
+// Synced replay: click the Cameras timeline at the requested time (that
+// starts replay there) and let it play.
 let replay = null;
 if (replayAt) {
-  // The REPLAY half of the top bar's Live/Replay switch (right edge - 16,
-  // 148 wide). Measured from the page: a headed window can be narrower.
-  const vw = await page.evaluate(() => window.innerWidth);
-  await page.mouse.click(vw - 16 - 37, 22);
-  await page.waitForTimeout(2500);
   const s = await stats();
   if (s.timeline) {
     const [x, y, w, h, t0, t1] = s.timeline;

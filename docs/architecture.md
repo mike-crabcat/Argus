@@ -158,8 +158,9 @@ newest decoded frame whose wall time is not after its master clock, so all
 tiles show the same instant. If a decoder falls more than 8 frames behind
 (32 for the first 1.5 s after a seek, while it works through the GOP up to
 the target) it skips to the next keyframe rather than drift out of sync.
-The Replay switch in the top bar opens it; the timeline shows the last hour
-with recorded spans; Space plays/pauses, ←/→ jump 10 s.
+Cameras always shows a timeline of the last hour with recorded spans; click
+back in time to replay from there, and LIVE (or L) to come back. While
+replaying, Space plays/pauses and ←/→ jump 10 s.
 
 Double-click a replay tile to show that camera full window: the client
 sends `{"type":"stream","camera":…,"stream":"main"}`, the server restarts

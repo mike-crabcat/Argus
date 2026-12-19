@@ -6,7 +6,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use eframe::egui::{self, Align2, CornerRadius, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
+use eframe::egui::{self, CornerRadius, Rect, Sense, Stroke, pos2, vec2};
 use serde_json::{Value, json};
 
 use super::phones::{Kind, draw_pill};
@@ -832,44 +832,6 @@ fn separator(ui: &mut egui::Ui) {
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 1.0), Sense::hover());
     ui.painter()
         .hline(r.x_range(), r.center().y, Stroke::new(1.0, LINE));
-}
-
-/// The top bar's Zigbee pill. Returns whether it was clicked.
-pub fn bar_pill(ui: &egui::Ui, rect: Rect, id: egui::Id, active: bool, pairing: bool) -> bool {
-    let resp = ui.interact(rect, id, Sense::click());
-    let p = ui.painter();
-    p.rect_filled(rect, CornerRadius::same(theme::PILL_RADIUS), SURFACE);
-    p.rect_stroke(
-        rect,
-        CornerRadius::same(theme::PILL_RADIUS),
-        Stroke::new(
-            1.0,
-            if resp.hovered() || active || pairing {
-                ACCENT
-            } else {
-                LINE
-            },
-        ),
-        StrokeKind::Inside,
-    );
-    let mut x = rect.center().x;
-    if pairing {
-        // A dot while the network is open, even with the panel closed.
-        p.circle_filled(pos2(rect.left() + 13.0, rect.center().y), 3.0, ACCENT);
-        x += 5.0;
-    }
-    p.text(
-        pos2(x, rect.center().y),
-        Align2::CENTER_CENTER,
-        "Zigbee",
-        theme::regular(12.5),
-        if resp.hovered() || active {
-            TEXT
-        } else {
-            TEXT_2
-        },
-    );
-    resp.clicked()
 }
 
 impl Zigbee {

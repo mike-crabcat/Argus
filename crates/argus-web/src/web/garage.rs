@@ -26,6 +26,8 @@ use crate::garage::{
 };
 
 pub const WIDTH: f32 = 440.0;
+/// The door shows in the attention strip once open this long.
+const ATTENTION_OPEN_MS: f64 = 10.0 * 60_000.0;
 /// How long a hold takes, ms.
 const HOLD_MS: f64 = 1000.0;
 /// The green for "no one in the doorway" (the vehicle colour).
@@ -252,6 +254,29 @@ impl Garage {
                 c => tone_color(c),
             },
         ))
+    }
+
+    /// For the attention strip: (headline, detail) when the door has been
+    /// open a while or something went wrong.
+    pub fn attention(&self) -> Option<(String, String)> {
+        let s = self.shared.borrow();
+        let st = s.status.as_ref().filter(|s| s.configured)?;
+        let now = now_wall() + s.skew_ms;
+        match tone(st) {
+            Tone::Fault => Some((
+                "Garage door needs checking".into(),
+                st.fault
+                    .as_ref()
+                    .map(|f| f.message.clone())
+                    .unwrap_or_default(),
+            )),
+            Tone::Open if st.phase == "open" => {
+                let since = st.since_ms?;
+                (now - since >= ATTENTION_OPEN_MS)
+                    .then(|| ("Garage open".into(), duration(now - since)))
+            }
+            _ => None,
+        }
     }
 
     pub fn stats(&self) -> Value {
@@ -925,113 +950,4 @@ fn history(ui: &mut egui::Ui, st: &Status, now: f64) {
             TEXT_2,
         );
     }
-}
-
-/// The door glyph: a roof line over a door with slats (open: fewer).
-fn glyph(p: &egui::Painter, c: egui::Pos2, s: f32, open: bool, color: Color32) {
-    let st = Stroke::new(1.3, color);
-    let pt = |x: f32, y: f32| pos2(c.x + x * s, c.y + y * s);
-    p.add(Shape::line(
-        vec![
-            pt(-1.0, -0.2),
-            pt(0.0, -1.0),
-            pt(1.0, -0.2),
-            pt(1.0, 1.0),
-            pt(-1.0, 1.0),
-            pt(-1.0, -0.2),
-        ],
-        st,
-    ));
-    let ys: &[f32] = if open { &[-0.05] } else { &[-0.05, 0.3, 0.65] };
-    for y in ys {
-        p.line_segment([pt(-0.6, *y), pt(0.6, *y)], st);
-    }
-}
-
-/// The top bar's Garage pill: the door glyph, and on wider screens the
-/// state ("open 14m"). Returns whether it was clicked.
-pub fn bar_pill(
-    ui: &egui::Ui,
-    rect: Rect,
-    id: egui::Id,
-    active: bool,
-    state: &(String, Color32),
-    compact: bool,
-) -> bool {
-    let resp = ui.interact(rect, id, Sense::click());
-    let p = ui.painter();
-    let (text, dot) = state;
-    let warn = *dot != TEXT_3;
-    p.rect_filled(rect, CornerRadius::same(theme::PILL_RADIUS), SURFACE);
-    p.rect_stroke(
-        rect,
-        CornerRadius::same(theme::PILL_RADIUS),
-        Stroke::new(
-            1.0,
-            if resp.hovered() || active {
-                ACCENT
-            } else if warn {
-                *dot
-            } else {
-                LINE
-            },
-        ),
-        StrokeKind::Inside,
-    );
-    let cy = rect.center().y;
-    let open = text.starts_with("open") || text == "opening" || text == "closing";
-    if compact {
-        glyph(
-            p,
-            pos2(rect.center().x, cy),
-            6.0,
-            open,
-            if warn { *dot } else { TEXT_2 },
-        );
-        return resp.clicked();
-    }
-    let color = if resp.hovered() || active {
-        TEXT
-    } else {
-        TEXT_2
-    };
-    glyph(
-        p,
-        pos2(rect.left() + 16.0, cy),
-        5.5,
-        open,
-        if warn { *dot } else { color },
-    );
-    let l = p.text(
-        pos2(rect.left() + 28.0, cy),
-        Align2::LEFT_CENTER,
-        "Garage",
-        theme::regular(12.5),
-        color,
-    );
-    p.text(
-        pos2(l.right() + 6.0, cy),
-        Align2::LEFT_CENTER,
-        text,
-        theme::mono(11.5),
-        if warn { *dot } else { TEXT_2 },
-    );
-    resp.clicked()
-}
-
-/// How wide the pill is for this state.
-pub fn pill_width(ui: &egui::Ui, state: &(String, Color32), compact: bool) -> f32 {
-    if compact {
-        return 40.0;
-    }
-    let p = ui.painter();
-    let l = p
-        .layout_no_wrap("Garage".into(), theme::regular(12.5), TEXT)
-        .size()
-        .x;
-    let v = p
-        .layout_no_wrap(state.0.clone(), theme::mono(11.5), TEXT)
-        .size()
-        .x;
-    28.0 + l + 6.0 + v + 14.0
 }

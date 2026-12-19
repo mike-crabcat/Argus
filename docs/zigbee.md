@@ -79,7 +79,7 @@ other software.
 
 ## Pairing a device
 
-In the app (main token): **Zigbee** in the top bar, then **Start pairing**.
+In the app (main token): **Zigbee devices** in Settings, then **Start pairing**.
 The network stays open for about four minutes, with a countdown; new
 devices appear under "New devices" as they join and are interviewed, with
 a **Name it** button once they're paired. Each paired device has **Rename**

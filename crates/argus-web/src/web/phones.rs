@@ -111,6 +111,18 @@ impl Phones {
         self.state.borrow().info.as_ref()?.build_label()
     }
 
+    /// This device's name, and its person's name and colour, if this is
+    /// a device sign-in.
+    pub fn device(&self) -> Option<(String, Option<(String, egui::Color32)>)> {
+        let st = self.state.borrow();
+        let d = st.info.as_ref()?.device.as_ref()?;
+        let person = d.person.as_ref().map(|p| {
+            let [r, g, b] = crate::home::colour_rgb(&p.colour);
+            (p.name.clone(), egui::Color32::from_rgb(r, g, b))
+        });
+        Some((d.name.clone(), person))
+    }
+
     pub fn role(&self) -> Option<String> {
         self.state.borrow().info.as_ref().map(|i| i.role.clone())
     }

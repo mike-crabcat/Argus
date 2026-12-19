@@ -58,9 +58,25 @@ Set `web_root = "web/dist"` under `[http]` and open `http://127.0.0.1:8080/`
 (add `?token=...` if you set one). Browsers only decode video in a secure
 context, so from other machines use HTTPS, e.g. `tailscale serve`.
 
+### Getting around
+
+The app has five places, the same on every screen: **Home** (the Today
+screen), **Plans** (calendar and lists), **Cameras** (live and replay on one
+timeline), **Map** and **Activity** (events, search, alerts and the daily
+brief). Computers and wide tablets get a rail on the left with the places,
+then Settings (garage door, Zigbee, family and calendar, phones, agent spend,
+video stats), then the door, today's spend and the cameras at its foot;
+Ctrl/⌘K opens a palette that goes to any place, camera or setting or
+searches events, and keys 1–5 switch places. Phones get a tab bar at the
+bottom and their Settings behind the initial at the top right. The fridge
+tablet gets a dock: Home, Plans, Talk, Cameras and Garage. When something
+needs you (the garage left open 10 minutes, the agent over its daily
+budget) a strip says so under the header, with a button to the fix. The app
+reopens on the place you were last.
+
 ### Phones
 
-Signed in with the main token, click **Phones** in the top bar, name the
+Signed in with the main token, open **Phones & tablets** in Settings, name the
 phone and click **Add phone**. Scan the QR code with the phone's camera: it
 opens Argus signed in with a token of the phone's own, which the phone
 remembers. Set `public_url` under `[http]` to the address phones reach
@@ -72,9 +88,9 @@ storage root.
 
 ### Replay
 
-Click **Replay** in the viewer's top bar: all cameras play back together
-from a minute ago. Click the timeline to jump, Space to pause, ←/→ for
-10 s. The same data is available as `/api/recordings`, `/api/seek`,
+In **Cameras**, click back in time on the timeline: all cameras play back
+together from there. Click again to jump, Space to pause, ←/→ for 10 s, and
+**GO LIVE** (or L) to come back. The same data is available as `/api/recordings`, `/api/seek`,
 `/api/media/...` and the `/api/replay` WebSocket (see the architecture doc).
 
 ### Live view
@@ -151,7 +167,8 @@ saved stills stay full size. At most one summary per camera per
 override under `[camera.events]`; the monthly cap pauses it. A camera
 opts out with `summarize = false` under `[camera.events]`.
 
-The search box in the top bar (Search on phones) finds events by their
+The search box in **Activity** (or Ctrl/⌘K, then "Search events for…")
+finds events by their
 summary, label or camera; click one to replay it. With a model set up, it
 can also read the question first ("anyone at the back gate last night").
 The API is `GET /api/events/search?q=...`, and stills are served at
@@ -159,7 +176,7 @@ The API is `GET /api/events/search?q=...`, and stills are served at
 
 ### Alerts, notifications and the daily brief
 
-The **Alerts** button in the top bar sets up notifications on this device
+**Activity, Alerts** sets up notifications on this device
 (Web Push; on an iPhone, add Argus to the Home Screen first) and holds the
 alert rules and the daily brief. Write a rule in plain English ("a person
 at the front door after 10pm"); with an `[agent]`, the model turns it into

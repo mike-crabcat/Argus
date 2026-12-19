@@ -58,8 +58,6 @@ pub enum FridgeAction {
     Calendar,
     /// The Lists panel; true opens it on reminders.
     Lists(bool),
-    Cameras,
-    Setup,
 }
 
 #[derive(Default)]
@@ -342,6 +340,11 @@ impl Fridge {
         });
     }
 
+    /// Argus has a speech model, so Talk shows.
+    pub fn voice_on(&self) -> bool {
+        self.shared.borrow().voice_on
+    }
+
     pub fn stop(&mut self) {
         self.shared.borrow_mut().generation += 1;
     }
@@ -423,7 +426,7 @@ impl Fridge {
         } else {
             self.today(ui, &p, area, garage, admin, false).0
         };
-        if self.voice_ui(ui, area, column) {
+        if self.voice_ui(ui, area, column, !fridge) {
             action = None;
         }
         action
@@ -431,7 +434,8 @@ impl Fridge {
 
     /// The talk button, bottom left, and the call card while talking.
     /// True when voice took the touch.
-    fn voice_ui(&mut self, ui: &mut egui::Ui, area: Rect, column: bool) -> bool {
+    /// The fridge's own Talk is in its dock, so `button` is false there.
+    fn voice_ui(&mut self, ui: &mut egui::Ui, area: Rect, column: bool, button: bool) -> bool {
         if !self.shared.borrow().voice_on {
             return false;
         }
@@ -449,6 +453,9 @@ impl Fridge {
                 voice::stop();
             }
             return true;
+        }
+        if !button {
+            return false;
         }
         let pad = (area.width() * 0.035).clamp(20.0, 48.0);
         let d = 72.0 * k.max(0.9);
@@ -1158,12 +1165,6 @@ impl Fridge {
         };
         if button(&lists_label, "lists") {
             action = Some(FridgeAction::Lists(false));
-        }
-        if button("Cameras", "cameras") {
-            action = Some(FridgeAction::Cameras);
-        }
-        if admin && button("Set up", "setup") {
-            action = Some(FridgeAction::Setup);
         }
         let _ = ry;
         (action, by + 22.0 * k + pad)

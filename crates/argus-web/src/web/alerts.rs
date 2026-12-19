@@ -5,13 +5,13 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use eframe::egui::{self, CornerRadius, Rect, Sense, Stroke, pos2, vec2};
+use eframe::egui::{self, CornerRadius, Rect, Sense, vec2};
 use serde_json::{Value, json};
 use wasm_bindgen::JsCast;
 use wasm_bindgen_futures::JsFuture;
 
 use super::send;
-use super::theme::{self, ACCENT, ALERT, BG, LINE, TEXT, TEXT_2, TEXT_3};
+use super::theme::{self, ACCENT, ALERT, BG, TEXT, TEXT_2, TEXT_3};
 
 thread_local! {
     /// Buttons drawn this frame, for scripts.
@@ -287,25 +287,16 @@ impl Alerts {
         if !self.loaded {
             self.refresh(token.clone(), &ctx);
         }
-        let w = area.width().min(480.0);
-        let panel = Rect::from_min_max(pos2(area.right() - w, area.top()), area.max);
+        // Activity's Alerts half fills `area`.
+        let panel = area;
         let p = ui.painter().clone();
         p.rect_filled(panel, CornerRadius::ZERO, BG);
-        p.vline(panel.left() + 0.5, panel.y_range(), Stroke::new(1.0, LINE));
         let _ = ui.interact(panel, ui.scope_id().with("alerts-bg"), Sense::click());
         let mut action = None;
         let inner = panel.shrink2(vec2(16.0, 12.0));
         ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
             egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-                ui.horizontal(|ui| {
-                    ui.label(egui::RichText::new("Alerts").font(theme::semibold(17.0)).color(TEXT));
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if btn(ui, "Close", "close").clicked() {
-                            self.open = false;
-                        }
-                    });
-                });
                 let (busy, error) = {
                     let s = self.shared.borrow();
                     (s.busy.clone(), s.error.clone())

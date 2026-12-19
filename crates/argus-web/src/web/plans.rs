@@ -20,7 +20,6 @@ use crate::calendar::{
 };
 use crate::home::{HomeInfo, MONTHS, Person, WEEKDAYS, colour_rgb};
 
-pub const WIDTH: f32 = 500.0;
 const DAY_MS: f64 = 86_400_000.0;
 
 thread_local! {
@@ -191,10 +190,6 @@ pub struct Plans {
 }
 
 impl Plans {
-    pub fn is_open(&self) -> bool {
-        self.open
-    }
-
     pub fn close(&mut self) {
         self.open = false;
         self.draft = None;
@@ -320,7 +315,6 @@ impl Plans {
         let ctx = ui.ctx().clone();
         let p = ui.painter().clone();
         p.rect_filled(panel, CornerRadius::ZERO, BG);
-        p.vline(panel.left() + 0.5, panel.y_range(), Stroke::new(1.0, LINE));
         let _ = ui.interact(panel, ui.scope_id().with("plans-bg"), Sense::click());
         let inner = panel.shrink2(vec2(18.0, 14.0));
         let (status, events, people, error, busy) = {
@@ -339,23 +333,8 @@ impl Plans {
         let today = midnight(js_sys::Date::now(), 0);
         ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
             ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new("Calendar")
-                        .font(theme::semibold(19.0))
-                        .color(TEXT),
-                );
-                if busy {
-                    ui.spinner();
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if pill(ui, "Close", "close", Kind::Plain, true).clicked() {
-                        self.close();
-                    }
-                });
-            });
-            if !self.open {
-                return;
+            if busy {
+                ui.spinner();
             }
             let Some(status) = status else {
                 ui.horizontal(|ui| {
@@ -512,7 +491,8 @@ impl Plans {
             );
             let top = rect.top() + 19.0;
             // Narrow (a phone): a shorter time column.
-            let col = if w > 440.0 { 150.0 } else { 116.0 };
+            let narrow = w <= 440.0;
+            let col = if narrow { 128.0 } else { 150.0 };
             let who = owner(e, people);
             let who_w = who.map_or(0.0, |o| {
                 p.layout_no_wrap(o.name.clone(), theme::regular(13.0), c)
@@ -525,7 +505,7 @@ impl Plans {
                 egui::pos2(rect.left() + 18.0, top),
                 Align2::LEFT_CENTER,
                 when_label(e, mid),
-                theme::regular(14.0),
+                theme::regular(if narrow { 12.5 } else { 14.0 }),
                 TEXT_2,
             );
             let title = p.text(

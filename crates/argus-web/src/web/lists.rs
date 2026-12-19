@@ -17,8 +17,6 @@ use crate::calendar::{clock12, parse_clock};
 use crate::home::{HomeInfo, Person, colour_rgb};
 use crate::lists::{ListsInfo, REPEATS, Reminder, RemindersInfo, repeat_label};
 
-pub const WIDTH: f32 = 500.0;
-
 thread_local! {
     static BUTTONS: RefCell<Vec<(String, [f32; 4])>> = const { RefCell::new(Vec::new()) };
 }
@@ -125,10 +123,6 @@ pub struct ListsPanel {
 }
 
 impl ListsPanel {
-    pub fn is_open(&self) -> bool {
-        self.open
-    }
-
     pub fn close(&mut self) {
         self.open = false;
         self.draft = None;
@@ -252,7 +246,6 @@ impl ListsPanel {
         let ctx = ui.ctx().clone();
         let p = ui.painter().clone();
         p.rect_filled(panel, CornerRadius::ZERO, BG);
-        p.vline(panel.left() + 0.5, panel.y_range(), Stroke::new(1.0, LINE));
         let _ = ui.interact(panel, ui.scope_id().with("lists-bg"), Sense::click());
         let inner = panel.shrink2(vec2(18.0, 14.0));
         let (lists, reminders, people, error, busy) = {
@@ -270,23 +263,8 @@ impl ListsPanel {
         };
         ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
             ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new("Lists")
-                        .font(theme::semibold(19.0))
-                        .color(TEXT),
-                );
-                if busy {
-                    ui.spinner();
-                }
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if pill(ui, "Close", "close", Kind::Plain, true).clicked() {
-                        self.close();
-                    }
-                });
-            });
-            if !self.open {
-                return;
+            if busy {
+                ui.spinner();
             }
             let Some(lists) = lists else {
                 ui.horizontal(|ui| {
