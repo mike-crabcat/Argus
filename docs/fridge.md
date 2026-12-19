@@ -90,7 +90,8 @@ captions of both sides; **Done** (or 30 seconds of quiet) hangs up.
 Voice uses OpenAI's realtime speech model (`gpt-realtime-2.1`, or the
 cheaper `-mini`). To turn it on, make an API key at
 [platform.openai.com](https://platform.openai.com/api-keys) and paste it in
-**Set up > Voice**, where you can also pick the model and the voice. The key
+**Family & calendar > Voice** (Settings, in the rail on a computer), where you
+can also pick the model and the voice. The key
 stays on the Argus server (`<storage>/voice.json`, readable only by Argus);
 the tablet sends its microphone straight to OpenAI over WebRTC, but the call
 is started by Argus and every action the model asks for runs on Argus, as
