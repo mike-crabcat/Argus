@@ -81,13 +81,21 @@ pub fn now() -> Now {
     };
     let step = field(&f, "step");
     let s = |o: &JsValue, n: &str| field(o, n).as_string().unwrap_or_default();
-    let bbox = js_sys::Array::from(&field(&step, "bbox"));
+    // `Array::from` throws on null, so only real arrays are read.
+    let list = |v: JsValue| -> js_sys::Array {
+        if js_sys::Array::is_array(&v) {
+            v.into()
+        } else {
+            js_sys::Array::new()
+        }
+    };
+    let bbox = list(field(&step, "bbox"));
     Now {
         state: s(&f, "state"),
         error: s(&f, "error"),
         hint: s(&step, "hint"),
         pose: field(&step, "pose").as_string(),
-        need: js_sys::Array::from(&field(&step, "need"))
+        need: list(field(&step, "need"))
             .iter()
             .filter_map(|v| v.as_string())
             .collect(),
@@ -274,7 +282,9 @@ impl Enrol {
         let live = matches!(n.state.as_str(), "running" | "starting");
         p.rect_filled(cam, CornerRadius::same(24), SURFACE);
         if live {
-            let z = ui.ctx().zoom_factor();
+            // Points to CSS pixels.
+            let dpr = web_sys::window().map_or(1.0, |w| w.device_pixel_ratio()) as f32;
+            let z = ui.ctx().pixels_per_point() / dpr;
             call(
                 "place",
                 &[

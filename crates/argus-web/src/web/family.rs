@@ -958,9 +958,10 @@ impl Family {
             "On, but no camera is chosen. Pick one below, or set the doorbell in House.".into()
         } else {
             format!(
-                "On. When someone comes to {}, Argus says who it is. Teach each person \
-                 their face with Edit above.",
-                watching.join(", ")
+                "On. When someone shows up on the {} camera{}, Argus says who it is. \
+                 Teach each person their face with Edit above.",
+                watching.join(" or "),
+                if watching.len() > 1 { "s" } else { "" }
             )
         };
         note(ui, &line, TEXT_2);
