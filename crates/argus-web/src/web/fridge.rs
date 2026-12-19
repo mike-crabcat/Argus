@@ -594,13 +594,32 @@ impl Fridge {
                     TEXT,
                 );
                 if let Some(d) = w.days.first() {
+                    // Which place the forecast is for ("Perth, Western
+                    // Australia"), so a wrong pick in Set up shows.
+                    let place = s
+                        .home
+                        .as_ref()
+                        .and_then(|h| h.settings.place.as_ref())
+                        .map(
+                            |pl| match pl.region.as_deref().and_then(|r| r.split(',').next()) {
+                                Some(r) => format!("{}, {}", pl.name, r.trim()),
+                                None => pl.name.clone(),
+                            },
+                        );
+                    let font = theme::regular(17.0 * k);
+                    let top = y + icon / 2.0 + 4.0 * k;
                     p.text(
-                        pos2(x, y + icon / 2.0 + 4.0 * k),
+                        pos2(x, top),
                         Align2::LEFT_TOP,
                         format!("High {} · Low {}", deg(d.max), deg(d.min)),
-                        theme::regular(17.0 * k),
+                        font.clone(),
                         TEXT_2,
                     );
+                    if let Some(pl) = place {
+                        let font = theme::regular(14.0 * k);
+                        let pl = fit_text(p, &pl, font.clone(), (left.right() - x).max(40.0));
+                        p.text(pos2(x, top + 23.0 * k), Align2::LEFT_TOP, pl, font, TEXT_3);
+                    }
                 }
                 y += icon + 12.0 * k;
                 if let Some(r) = rain_line(w.days.first().and_then(|d| d.rain)) {
