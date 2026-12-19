@@ -25,7 +25,7 @@ pub struct Now {
 impl Now {
     /// A call is on (or just failed and wants reading).
     pub fn active(&self) -> bool {
-        !matches!(self.state.as_str(), "" | "idle")
+        !matches!(self.state.as_str(), "" | "idle" | "warming" | "warm")
     }
 }
 
@@ -69,6 +69,17 @@ fn call(method: &str, arg: Option<&str>) {
             Some(a) => f.call1(&v, &a.into()),
             None => f.call0(&v),
         };
+    }
+}
+
+/// Connects in the background (mic off) so a tap is answered at once.
+/// Does nothing unless the microphone is already allowed.
+/// With `keep` (the fridge) the call stays open, renewed every ten minutes:
+/// an open call with the mic off costs nothing.
+pub fn warm(token: Option<&str>, keep: bool) {
+    let Some(v) = voice_js() else { return };
+    if let Ok(f) = field(&v, "warm").dyn_into::<js_sys::Function>() {
+        let _ = f.call2(&v, &token.unwrap_or_default().into(), &keep.into());
     }
 }
 
