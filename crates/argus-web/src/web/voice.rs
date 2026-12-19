@@ -72,6 +72,24 @@ fn call(method: &str, arg: Option<&str>) {
     }
 }
 
+/// Listens for the wake word (if it's on in Set up), from now on.
+pub fn listen(token: Option<&str>) {
+    call("listen", Some(token.unwrap_or_default()));
+}
+
+/// The wake word's state ("off", "starting", "listening", "error") and
+/// phrase ("Hi Argus").
+pub fn wake() -> (String, String) {
+    let Some(v) = voice_js() else {
+        return ("off".into(), String::new());
+    };
+    let w = field(&v, "wake");
+    (
+        field(&w, "state").as_string().unwrap_or_default(),
+        field(&w, "phrase").as_string().unwrap_or_default(),
+    )
+}
+
 /// Connects in the background (mic off) so a tap is answered at once.
 /// Does nothing unless the microphone is already allowed.
 /// With `keep` (the fridge) the call stays open, renewed every ten minutes:

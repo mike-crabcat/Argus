@@ -114,6 +114,45 @@ Cost is a rough guess until it's been measured: about US$0.50 to US$1.50
 for ten minutes of talking on the full model, a third of that on mini.
 Microphones need HTTPS (or `localhost`), the same as notifications.
 
+## Wake word
+
+On the fridge and on computers, say the wake word instead of tapping
+Talk. Say it while Argus is talking to cut in. The screen shows
+"Say “Hi Argus”" while it's listening, and chimes when it hears you.
+
+The browser streams its microphone (16 kHz, about 32 KB/s) to Argus over
+your network, and Argus listens for the wake word with a small model
+(`crates/argus-detect/src/wakeword.rs`). Nothing goes to OpenAI until the
+wake word starts a call. Phones keep the Talk button, since a phone
+browser can't listen in the background.
+
+Turn it on in **Set up > Wake word**. Models are
+[livekit-wakeword](https://github.com/livekit/livekit-wakeword) `.onnx`
+files, kept in `<storage>/wakeword/`. **Get “Hey Jarvis”** fetches a
+ready-made one to try. For "Hi Argus", train one once on a computer with an
+NVIDIA graphics card (or an Apple-silicon Mac):
+
+```sh
+# A free LiveKit Cloud project makes the practice speech.
+curl -sSL https://get.livekit.io/cli | bash
+lk cloud auth && lk app env -w
+set -a && source .env.local && set +a
+
+uv tool install --python 3.13 "livekit-wakeword[train]"
+mkdir hi-argus && cd hi-argus
+livekit-wakeword setup --wakeword "hi argus" --eval   # downloads ~4 GB once
+livekit-wakeword train --wakeword "hi argus" --type standard
+livekit-wakeword eval --wakeword "hi argus"
+```
+
+This takes about 15 minutes on a recent GPU. Upload the `hi_argus.onnx` it
+writes with **Upload a model…**. **Wakes: Only when sure** cuts false
+wake-ups (the TV, conversation); **Easily** helps if it misses you.
+
+Browsers keep audio paused until the page is touched once after loading,
+so touch the fridge screen once after it starts (Fully Kiosk can also be
+set to allow autoplay).
+
 ## Tablet
 
 A Samsung Galaxy Tab A11+ (or any Android tablet) running
@@ -138,6 +177,11 @@ See `crates/argus-server/src/lists.rs` and `reminders.rs`.
 Voice: `GET /api/voice`, `PUT /api/voice/settings` (main token only),
 `POST /api/voice/call` (an SDP offer in, the answer out) and
 `POST /api/voice/tool`. See `crates/argus-server/src/voice.rs`.
+
+Wake word: `GET /api/wake`, `PUT /api/wake/settings`,
+`PUT|DELETE /api/wake/models/{name}`, `POST /api/wake/models/{name}/fetch`
+(main token for changes) and `GET /api/wake/listen` (WebSocket: 16 kHz
+s16le audio in, `{"wake": …}` out). See `crates/argus-server/src/wake.rs`.
 
 The calendar: `GET /api/calendar`, `PUT|DELETE /api/calendar/key`,
 `POST /api/calendar/calendars`, `PUT|DELETE /api/calendar/calendars/{id}`,

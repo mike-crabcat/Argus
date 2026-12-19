@@ -382,6 +382,7 @@ impl Fridge {
             "reminders": s.reminders.as_ref().map_or(0, |r| r.reminders.len()),
             "voice_on": s.voice_on,
             "voice": voice::now().state,
+            "wake": voice::wake().0,
             "captions": voice::now().lines.len(),
         })
     }
@@ -463,9 +464,6 @@ impl Fridge {
                 voice::warm(self.token.as_deref(), false);
             }
         }
-        if !button {
-            return false;
-        }
         let pad = (area.width() * 0.035).clamp(20.0, 48.0);
         let d = 72.0 * k.max(0.9);
         let c = pos2(
@@ -473,6 +471,27 @@ impl Fridge {
             area.bottom() - pad - d / 2.0 + 6.0,
         );
         let p = ui.painter_at(area);
+        // "Say “Hi Argus”" while the wake word is listening: beside the
+        // Talk button, or bottom left on the fridge (its Talk is in the dock).
+        let (wake, phrase) = voice::wake();
+        if wake == "listening" && !phrase.is_empty() {
+            let at = if button {
+                pos2(c.x + d / 2.0 + 16.0 * k, c.y)
+            } else {
+                pos2(area.left() + pad, area.bottom() - 16.0 * k)
+            };
+            p.circle_filled(at + vec2(5.0 * k, 0.0), 4.0 * k, ACCENT);
+            p.text(
+                at + vec2(16.0 * k, 0.0),
+                Align2::LEFT_CENTER,
+                format!("Say “{phrase}”"),
+                theme::regular(16.0 * k),
+                TEXT_2,
+            );
+        }
+        if !button {
+            return false;
+        }
         let (pressed, r) = voice::talk_button(ui, &p, c, d);
         remember("talk", r);
         if pressed {

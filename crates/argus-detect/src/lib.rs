@@ -7,3 +7,4 @@ pub mod model;
 pub mod pose;
 pub mod testing;
 pub mod track;
+pub mod wakeword;
