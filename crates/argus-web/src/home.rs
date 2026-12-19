@@ -254,13 +254,19 @@ pub struct EventList {
 /// How long after an event starts the fridge still pops it up.
 pub const DOOR_FRESH_MS: i64 = 60_000;
 
-/// The newest person at the door that hasn't popped up yet: newer than
+/// A doorbell camera event the fridge pops up for: a person seen there,
+/// or the button pressed ("ring").
+pub fn is_visitor(e: &DoorEvent) -> bool {
+    matches!(e.label.as_deref(), Some("person" | "ring"))
+}
+
+/// The newest visitor at the door that hasn't popped up yet: newer than
 /// `seen` (the last event id shown) and started in the last
 /// [`DOOR_FRESH_MS`].
 pub fn new_visitor(events: &[DoorEvent], seen: Option<i64>, now_ms: i64) -> Option<&DoorEvent> {
     events
         .iter()
-        .filter(|e| e.label.as_deref() == Some("person"))
+        .filter(|e| is_visitor(e))
         .filter(|e| seen.is_none_or(|s| e.id > s))
         .filter(|e| now_ms - e.start_ms <= DOOR_FRESH_MS)
         .max_by_key(|e| e.id)
@@ -370,6 +376,8 @@ mod tests {
             ev(3, 55_000, "person"),
         ];
         assert_eq!(new_visitor(&events, None, 60_000).map(|e| e.id), Some(3));
+        let rung = [ev(1, 0, "person"), ev(4, 50_000, "ring")];
+        assert_eq!(new_visitor(&rung, Some(1), 60_000).map(|e| e.id), Some(4));
         assert_eq!(new_visitor(&events, Some(3), 60_000), None);
         // Too old by now.
         assert_eq!(new_visitor(&events, None, 200_000), None);

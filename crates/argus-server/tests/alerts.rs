@@ -262,6 +262,7 @@ async fn api(script: Value) -> Api {
         lists: None,
         reminders: None,
         voice: None,
+        doorbell: None,
         wake: None,
     };
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

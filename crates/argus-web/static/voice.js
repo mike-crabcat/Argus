@@ -466,5 +466,28 @@
     }
   }
 
+  // The doorbell's ding-dong: two soft bell tones, a major third apart.
+  v.ding = function () {
+    try {
+      const ctx = v._dingCtx || (v._dingCtx = new AudioContext());
+      if (ctx.state === "suspended") ctx.resume();
+      [[659.25, 0], [523.25, 0.45]].forEach(([f, at]) => {
+        const t = ctx.currentTime + at;
+        [1, 2.76].forEach((h, i) => {
+          const o = ctx.createOscillator(), g = ctx.createGain();
+          o.type = "sine";
+          o.frequency.value = f * h;
+          const peak = i ? 0.05 : 0.3;
+          g.gain.setValueAtTime(0.0001, t);
+          g.gain.exponentialRampToValueAtTime(peak, t + 0.01);
+          g.gain.exponentialRampToValueAtTime(0.0001, t + 1.4);
+          o.connect(g).connect(ctx.destination);
+          o.start(t);
+          o.stop(t + 1.5);
+        });
+      });
+    } catch (_) {}
+  };
+
   window.argusVoice = v;
 })();
