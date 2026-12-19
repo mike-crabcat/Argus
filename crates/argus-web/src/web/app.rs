@@ -13,7 +13,7 @@ use eframe::egui::{
 use eframe::egui_wgpu::RenderState;
 
 use super::alerts::{AlertAction, Alerts};
-use super::family::Family;
+use super::family::{Family, Part};
 use super::fridge::{Fridge, FridgeAction};
 use super::garage::Garage;
 use super::lists::ListsPanel;
@@ -611,7 +611,10 @@ impl App {
         match s {
             Setting::Garage => self.garage.show(),
             Setting::Zigbee => self.zigbee.show(self.token.clone(), ctx),
-            Setting::Household => self.family.show(self.token.clone(), ctx),
+            Setting::House => self.family.show(self.token.clone(), ctx, Part::House),
+            Setting::Family => self.family.show(self.token.clone(), ctx, Part::Family),
+            Setting::Calendar => self.family.show(self.token.clone(), ctx, Part::Calendar),
+            Setting::Voice => self.family.show(self.token.clone(), ctx, Part::Voice),
             Setting::Phones => self.phones.show(self.token.clone(), ctx),
             Setting::Spend => self.spend.show(self.token.clone(), ctx),
             Setting::Stats => self.show_stats = !self.show_stats,
@@ -626,7 +629,12 @@ impl App {
         } else if self.zigbee.is_open() {
             Some(Setting::Zigbee)
         } else if self.family.is_open() {
-            Some(Setting::Household)
+            Some(match self.family.part() {
+                Part::House => Setting::House,
+                Part::Family => Setting::Family,
+                Part::Calendar => Setting::Calendar,
+                Part::Voice => Setting::Voice,
+            })
         } else if self.spend.is_open() {
             Some(Setting::Spend)
         } else if self.phones.open {
@@ -654,11 +662,19 @@ impl App {
             rows.push(row(Setting::Zigbee, v.into(), ACCENT));
         }
         if admin {
-            rows.push(row(Setting::Household, String::new(), TEXT_2));
+            rows.push(row(Setting::House, String::new(), TEXT_2));
+            rows.push(row(Setting::Family, String::new(), TEXT_2));
+            rows.push(row(Setting::Calendar, String::new(), TEXT_2));
             let n = self.phones.count();
             rows.push(row(
                 Setting::Phones,
                 if n > 0 { n.to_string() } else { String::new() },
+                TEXT_2,
+            ));
+            let on = self.fridge.voice_on();
+            rows.push(row(
+                Setting::Voice,
+                if on { "on" } else { "off" }.into(),
                 TEXT_2,
             ));
         }
@@ -1469,7 +1485,7 @@ impl eframe::App for App {
             self.kind_checked = true;
             self.fridge_device = fridge;
             // "Hi Argus": the fridge and computers listen for the wake word
-            // (if it's on in Set up); phones use the Talk button.
+            // (if it's on in Settings > Voice); phones use the Talk button.
             if fridge || self.phones.is_admin() {
                 super::voice::listen(self.token.as_deref());
             }

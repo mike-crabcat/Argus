@@ -72,7 +72,7 @@ fn call(method: &str, arg: Option<&str>) {
     }
 }
 
-/// Listens for the wake word (if it's on in Set up), from now on.
+/// Listens for the wake word (if it's on in Settings > Voice), from now on.
 pub fn listen(token: Option<&str>) {
     call("listen", Some(token.unwrap_or_default()));
 }

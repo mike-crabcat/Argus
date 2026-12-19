@@ -128,8 +128,11 @@ pub fn shell(width: f32, fridge: bool) -> Shell {
 pub enum Setting {
     Garage,
     Zigbee,
-    Household,
+    House,
+    Family,
+    Calendar,
     Phones,
+    Voice,
     Spend,
     Stats,
     SignOut,
@@ -140,7 +143,10 @@ impl Setting {
         match self {
             Setting::Garage => "Garage door",
             Setting::Zigbee => "Zigbee devices",
-            Setting::Household => "Family & calendar",
+            Setting::House => "House",
+            Setting::Family => "Family",
+            Setting::Calendar => "Calendar",
+            Setting::Voice => "Voice",
             Setting::Phones => "Phones & tablets",
             Setting::Spend => "Agent spend",
             Setting::Stats => "Video stats",
@@ -152,7 +158,10 @@ impl Setting {
         match self {
             Setting::Garage => "set-garage",
             Setting::Zigbee => "set-zigbee",
-            Setting::Household => "set-household",
+            Setting::House => "set-house",
+            Setting::Family => "set-family",
+            Setting::Calendar => "set-calendar",
+            Setting::Voice => "set-voice",
             Setting::Phones => "set-phones",
             Setting::Spend => "set-spend",
             Setting::Stats => "set-stats",
@@ -164,7 +173,10 @@ impl Setting {
         match self {
             Setting::Garage => Icon::Garage,
             Setting::Zigbee => Icon::Zigbee,
-            Setting::Household => Icon::People,
+            Setting::House => Icon::Home,
+            Setting::Family => Icon::People,
+            Setting::Calendar => Icon::Calendar,
+            Setting::Voice => Icon::Mic,
             Setting::Phones => Icon::Phone,
             Setting::Spend => Icon::Coin,
             Setting::Stats => Icon::Chip,
@@ -175,9 +187,9 @@ impl Setting {
     /// Which section of the sheet it sits in.
     fn group(self) -> &'static str {
         match self {
-            Setting::Garage | Setting::Zigbee => "HOUSE",
-            Setting::Household | Setting::Phones => "FAMILY",
-            Setting::Spend => "AGENT",
+            Setting::Garage | Setting::Zigbee | Setting::House => "HOUSE",
+            Setting::Family | Setting::Calendar | Setting::Phones => "FAMILY",
+            Setting::Voice | Setting::Spend => "AGENT",
             Setting::Stats | Setting::SignOut => "SYSTEM",
         }
     }
@@ -247,6 +259,7 @@ enum Icon {
     Exit,
     Mic,
     Search,
+    Gear,
 }
 
 /// A line icon about `s` across, centred on `c`.
@@ -396,6 +409,18 @@ fn icon(p: &Painter, which: Icon, c: Pos2, s: f32, col: Color32) {
         Icon::Search => {
             p.circle_stroke(pt(11.0, 11.0), 6.5 * k, st);
             line(&[(16.0, 16.0), (20.5, 20.5)]);
+        }
+        Icon::Gear => {
+            p.circle_stroke(c, 3.2 * k, st);
+            p.circle_stroke(c, 7.0 * k, st);
+            for i in 0..8 {
+                let a = i as f32 * std::f32::consts::FRAC_PI_4;
+                let d = vec2(a.cos(), a.sin());
+                p.line_segment(
+                    [c + d * 7.0 * k, c + d * 9.8 * k],
+                    Stroke::new(2.2 * k, col),
+                );
+            }
         }
     }
 }
@@ -559,14 +584,17 @@ pub fn rail(
     }
 
     if !settings.is_empty() {
+        // A clear break, then the heading with its gear.
+        p.hline(x0..=x0 + w, y + 10.5, Stroke::new(1.0, LINE));
+        icon(&p, Icon::Gear, pos2(x0 + 20.0, y + 32.0), 17.0, TEXT_2);
         p.text(
-            pos2(x0 + 10.0, y + 22.0),
+            pos2(x0 + 40.0, y + 32.0),
             Align2::LEFT_CENTER,
-            "SETTINGS",
-            theme::regular(10.5),
-            TEXT_3,
+            "Settings",
+            theme::semibold(13.0),
+            TEXT_2,
         );
-        y += 36.0;
+        y += 50.0;
         for s in settings {
             if s.setting == Setting::SignOut {
                 continue;
@@ -969,8 +997,8 @@ pub fn sheet(
                                 ui.add_space(10.0);
                                 ui.label(
                                     egui::RichText::new(g)
-                                        .font(theme::regular(11.0))
-                                        .color(TEXT_3),
+                                        .font(theme::semibold(11.0))
+                                        .color(TEXT_2),
                                 );
                                 ui.add_space(2.0);
                             }

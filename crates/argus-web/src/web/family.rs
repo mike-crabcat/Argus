@@ -1,7 +1,8 @@
-//! Set up (computer only): the people Argus knows, which device is the
-//! fridge and whose phone is whose, where the house is (for the weather),
-//! the night hours, the doorbell camera and Google Calendar. Opened from
-//! the Today screen.
+//! Household settings (admin only), one part at a time from Settings:
+//! Family (the people Argus knows, which device is the fridge and whose
+//! phone is whose), Calendar (Google Calendar), Voice (the speech model)
+//! and House (where it is, for the weather; the night hours; the doorbell
+//! camera).
 //! Every change is saved as it's made.
 
 use std::cell::RefCell;
@@ -53,10 +54,36 @@ struct Shared {
     busy: bool,
 }
 
+/// Which of the household settings the panel shows.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub enum Part {
+    /// People and which device is whose.
+    #[default]
+    Family,
+    /// Google Calendar.
+    Calendar,
+    /// The speech model key, model and voice.
+    Voice,
+    /// Where the house is (weather), night, doorbell.
+    House,
+}
+
+impl Part {
+    fn title(self) -> &'static str {
+        match self {
+            Part::Family => "Family",
+            Part::Calendar => "Calendar",
+            Part::Voice => "Voice",
+            Part::House => "House",
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Family {
     shared: Rc<RefCell<Shared>>,
     open: bool,
+    part: Part,
     new_name: String,
     /// The person being edited: (id, name typed so far).
     editing: Option<(String, String)>,
@@ -84,8 +111,13 @@ impl Family {
         self.editing = None;
     }
 
-    pub fn show(&mut self, token: Option<String>, ctx: &egui::Context) {
+    pub fn part(&self) -> Part {
+        self.part
+    }
+
+    pub fn show(&mut self, token: Option<String>, ctx: &egui::Context, part: Part) {
         self.open = true;
+        self.part = part;
         self.night = None;
         self.reload(token, ctx);
     }
@@ -207,7 +239,7 @@ impl Family {
                     ui.spacing_mut().item_spacing = vec2(8.0, 8.0);
                     ui.horizontal(|ui| {
                         ui.label(
-                            egui::RichText::new("Household")
+                            egui::RichText::new(self.part.title())
                                 .font(theme::semibold(17.0))
                                 .color(TEXT),
                         );
@@ -230,16 +262,24 @@ impl Family {
                         });
                         return;
                     };
-                    self.people_ui(ui, &home, &token, &ctx);
-                    self.devices_ui(ui, &home, &devices, &token, &ctx);
-                    self.calendar_ui(ui, &home, cal.as_ref(), &token, &ctx);
-                    self.voice_ui(ui, voice.as_ref(), &token, &ctx);
-                    if voice.as_ref().is_some_and(|v| v["configured"] == true) {
-                        self.wake_ui(ui, wake.as_ref(), &token, &ctx);
+                    match self.part {
+                        Part::Family => {
+                            self.people_ui(ui, &home, &token, &ctx);
+                            self.devices_ui(ui, &home, &devices, &token, &ctx);
+                        }
+                        Part::Calendar => self.calendar_ui(ui, &home, cal.as_ref(), &token, &ctx),
+                        Part::Voice => {
+                            self.voice_ui(ui, voice.as_ref(), &token, &ctx);
+                            if voice.as_ref().is_some_and(|v| v["configured"] == true) {
+                                self.wake_ui(ui, wake.as_ref(), &token, &ctx);
+                            }
+                        }
+                        Part::House => {
+                            self.place_ui(ui, &home, &places, &token, &ctx);
+                            self.night_ui(ui, &home, &token, &ctx);
+                            self.doorbell_ui(ui, &home, &token, &ctx);
+                        }
                     }
-                    self.place_ui(ui, &home, &places, &token, &ctx);
-                    self.night_ui(ui, &home, &token, &ctx);
-                    self.doorbell_ui(ui, &home, &token, &ctx);
                 });
         });
     }
@@ -251,7 +291,7 @@ impl Family {
         token: &Option<String>,
         ctx: &egui::Context,
     ) {
-        section(ui, "Voice");
+        // The panel's title already says Voice.
         let Some(v) = voice else {
             note(ui, "Not available.", TEXT_3);
             return;
@@ -311,7 +351,7 @@ impl Family {
         }
         note(
             ui,
-            "Voice is on. Tap the microphone on the Today screen and talk; it hangs up \
+            "Voice is on. Tap the microphone on Home (Talk on the fridge) and talk; it hangs up \
              after 30 seconds of quiet. Voice can read and change lists, reminders and the \
              calendar, and say how the house is, but it can't open the garage.",
             TEXT_2,
@@ -951,7 +991,7 @@ impl Family {
         if devices.is_empty() {
             note(
                 ui,
-                "No phones or tablets yet. Add one with Phones in the top bar, then come back \
+                "No phones or tablets yet. Add one with Phones & tablets in Settings, then come back \
                  to mark the kitchen tablet as the fridge.",
                 TEXT_2,
             );
