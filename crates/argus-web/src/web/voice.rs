@@ -20,6 +20,8 @@ pub struct Now {
     /// Captions, oldest first: (spoken by the person here, text).
     pub lines: Vec<(bool, String)>,
     pub error: String,
+    /// Who Argus recognised by voice (on the fridge): name, and sure?
+    pub speaker: Option<(String, bool)>,
 }
 
 impl Now {
@@ -55,10 +57,16 @@ pub fn now() -> Now {
         })
         .filter(|(_, t)| !t.trim().is_empty())
         .collect();
+    let who = field(&field(&v, "wake"), "speaker");
+    let speaker = field(&who, "name").as_string().map(|n| {
+        let sure = field(&who, "level").as_string().as_deref() == Some("sure");
+        (n, sure)
+    });
     Now {
         state: field(&v, "state").as_string().unwrap_or_default(),
         lines,
         error: field(&v, "error").as_string().unwrap_or_default(),
+        speaker,
     }
 }
 
@@ -240,6 +248,30 @@ pub fn overlay(ui: &mut egui::Ui, area: Rect, now: &Now, k: f32) -> (bool, Rect)
         interrupt();
     }
 
+    // Who Argus thinks is talking (by voice, on the fridge).
+    if let Some((name, sure)) = &now.speaker {
+        let label = if *sure {
+            name.clone()
+        } else {
+            format!("{name}?")
+        };
+        let g = p.layout_no_wrap(label, theme::regular(15.0 * k), TEXT);
+        let chip = Rect::from_min_size(
+            card.left_top() + vec2(24.0 * k, 24.0 * k),
+            vec2(g.size().x + 40.0 * k, 32.0 * k),
+        );
+        p.rect_filled(chip, CornerRadius::same(theme::PILL_RADIUS), BG);
+        p.circle_filled(
+            pos2(chip.left() + 16.0 * k, chip.center().y),
+            4.0 * k,
+            if *sure { ACCENT } else { TEXT_3 },
+        );
+        p.galley(
+            pos2(chip.left() + 28.0 * k, chip.center().y - g.size().y / 2.0),
+            g,
+            TEXT,
+        );
+    }
     p.text(
         oc + vec2(0.0, base * 1.9 + 16.0 * k),
         Align2::CENTER_CENTER,

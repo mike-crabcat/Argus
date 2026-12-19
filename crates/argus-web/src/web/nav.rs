@@ -138,6 +138,8 @@ pub enum Setting {
     SignOut,
     /// Teach Argus this phone's person's face.
     Face,
+    /// Teach Argus this phone's person's voice.
+    VoicePrint,
 }
 
 impl Setting {
@@ -154,6 +156,7 @@ impl Setting {
             Setting::Stats => "Video stats",
             Setting::SignOut => "Sign out",
             Setting::Face => "Your face",
+            Setting::VoicePrint => "Your voice",
         }
     }
 
@@ -170,6 +173,7 @@ impl Setting {
             Setting::Stats => "set-stats",
             Setting::SignOut => "sign-out",
             Setting::Face => "set-face",
+            Setting::VoicePrint => "set-voiceprint",
         }
     }
 
@@ -186,6 +190,7 @@ impl Setting {
             Setting::Stats => Icon::Chip,
             Setting::SignOut => Icon::Exit,
             Setting::Face => Icon::People,
+            Setting::VoicePrint => Icon::Mic,
         }
     }
 
@@ -193,7 +198,11 @@ impl Setting {
     fn group(self) -> &'static str {
         match self {
             Setting::Garage | Setting::Zigbee | Setting::House => "HOUSE",
-            Setting::Family | Setting::Calendar | Setting::Phones | Setting::Face => "FAMILY",
+            Setting::Family
+            | Setting::Calendar
+            | Setting::Phones
+            | Setting::Face
+            | Setting::VoicePrint => "FAMILY",
             Setting::Voice | Setting::Spend => "AGENT",
             Setting::Stats | Setting::SignOut => "SYSTEM",
         }

@@ -336,6 +336,7 @@ async fn run(cfg: Config) -> Result<()> {
         None => argus_detect::model::Device::Cpu,
     };
     let faces = argus_server::faces::Faces::open(&cfg.storage.root, face_device)?;
+    let voices = argus_server::voices::Voices::open(&cfg.storage.root)?;
     for (name, source) in &snapshots {
         faces.add_source(name, source.clone());
         let faces = faces.clone();
@@ -504,6 +505,7 @@ async fn run(cfg: Config) -> Result<()> {
             argus_server::weather::Client::default(),
         )?);
         faces.set_home(home.clone());
+        voices.set_home(home.clone());
         let lists = Arc::new(argus_server::lists::Lists::open(
             &cfg.storage.root,
             chrono::Utc::now().timestamp_millis(),
@@ -574,6 +576,7 @@ async fn run(cfg: Config) -> Result<()> {
             )?)),
             doorbell: Some(doorbell),
             faces: Some(faces.clone()),
+            voices: Some(voices.clone()),
             wake: Some(Arc::new(argus_server::wake::Wake::open(
                 &cfg.storage.root,
                 argus_server::wake::RELEASES_URL,

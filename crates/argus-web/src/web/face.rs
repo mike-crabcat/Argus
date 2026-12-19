@@ -468,7 +468,7 @@ fn arrow(p: &egui::Painter, c: Pos2, angle: &str, colour: Color32, k: f32) {
 }
 
 /// A large pill whose right edge is at `right_mid`; true when tapped.
-fn big_pill(
+pub(super) fn big_pill(
     ui: &mut egui::Ui,
     p: &egui::Painter,
     right_mid: Pos2,

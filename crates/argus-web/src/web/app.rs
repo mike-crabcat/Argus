@@ -156,6 +156,7 @@ pub struct App {
     family: Family,
     /// Teaching Argus someone's face (full screen).
     enrol: super::face::Enrol,
+    voice_enrol: super::voiceprint::Enrol,
     /// The family's week from Google Calendar (from Today).
     plans: Plans,
     /// The calendar changes the Today card has caught up with.
@@ -243,6 +244,7 @@ impl App {
             last_touch_ms: 0.0,
             family: Family::default(),
             enrol: Default::default(),
+            voice_enrol: Default::default(),
             plans: Plans::default(),
             plans_seen: 0,
             lists: ListsPanel::default(),
@@ -633,6 +635,17 @@ impl App {
                     );
                 }
             }
+            Setting::VoicePrint => {
+                if let Some(person) = self.phones.person() {
+                    let [r, g, b] = crate::home::colour_rgb(&person.colour);
+                    self.voice_enrol.open(
+                        &person.id,
+                        &person.name,
+                        egui::Color32::from_rgb(r, g, b),
+                        self.token.clone(),
+                    );
+                }
+            }
         }
     }
 
@@ -701,6 +714,7 @@ impl App {
         }
         if !admin && self.phones.person().is_some() {
             rows.push(row(Setting::Face, String::new(), TEXT_2));
+            rows.push(row(Setting::VoicePrint, String::new(), TEXT_2));
         }
         rows.push(row(
             Setting::Stats,
@@ -1021,6 +1035,8 @@ impl App {
             "family_open": self.family.is_open(),
             "family_buttons": super::family::buttons(),
             "face": self.enrol.debug(),
+            "voiceprint": self.voice_enrol.debug(),
+            "voiceprint_buttons": super::voiceprint::buttons(),
             "face_buttons": super::face::buttons(),
             "plans": self.plans.stats(),
             "plans_buttons": super::plans::buttons(),
@@ -1721,6 +1737,10 @@ impl eframe::App for App {
                         Some(FridgeAction::Face(id, name, colour)) => {
                             self.enrol.open(&id, &name, colour, self.token.clone());
                         }
+                        Some(FridgeAction::Voice(id, name, colour)) => {
+                            self.voice_enrol
+                                .open(&id, &name, colour, self.token.clone());
+                        }
                         None => {}
                     }
                     return;
@@ -1925,8 +1945,17 @@ impl eframe::App for App {
             if let Some((id, name, colour)) = self.family.take_enrol() {
                 self.enrol.open(&id, &name, colour, token.clone());
             }
+            if let Some((id, name, colour)) = self.family.take_voice_enrol() {
+                self.voice_enrol.open(&id, &name, colour, token.clone());
+            }
         }
         if self.enrol.is_open() && self.enrol.ui(ctx, ctx.content_rect()) && self.family.is_open() {
+            self.family.refresh(token.clone(), ctx);
+        }
+        if self.voice_enrol.is_open()
+            && self.voice_enrol.ui(ctx, ctx.content_rect())
+            && self.family.is_open()
+        {
             self.family.refresh(token.clone(), ctx);
         }
         if self.lists.changes() != self.lists_seen {

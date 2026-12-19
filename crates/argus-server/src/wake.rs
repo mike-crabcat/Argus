@@ -19,6 +19,11 @@
 //! * `GET /api/wake/listen` (WebSocket, any token): binary messages of
 //!   16 kHz mono s16le PCM in; text `{"wake": model, "score": 0.83}` out
 //!   when the wake word is heard, or `{"off": why}` (then it closes).
+//!   The browser also sends `{"talking": true|false}` as a call starts and
+//!   ends; while someone is talking (or just after the wake word), each
+//!   stretch of speech is matched against the voices Argus has been taught
+//!   (see [`crate::voices`]) and `{"speaker": {person, name, level}}` comes
+//!   back.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -354,6 +359,7 @@ pub mod http {
 
     use super::{Listener, SettingsEdit, Wake};
     use crate::http::{AppState, DeviceId, Role, until_revoked};
+    use crate::voices::{Segmenter, Voices};
 
     fn wake(st: &AppState) -> Result<&Arc<Wake>, (StatusCode, &'static str)> {
         st.wake
@@ -463,10 +469,14 @@ pub mod http {
             Ok(w) => w.clone(),
             Err(r) => return r.into_response(),
         };
+        let key = device
+            .as_ref()
+            .map_or_else(|| "main".to_owned(), |d| d.0.0.clone());
+        let voices = st.voices.clone();
         let revoked = until_revoked(&st, device);
         ws.on_upgrade(move |socket| async move {
             tokio::select! {
-                _ = session(socket, w) => {}
+                _ = session(socket, w, voices, key) => {}
                 _ = revoked => {}
             }
         })
@@ -479,7 +489,16 @@ pub mod http {
         let _ = socket.send(Message::Close(None)).await;
     }
 
-    async fn session(mut socket: WebSocket, w: Arc<Wake>) {
+    /// After the wake word, speech is matched for this long even if no
+    /// call says it has started.
+    const AFTER_WAKE_MS: i64 = 20_000;
+
+    async fn session(
+        mut socket: WebSocket,
+        w: Arc<Wake>,
+        voices: Option<Arc<Voices>>,
+        key: String,
+    ) {
         let (name, bytes, threshold) = match w.current() {
             Ok(Some(c)) => c,
             Ok(None) => return off(&mut socket, "the wake word is off").await,
@@ -493,13 +512,42 @@ pub mod http {
             Err(e) => return off(&mut socket, &e.to_string()).await,
         };
         info!(model = %name, "a wake-word listener joined");
+        let mut segments = Segmenter::new();
+        let mut talking = false;
+        let mut woke_ms = i64::MIN / 2;
         while let Some(Ok(msg)) = socket.recv().await {
-            let Message::Binary(b) = msg else {
-                if matches!(msg, Message::Close(_)) {
-                    break;
+            let b = match msg {
+                Message::Binary(b) => b,
+                Message::Text(t) => {
+                    let v: serde_json::Value = serde_json::from_str(&t).unwrap_or_default();
+                    if let Some(on) = v.get("talking").and_then(|x| x.as_bool()) {
+                        talking = on;
+                    }
+                    continue;
                 }
-                continue;
+                Message::Close(_) => break,
+                _ => continue,
             };
+            // Who's talking: stretches of speech while someone talks to
+            // Argus are matched against the taught voices.
+            if let Some(v) = voices.as_ref().filter(|v| v.listening()) {
+                let pcm = argus_detect::speaker::from_s16(&crate::voices::s16(&b));
+                for seg in segments.feed(&pcm) {
+                    let now = crate::now_ms();
+                    if !talking && now - woke_ms > AFTER_WAKE_MS {
+                        continue;
+                    }
+                    match v.identify(&key, seg, now).await {
+                        Ok(h) => {
+                            let m = json!({ "speaker": h }).to_string();
+                            if socket.send(Message::Text(m.into())).await.is_err() {
+                                return;
+                            }
+                        }
+                        Err(e) => warn!("voices: {e:#}"),
+                    }
+                }
+            }
             // A settings change (off, another model, sensitivity) ends
             // this listener; the browser reconnects with the new ones.
             let s = w.settings();
@@ -519,6 +567,7 @@ pub mod http {
             match r {
                 Ok(Some(score)) => {
                     info!(model = %name, score, "wake word heard");
+                    woke_ms = crate::now_ms();
                     let m = json!({ "wake": listener.model, "score": score }).to_string();
                     if socket.send(Message::Text(m.into())).await.is_err() {
                         break;

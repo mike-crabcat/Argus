@@ -526,6 +526,11 @@ pub mod http {
                 {
                     return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
                 }
+                if let Some(v) = &st.voices
+                    && let Err(e) = v.forget(&id)
+                {
+                    return (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response();
+                }
                 StatusCode::NO_CONTENT.into_response()
             }
             Ok(false) => StatusCode::NOT_FOUND.into_response(),

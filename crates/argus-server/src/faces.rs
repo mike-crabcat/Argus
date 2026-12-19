@@ -1113,7 +1113,7 @@ pub mod http {
     }
 
     /// The main sign-in, the fridge, or the person's own phone.
-    fn for_person(
+    pub(crate) fn for_person(
         st: &AppState,
         role: &Role,
         device: &Option<axum::Extension<DeviceId>>,

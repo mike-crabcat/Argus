@@ -83,7 +83,13 @@ impl Server {
 }
 
 async fn server() -> Server {
-    let dir = tempfile::tempdir().unwrap();
+    server_with(tempfile::tempdir().unwrap(), None).await
+}
+
+async fn server_with(
+    dir: tempfile::TempDir,
+    voices: Option<Arc<argus_server::voices::Voices>>,
+) -> Server {
     let state = AppState {
         live: Arc::new(Live::default()),
         token: Some(Arc::from(TOKEN)),
@@ -106,6 +112,7 @@ async fn server() -> Server {
         doorbell: None,
         wake: Some(Arc::new(Wake::open(dir.path(), &releases().await).unwrap())),
         faces: None,
+        voices,
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap().to_string();
@@ -312,4 +319,110 @@ fn names_and_phrases() {
     assert!(!valid_name(""));
     assert_eq!(phrase("hi_argus"), "Hi Argus");
     assert_eq!(phrase("hey_jarvis"), "Hey Jarvis");
+}
+
+/// A stand-in voiceprint: a "voice" is a tone; its pitch picks the
+/// direction.
+fn tone_prints() -> argus_server::voices::Factory {
+    Box::new(|| {
+        Ok(Box::new(|s: &[f32]| {
+            let crossings = s
+                .windows(2)
+                .filter(|w| (w[0] < 0.0) != (w[1] < 0.0))
+                .count();
+            let sound = s.iter().filter(|x| **x != 0.0).count().max(1);
+            let hz = crossings as f32 / 2.0 / (sound as f32 / 16_000.0);
+            let mut v = vec![0.05f32; 16];
+            v[((hz / 100.0) as usize).min(15)] = 1.0;
+            let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            Ok(v.into_iter().map(|x| x / n).collect())
+        }) as argus_server::voices::Embedder)
+    })
+}
+
+fn tone(hz: f32, ms: usize) -> Vec<i16> {
+    (0..16 * ms)
+        .map(|i| ((2.0 * std::f32::consts::PI * hz * i as f32 / 16_000.0).sin() * 6_000.0) as i16)
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_socket_says_who_is_talking() {
+    let dir = tempfile::tempdir().unwrap();
+    let voices = argus_server::voices::Voices::with_factory(dir.path(), tone_prints()).unwrap();
+    std::fs::write(dir.path().join("voices/model.onnx"), b"stand-in").unwrap();
+    for _ in 0..3 {
+        let s = voices
+            .enrol_clip("sarah", tone(220.0, 2500), 1)
+            .await
+            .unwrap();
+        assert_eq!(s.hint, "ok");
+    }
+    voices.enrol_save("sarah", 2).unwrap();
+    let s = server_with(dir, Some(voices.clone())).await;
+    s.send(
+        "PUT",
+        "/api/wake/models/hi_argus",
+        TOKEN,
+        Some(MODEL.to_vec()),
+    )
+    .await;
+    let (code, v) = s
+        .json(
+            "PUT",
+            "/api/wake/settings",
+            TOKEN,
+            json!({"enabled": true, "model": "hi_argus"}),
+        )
+        .await;
+    assert_eq!(code, 200, "{v}");
+
+    let mut ws = listen(&s, TOKEN).await;
+    let say = |pcm: Vec<i16>| -> Vec<u8> { pcm.iter().flat_map(|x| x.to_le_bytes()).collect() };
+    // Not talking to Argus: speech is left alone.
+    for chunk in tone(225.0, 2000)
+        .chunks(1600)
+        .chain(vec![0i16; 16_000].chunks(1600))
+    {
+        ws.send(Message::Binary(say(chunk.to_vec()).into()))
+            .await
+            .unwrap();
+    }
+    let mut heard = None;
+    while let Some(m) = next_text(&mut ws, Duration::from_millis(600)).await {
+        if m.get("speaker").is_some() {
+            heard = Some(m);
+        }
+    }
+    assert!(heard.is_none(), "{heard:?}");
+    // In a call: Sarah's voice is named.
+    ws.send(Message::Text(json!({"talking": true}).to_string().into()))
+        .await
+        .unwrap();
+    for chunk in tone(225.0, 2000)
+        .chunks(1600)
+        .chain(vec![0i16; 16_000].chunks(1600))
+    {
+        ws.send(Message::Binary(say(chunk.to_vec()).into()))
+            .await
+            .unwrap();
+    }
+    let mut heard = None;
+    while let Some(m) = next_text(&mut ws, Duration::from_secs(2)).await {
+        if m.get("speaker").is_some() {
+            heard = Some(m);
+            break;
+        }
+    }
+    let m = heard.expect("a speaker message");
+    assert_eq!(m["speaker"]["person"], "sarah");
+    assert_eq!(m["speaker"]["level"], "sure");
+    assert_eq!(
+        voices
+            .heard("main", argus_server::now_ms())
+            .unwrap()
+            .person
+            .as_deref(),
+        Some("sarah")
+    );
 }

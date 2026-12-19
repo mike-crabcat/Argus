@@ -448,6 +448,7 @@ async fn api(agent: Option<Arc<AgentHandle>>) -> (Api, Vec<i64>) {
         doorbell: None,
         wake: None,
         faces: None,
+        voices: None,
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
