@@ -279,8 +279,28 @@ impl Search {
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     for h in &results {
-                        let (row, resp) = ui
-                            .allocate_exact_size(vec2(ui.available_width(), 84.0), Sense::click());
+                        // Phones get a smaller still; each row is as tall
+                        // as its summary (up to a few lines), so rows never
+                        // draw over each other on a narrow screen.
+                        let width = ui.available_width();
+                        let (tw, th) = crate::layout::search_thumb(width);
+                        let thumb_size = vec2(tw, th);
+                        let text_w = (width - thumb_size.x - 26.0).max(40.0);
+                        let text = h
+                            .summary
+                            .clone()
+                            .unwrap_or_else(|| format!("{} detected (no summary)", h.label));
+                        let col = if h.summary.is_some() { TEXT } else { TEXT_3 };
+                        let g = ui.painter().layout_job(wrapped(
+                            text,
+                            theme::regular(13.0),
+                            col,
+                            text_w,
+                            SUMMARY_ROWS,
+                        ));
+                        let row_h = crate::layout::search_row_height(thumb_size.y, g.size().y);
+                        let (row, resp) =
+                            ui.allocate_exact_size(vec2(width, row_h), Sense::click());
                         ROWS.with(|r| {
                             r.borrow_mut()
                                 .push((h.id, [row.min.x, row.min.y, row.width(), row.height()]))
@@ -290,8 +310,7 @@ impl Search {
                             p.rect_filled(row, CornerRadius::same(8), SURFACE);
                             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
                         }
-                        let thumb =
-                            Rect::from_min_size(row.min + vec2(6.0, 6.0), vec2(128.0, 72.0));
+                        let thumb = Rect::from_min_size(row.min + vec2(6.0, 6.0), thumb_size);
                         p.rect_filled(thumb, CornerRadius::same(6), SURFACE);
                         if let Some(key) = h.stills.first() {
                             if let Some(t) = self.thumb(key, token.clone(), &ctx) {
@@ -323,11 +342,11 @@ impl Search {
                         } else {
                             format!("{} · {d} {t} · {}", h.camera, h.label())
                         };
-                        p.text(
-                            pos2(x, row.top() + 14.0),
-                            Align2::LEFT_CENTER,
+                        let head =
+                            p.layout_job(wrapped(head, theme::mono(11.0), TEXT_2, text_w, 1));
+                        p.galley(
+                            pos2(x, row.top() + 14.0 - head.size().y / 2.0),
                             head,
-                            theme::mono(11.0),
                             TEXT_2,
                         );
                         if h.notable == Some(true) {
@@ -349,12 +368,6 @@ impl Search {
                                 ALERT,
                             );
                         }
-                        let text = h
-                            .summary
-                            .clone()
-                            .unwrap_or_else(|| format!("{} detected (no summary)", h.label));
-                        let col = if h.summary.is_some() { TEXT } else { TEXT_3 };
-                        let g = p.layout(text, theme::regular(13.0), col, row.right() - x - 8.0);
                         p.galley(pos2(x, row.top() + 26.0), g, col);
                         if resp.clicked() {
                             action = Some(SearchAction::Replay {
@@ -367,4 +380,26 @@ impl Search {
         });
         action
     }
+}
+
+/// Summary lines shown in a result row; longer summaries end in "…".
+const SUMMARY_ROWS: usize = 5;
+
+/// Text wrapped to `width`, at most `rows` lines, cut short with "…".
+fn wrapped(
+    text: String,
+    font: egui::FontId,
+    color: egui::Color32,
+    width: f32,
+    rows: usize,
+) -> egui::text::LayoutJob {
+    let mut job =
+        egui::text::LayoutJob::single_section(text, egui::TextFormat::simple(font, color));
+    job.wrap = egui::text::TextWrapping {
+        max_width: width,
+        max_rows: rows,
+        break_anywhere: rows == 1,
+        overflow_character: Some('…'),
+    };
+    job
 }
