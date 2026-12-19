@@ -46,6 +46,22 @@ pub fn fit(w: f32, h: f32, aspect: f32) -> (f32, f32, f32, f32) {
     }
 }
 
+/// The still in an event search result: smaller on a phone-width list.
+pub fn search_thumb(list_width: f32) -> (f32, f32) {
+    if list_width < 480.0 {
+        (96.0, 54.0)
+    } else {
+        (128.0, 72.0)
+    }
+}
+
+/// A search result row's height: room for the still, or for the header
+/// line plus the wrapped summary below it, whichever is taller, so rows
+/// never draw over each other.
+pub fn search_row_height(thumb_h: f32, summary_h: f32) -> f32 {
+    (thumb_h + 12.0).max(26.0 + summary_h + 10.0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -70,5 +86,16 @@ mod tests {
     fn fit_letterboxes() {
         assert_eq!(fit(200.0, 100.0, 1.0), (50.0, 0.0, 100.0, 100.0));
         assert_eq!(fit(100.0, 200.0, 1.0), (0.0, 50.0, 100.0, 100.0));
+    }
+
+    #[test]
+    fn search_rows_grow_with_their_summary() {
+        // Desktop: a two-line summary keeps the usual 84 px row.
+        assert_eq!(search_thumb(900.0), (128.0, 72.0));
+        assert_eq!(search_row_height(72.0, 32.0), 84.0);
+        // Phone: a smaller still, and five lines of summary make the row
+        // taller than the still alone.
+        assert_eq!(search_thumb(360.0), (96.0, 54.0));
+        assert_eq!(search_row_height(54.0, 80.0), 116.0);
     }
 }
