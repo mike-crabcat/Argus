@@ -86,6 +86,14 @@ Tap the round microphone on Today and talk: "add milk and eggs to the
 shopping list", "what's on tomorrow?", "remind Jack about swimming at 4
 every Monday", "is the garage shut?". Argus answers out loud and shows
 captions of both sides; **Done** (or 30 seconds of quiet) hangs up.
+While Argus talks the mic is off, so its own voice can't cut it off; tap
+the card to interrupt.
+
+To answer at once, the call is set up before the tap: the fridge keeps one
+open all the time (renewed every ten minutes), and phones and computers
+open one when the screen is touched (hung up after a minute unused). The
+mic stays off until the tap, and an open call costs nothing until someone
+talks. The browser only does this once the microphone has been allowed.
 
 Voice uses OpenAI's realtime speech model (`gpt-realtime-2.1`, or the
 cheaper `-mini`). To turn it on, make an API key at

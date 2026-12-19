@@ -8,6 +8,11 @@
   const QUIET_MS = 30000; // hang up after this long with nobody talking
   const MAX_LINES = 6;
   const WARM_MS = 60000; // a warmed-up call nobody used hangs up after this
+  // A waiting call is swapped for a fresh one this often, so what the model
+  // was told at the start (the time, the lists) is never stale. Calls also
+  // can't last much over an hour.
+  const FRESH_MS = 10 * 60000;
+  const RETRY_MS = 60000; // after a failed warm-up, wait this long
   const MUTE_MAX_MS = 20000; // the mic comes back on if Argus goes quiet this long
 
   const v = {
@@ -35,6 +40,9 @@
     // Warmed up but not talking yet: the mic stays off.
     _held: false,
     _stoppedAt: 0,
+    _failedAt: 0,
+    _keep: false,
+    _since: 0,
     // How long each step of the last connect took, ms from the start.
     timings: {},
 
@@ -42,10 +50,16 @@
     // later is answered at once (the call setup takes a second or two).
     // Only once the microphone is already allowed: a warm-up never asks.
     // Unused, it hangs up after WARM_MS.
-    async warm(token) {
+    //
+    // With `keep` (the fridge) it stays connected, renewed every FRESH_MS;
+    // call it again whenever voice is idle.
+    async warm(token, keep) {
       if (this._pc || this.state !== "idle") return this.state;
-      // Not straight after a call (the tap on Done would warm up another).
+      // Not straight after a call (the tap on Done would warm up another),
+      // nor soon after a warm-up failed.
       if (Date.now() - this._stoppedAt < 5000) return this.state;
+      if (Date.now() - this._failedAt < RETRY_MS) return this.state;
+      this._keep = !!keep;
       try {
         const p = navigator.permissions && (await navigator.permissions.query({ name: "microphone" }));
         if (!p || p.state !== "granted") return this.state;
@@ -116,6 +130,7 @@
         dc.onmessage = (e) => this._event(JSON.parse(e.data));
         dc.onopen = () => {
           mark("open");
+          this._since = Date.now();
           this.state = this._held ? "warm" : "listening";
           this._touch();
         };
@@ -137,13 +152,20 @@
           const idle = Date.now() - this._last;
           // A missed "stopped" event mustn't leave the mic off.
           if (this._muted && idle > MUTE_MAX_MS) this._mic_on();
-          if (this.state === "warm" && idle > WARM_MS) this._quiet_stop();
+          if (this.state === "warm") {
+            if (!this._keep && idle > WARM_MS) this._quiet_stop();
+            else if (Date.now() - this._since > FRESH_MS) {
+              this._quiet_stop();
+              this._stoppedAt = 0; // renew at once
+            }
+          }
           if (idle > QUIET_MS && this.state === "listening") this.stop();
         }, 1000);
       } catch (e) {
         if (this._held) {
           // A warm-up that fails is forgotten; a tap tries again.
           this._quiet_stop();
+          this._failedAt = Date.now();
           return;
         }
         this._fail(e && e.name === "NotAllowedError"

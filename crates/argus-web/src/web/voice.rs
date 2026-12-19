@@ -74,8 +74,13 @@ fn call(method: &str, arg: Option<&str>) {
 
 /// Connects in the background (mic off) so a tap is answered at once.
 /// Does nothing unless the microphone is already allowed.
-pub fn warm(token: Option<&str>) {
-    call("warm", Some(token.unwrap_or_default()));
+/// With `keep` (the fridge) the call stays open, renewed every ten minutes:
+/// an open call with the mic off costs nothing.
+pub fn warm(token: Option<&str>, keep: bool) {
+    let Some(v) = voice_js() else { return };
+    if let Ok(f) = field(&v, "warm").dyn_into::<js_sys::Function>() {
+        let _ = f.call2(&v, &token.unwrap_or_default().into(), &keep.into());
+    }
 }
 
 /// Starts a call as this device (asks for the microphone the first time).

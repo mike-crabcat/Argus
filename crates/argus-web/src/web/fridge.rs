@@ -454,9 +454,14 @@ impl Fridge {
             }
             return true;
         }
-        // Someone's at the screen: get the call ready before they tap.
-        if now.state == "idle" && ui.input(|i| i.pointer.any_pressed()) {
-            voice::warm(self.token.as_deref());
+        // Get the call ready before the tap: the fridge keeps one open all
+        // the time; other screens open one when someone touches them.
+        if now.state == "idle" {
+            if !button {
+                voice::warm(self.token.as_deref(), true);
+            } else if ui.input(|i| i.pointer.any_pressed()) {
+                voice::warm(self.token.as_deref(), false);
+            }
         }
         if !button {
             return false;
