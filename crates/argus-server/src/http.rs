@@ -49,6 +49,8 @@
 //! * `/api/voice/...`: talking to Argus (see [`crate::voice`]).
 //! * `/api/wake/...`: the "Hi Argus" wake word (see [`crate::wake`]).
 //! * `GET /api/doorbell`: doorbell presses (see [`crate::doorbell`]).
+//! * `/api/car-areas/...`: where cars count, per camera (see
+//!   [`crate::car_areas`]).
 //! * `/api/calendar/...`: the family calendar, kept in Google (see
 //!   [`crate::calendar`]).
 //! * `/api/garage/...`: the garage door: state, open, close, stop (any
@@ -136,6 +138,8 @@ pub struct AppState {
     /// The wake word. None disables its routes.
     pub wake: Option<Arc<crate::wake::Wake>>,
     pub faces: Option<Arc<crate::faces::Faces>>,
+    /// Where cars count, per camera. None disables `/api/car-areas`.
+    pub car_areas: Option<Arc<crate::car_areas::CarAreas>>,
 }
 
 /// Who made a request, set by the auth middleware.
@@ -385,6 +389,11 @@ pub fn router(state: AppState) -> Router {
         .route(
             "/api/faces/events/{id}/confirm",
             axum::routing::post(crate::faces::http::confirm),
+        )
+        .route("/api/car-areas", get(crate::car_areas::http::list))
+        .route(
+            "/api/car-areas/{camera}",
+            axum::routing::put(crate::car_areas::http::put),
         )
         .route("/api/wake", get(crate::wake::http::status))
         .route(
