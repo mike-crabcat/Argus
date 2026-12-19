@@ -1,6 +1,8 @@
-//! The app: top bar, a grid of camera tiles, live or replay; in replay a
-//! timeline with play/pause and seek. Double-click a live tile for its main
-//! stream full window.
+//! The app: five places (Home, Plans, Cameras, Map, Activity) reached
+//! from a rail, a tab bar or the fridge's dock (see `nav`). Cameras is a
+//! grid of tiles, live or replay, over one timeline: click back in time to
+//! replay, LIVE to come back. Double-click a tile for its main stream full
+//! window.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -15,6 +17,7 @@ use super::family::Family;
 use super::fridge::{Fridge, FridgeAction};
 use super::garage::Garage;
 use super::lists::ListsPanel;
+use super::nav::{self, Attention, NavAction, Palette, Place, Setting, SettingRow, Shell, Who};
 use super::phones::Phones;
 use super::plan::{MapAction, PlanView};
 use super::plans::Plans;
@@ -38,6 +41,23 @@ const FRIDGE_IDLE_MS: f64 = 3.0 * 60_000.0;
 /// How much history the replay timeline shows.
 const TIMELINE_MS: f64 = 3_600_000.0;
 const TIMELINE_H: f32 = 64.0;
+/// Plans and Activity are a column this wide at most.
+const PAGE_W: f32 = 760.0;
+
+/// The two places drawn from panels.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Page {
+    None,
+    Plans,
+    Activity,
+}
+
+/// What the timeline asked for.
+enum TimelineAct {
+    /// Replay from this time (ms).
+    From(f64),
+    Live,
+}
 
 enum Cameras {
     Loading,
@@ -91,8 +111,16 @@ pub struct App {
     alerts: Alerts,
     /// Opened from a notification: replay this camera from this time.
     open_at: Option<(f64, String)>,
-    /// Top bar buttons drawn last frame, for scripts.
-    bar_buttons: Vec<(String, [f32; 4])>,
+    /// Plans or Activity, when one of them is the place.
+    page: Page,
+    /// Which half of Plans and of Activity shows.
+    plans_tab: usize,
+    activity_tab: usize,
+    /// Where to go once the cameras are in (the last place, or a link's).
+    pending_place: Option<Place>,
+    /// The Settings sheet (phones) and the go-anywhere palette.
+    sheet: bool,
+    palette: Palette,
     /// Phones added by QR code (admin only).
     phones: Phones,
     /// Whether `phones` knows our role for the current sign-in.
@@ -182,9 +210,20 @@ impl App {
             timeline_rect_cache: None,
             map: None,
             search: Search::default(),
-            alerts: Alerts::opened(show_brief),
+            alerts: Alerts::opened(false),
             open_at,
-            bar_buttons: Vec::new(),
+            page: Page::None,
+            plans_tab: 0,
+            activity_tab: if show_brief { 1 } else { 0 },
+            pending_place: Some(if today {
+                Place::Home
+            } else if show_brief {
+                Place::Activity
+            } else {
+                nav::stored_place().unwrap_or(Place::Home)
+            }),
+            sheet: false,
+            palette: Palette::default(),
             phones: Phones::default(),
             phones_loaded: false,
             zigbee: Zigbee::default(),
@@ -195,7 +234,7 @@ impl App {
             open_garage,
             code_signin: CodeSignIn::default(),
             fridge: Fridge::default(),
-            today,
+            today: true,
             fridge_device: false,
             kind_checked: false,
             visitor_tile: None,
@@ -220,8 +259,8 @@ impl App {
         if self.replay.is_some() || self.map.is_some() {
             return;
         }
-        // Today shows no camera grid: no streams meanwhile.
-        if self.today {
+        // Home, Plans and Activity show no camera grid: no streams meanwhile.
+        if self.today || self.page != Page::None {
             for t in self.tiles.iter_mut() {
                 t.release(rs);
             }
@@ -478,6 +517,351 @@ impl App {
         }
     }
 
+    /// Where we are.
+    fn place(&self) -> Place {
+        if self.today {
+            Place::Home
+        } else if self.map.is_some() {
+            Place::Map
+        } else {
+            match self.page {
+                Page::Plans => Place::Plans,
+                Page::Activity => Place::Activity,
+                Page::None => Place::Cameras,
+            }
+        }
+    }
+
+    /// Closes every Settings panel.
+    fn close_settings(&mut self) {
+        self.garage.close();
+        self.zigbee.close();
+        self.spend.close();
+        self.family.close();
+        self.phones.open = false;
+    }
+
+    /// Goes to `place`. Going to Cameras again goes back to the grid, live.
+    fn go(&mut self, ctx: &egui::Context, rs: &RenderState, place: Place) {
+        self.close_settings();
+        self.sheet = false;
+        let here = self.place();
+        if here == place {
+            if place == Place::Cameras {
+                self.set_focus(None);
+            }
+            return;
+        }
+        if !self.fridge_device {
+            nav::store_place(place);
+        }
+        self.last_touch_ms = now_ms();
+        self.stop_replay(rs);
+        self.set_focus(None);
+        self.search.open = false;
+        self.alerts.open = false;
+        self.plans.close();
+        self.lists.close();
+        self.today = place == Place::Home;
+        self.page = match place {
+            Place::Plans => Page::Plans,
+            Place::Activity => Page::Activity,
+            _ => Page::None,
+        };
+        if place == Place::Map {
+            self.start_map(ctx, rs);
+        } else {
+            self.map = None;
+        }
+        match place {
+            Place::Plans => self.open_plans_tab(ctx),
+            Place::Activity => self.open_activity_tab(ctx),
+            _ => {}
+        }
+    }
+
+    fn open_plans_tab(&mut self, ctx: &egui::Context) {
+        if self.plans_tab == 0 {
+            self.lists.close();
+            self.plans.show(self.token.clone(), ctx, false);
+        } else {
+            self.plans.close();
+            self.lists.show(self.token.clone(), ctx, false);
+        }
+    }
+
+    fn open_activity_tab(&mut self, ctx: &egui::Context) {
+        if self.activity_tab == 0 {
+            self.alerts.open = false;
+            self.search.open = true;
+            // The newest events until a search says otherwise.
+            if !self.search.ran() {
+                self.search.run(self.token.clone(), ctx);
+            }
+        } else {
+            self.search.open = false;
+            self.alerts.show(self.token.clone(), ctx);
+        }
+    }
+
+    /// Opens a Settings panel (or does the setting).
+    fn open_setting(&mut self, ctx: &egui::Context, rs: &RenderState, s: Setting) {
+        self.close_settings();
+        self.sheet = false;
+        match s {
+            Setting::Garage => self.garage.show(),
+            Setting::Zigbee => self.zigbee.show(self.token.clone(), ctx),
+            Setting::Household => self.family.show(self.token.clone(), ctx),
+            Setting::Phones => self.phones.show(self.token.clone(), ctx),
+            Setting::Spend => self.spend.show(self.token.clone(), ctx),
+            Setting::Stats => self.show_stats = !self.show_stats,
+            Setting::SignOut => self.sign_out(rs),
+        }
+    }
+
+    /// The Settings panel showing, if any.
+    fn open_setting_now(&self) -> Option<Setting> {
+        if self.garage.is_open() {
+            Some(Setting::Garage)
+        } else if self.zigbee.is_open() {
+            Some(Setting::Zigbee)
+        } else if self.family.is_open() {
+            Some(Setting::Household)
+        } else if self.spend.is_open() {
+            Some(Setting::Spend)
+        } else if self.phones.open {
+            Some(Setting::Phones)
+        } else {
+            None
+        }
+    }
+
+    /// Settings this device may use, with what each shows on its right.
+    fn setting_rows(&self) -> Vec<SettingRow> {
+        let admin = self.phones.is_admin();
+        let mut rows = Vec::new();
+        let row = |setting, value: String, value_colour| SettingRow {
+            setting,
+            value,
+            value_colour,
+        };
+        if let Some((state, c)) = self.garage.pill() {
+            let c = if c == TEXT_3 { TEXT_2 } else { c };
+            rows.push(row(Setting::Garage, state, c));
+        }
+        if admin && self.zigbee.available() {
+            let v = if self.zigbee.pairing() { "pairing" } else { "" };
+            rows.push(row(Setting::Zigbee, v.into(), ACCENT));
+        }
+        if admin {
+            rows.push(row(Setting::Household, String::new(), TEXT_2));
+            let n = self.phones.count();
+            rows.push(row(
+                Setting::Phones,
+                if n > 0 { n.to_string() } else { String::new() },
+                TEXT_2,
+            ));
+        }
+        if admin && self.spend.available() {
+            let (v, c) = match self.spend.today() {
+                Some((usd, over)) => (format!("${usd:.2}"), if over { ALERT } else { TEXT_2 }),
+                None => (String::new(), TEXT_2),
+            };
+            rows.push(row(Setting::Spend, v, c));
+        }
+        rows.push(row(
+            Setting::Stats,
+            if self.show_stats { "on" } else { "off" }.into(),
+            TEXT_2,
+        ));
+        rows.push(row(Setting::SignOut, String::new(), TEXT_2));
+        rows
+    }
+
+    fn who(&self) -> Who {
+        let (name, line, colour) = match self.phones.device() {
+            Some((device, person)) => match person {
+                Some((pname, c)) => (pname, device, c),
+                None => (device.clone(), device, ACCENT),
+            },
+            None => (
+                if self.phones.is_admin() {
+                    "Admin".to_string()
+                } else {
+                    "Signed in".to_string()
+                },
+                "This browser".to_string(),
+                ACCENT,
+            ),
+        };
+        let role = self.phones.role().unwrap_or_default();
+        let line = if role == "admin" {
+            format!("Admin · {line}")
+        } else {
+            line
+        };
+        Who {
+            initial: name
+                .chars()
+                .next()
+                .map(|c| c.to_uppercase().to_string())
+                .unwrap_or_else(|| "·".into()),
+            name,
+            line,
+            colour,
+        }
+    }
+
+    /// The rail's foot: the door, today's spend, the cameras.
+    fn rail_status(&mut self) -> nav::Status {
+        let mut rows = Vec::new();
+        if let Some((state, c)) = self.garage.pill() {
+            rows.push((
+                "Garage".to_string(),
+                state,
+                if c == TEXT_3 { TEXT } else { c },
+            ));
+        }
+        if self.phones.is_admin()
+            && let Some((usd, over)) = self.spend.today()
+        {
+            rows.push((
+                "Spend today".to_string(),
+                format!("${usd:.2}"),
+                if over { ALERT } else { TEXT },
+            ));
+        }
+        let n = self.camera_names().len();
+        if n > 0 {
+            let live = self
+                .tiles
+                .iter_mut()
+                .map(|t| t.view().live)
+                .filter(|l| *l)
+                .count();
+            let v = if self.place() == Place::Cameras && self.replay.is_none() {
+                format!("{live} of {n} live")
+            } else {
+                n.to_string()
+            };
+            rows.push(("Cameras".to_string(), v, TEXT));
+        }
+        nav::Status {
+            rows,
+            build: self
+                .phones
+                .build_label()
+                .map(|(l, _)| l.split(' ').next().unwrap_or("").to_string()),
+        }
+    }
+
+    /// Whatever needs someone now, most pressing first.
+    fn attention(&self) -> Option<Attention> {
+        if let Some((text, detail)) = self.garage.attention() {
+            return Some(Attention {
+                text,
+                detail,
+                button: "Show",
+                action: NavAction::Open(Setting::Garage),
+                colour: theme::TEMP_WARM,
+            });
+        }
+        if self.phones.is_admin()
+            && let Some((usd, true)) = self.spend.today()
+        {
+            return Some(Attention {
+                text: "Over today's agent budget".into(),
+                detail: format!("${usd:.2} spent"),
+                button: "Show",
+                action: NavAction::Open(Setting::Spend),
+                colour: ALERT,
+            });
+        }
+        None
+    }
+
+    /// Everything the palette can go to.
+    fn targets(&self) -> Vec<nav::Target> {
+        let mut t: Vec<nav::Target> = Place::ALL
+            .into_iter()
+            .map(|p| nav::Target {
+                label: p.label().into(),
+                hint: "Place".into(),
+                action: NavAction::Go(p),
+            })
+            .collect();
+        for c in self.camera_names() {
+            t.push(nav::Target {
+                label: format!("{c} camera"),
+                hint: "Cameras".into(),
+                action: NavAction::Camera(c),
+            });
+        }
+        for r in self.setting_rows() {
+            if r.setting == Setting::SignOut {
+                continue;
+            }
+            t.push(nav::Target {
+                label: r.setting.label().into(),
+                hint: if r.value.is_empty() {
+                    "Settings".into()
+                } else {
+                    r.value.clone()
+                },
+                action: NavAction::Open(r.setting),
+            });
+        }
+        t.push(nav::Target {
+            label: "Calendar".into(),
+            hint: "Plans".into(),
+            action: NavAction::Go(Place::Plans),
+        });
+        t.push(nav::Target {
+            label: "Shopping and lists".into(),
+            hint: "Plans".into(),
+            action: NavAction::Go(Place::Plans),
+        });
+        t.push(nav::Target {
+            label: "Alerts and morning brief".into(),
+            hint: "Activity".into(),
+            action: NavAction::Go(Place::Activity),
+        });
+        t
+    }
+
+    /// Does what the nav asked.
+    fn nav_action(&mut self, ctx: &egui::Context, rs: &RenderState, a: NavAction) {
+        match a {
+            NavAction::Go(p) => self.go(ctx, rs, p),
+            NavAction::Open(s) => {
+                if self.open_setting_now() == Some(s) {
+                    self.close_settings();
+                } else {
+                    self.open_setting(ctx, rs, s);
+                }
+            }
+            NavAction::Sheet => self.sheet = true,
+            NavAction::Palette => self.palette.show(),
+            NavAction::Talk => {
+                if self.place() != Place::Home {
+                    self.go(ctx, rs, Place::Home);
+                }
+                super::voice::start(self.token.as_deref());
+            }
+            NavAction::Camera(c) => {
+                self.go(ctx, rs, Place::Cameras);
+                let names = self.camera_names();
+                self.set_focus(names.iter().position(|n| *n == c));
+            }
+            NavAction::Search(q) => {
+                self.activity_tab = 0;
+                self.go(ctx, rs, Place::Activity);
+                self.search.query = q;
+                self.search.run(self.token.clone(), ctx);
+            }
+        }
+    }
+
     fn fetch_spans(&self, ctx: &egui::Context) {
         let now = now_us() as f64 / 1000.0;
         let from = (now - TIMELINE_MS) as i64;
@@ -573,7 +957,8 @@ impl App {
             "plan": self.map.as_ref().map(|m| m.stats()),
             "search": self.search.stats(),
             "alerts": self.alerts.stats(),
-            "bar": self.bar_buttons,
+            "bar": nav::buttons(),
+            "place": self.place().key(),
             "pair_code": self.code_signin.code().map(|c| c.0),
             "auth": match &*self.cameras.borrow() {
                 Cameras::NeedToken(_) => "token needed",
@@ -610,451 +995,6 @@ impl App {
         .to_string();
         if let Some(w) = web_sys::window() {
             let _ = js_sys::Reflect::set(&w, &"argusStats".into(), &json.into());
-        }
-    }
-
-    fn top_bar(&mut self, ui: &mut egui::Ui, rs: &RenderState) {
-        let n = self.camera_names().len();
-        let live = self
-            .tiles
-            .iter_mut()
-            .map(|t| t.view().live)
-            .filter(|l| *l)
-            .count();
-        let bar = ui.max_rect();
-        let p = ui.painter().clone();
-        p.hline(bar.x_range(), bar.bottom() - 0.5, Stroke::new(1.0, LINE));
-        let cy = bar.center().y;
-        // Phones: the title, the Stats pill and some width give way.
-        let narrow = bar.width() < 480.0;
-        self.bar_buttons.clear();
-        let title = if narrow {
-            Rect::from_min_size(pos2(bar.left() + 8.0, cy), vec2(0.0, 0.0))
-        } else {
-            let name = p.text(
-                pos2(bar.left() + 16.0, cy),
-                Align2::LEFT_CENTER,
-                "Argus",
-                theme::semibold(17.0),
-                TEXT,
-            );
-            // The build, so you can tell when an update has landed.
-            match self.phones.build_label() {
-                Some((label, tip)) => {
-                    let tag = p.text(
-                        pos2(name.right() + 10.0, cy + 1.0),
-                        Align2::LEFT_CENTER,
-                        label,
-                        theme::mono(11.0),
-                        TEXT_3,
-                    );
-                    let both = name.union(tag);
-                    ui.interact(both, ui.scope_id().with("build"), Sense::hover())
-                        .on_hover_text(tip);
-                    both
-                }
-                None => name,
-            }
-        };
-
-        // Right side, right to left: Live | Replay switch, Stats, backend.
-        let pill = |x_right: f32, w: f32| {
-            Rect::from_center_size(pos2(x_right - w / 2.0, cy), vec2(w, 26.0))
-        };
-        // TODAY, the fridge screen, comes first.
-        let with_today = true;
-        let seg = pill(bar.right() - 12.0, if narrow { 240.0 } else { 288.0 });
-        let (today_r, seg3) = if with_today {
-            let (a, b) = seg.split_left_right_at_fraction(0.25);
-            (Some(a), b)
-        } else {
-            (None, seg)
-        };
-        let (live_r, rest) = seg3.split_left_right_at_fraction(1.0 / 3.0);
-        let (replay_r, map_r) = rest.split_left_right_at_fraction(0.5);
-        let in_today = self.today;
-        let in_replay = self.replay.is_some() && !in_today;
-        let in_map = self.map.is_some() && !in_today;
-        p.rect_filled(seg, CornerRadius::same(theme::PILL_RADIUS), SURFACE);
-        p.rect_stroke(
-            seg,
-            CornerRadius::same(theme::PILL_RADIUS),
-            Stroke::new(1.0, LINE),
-            StrokeKind::Inside,
-        );
-        let active = match today_r {
-            Some(t) if in_today => t,
-            _ if in_replay => replay_r,
-            _ if in_map => map_r,
-            _ => live_r,
-        };
-        p.rect_stroke(
-            active.shrink(2.0),
-            CornerRadius::same(theme::PILL_RADIUS),
-            Stroke::new(1.0, ACCENT),
-            StrokeKind::Inside,
-        );
-        let elsewhere = in_replay || in_map || in_today;
-        let on = live > 0 && !elsewhere;
-        p.circle_filled(
-            pos2(live_r.left() + 17.0, cy),
-            3.5,
-            if on { ALERT } else { TEXT_3 },
-        );
-        p.text(
-            pos2(live_r.left() + 27.0, cy),
-            Align2::LEFT_CENTER,
-            "LIVE",
-            theme::mono(11.0),
-            if elsewhere { TEXT_2 } else { TEXT },
-        );
-        if let Some(tr) = today_r {
-            p.text(
-                tr.center(),
-                Align2::CENTER_CENTER,
-                "TODAY",
-                theme::mono(11.0),
-                if in_today { TEXT } else { TEXT_2 },
-            );
-        }
-        p.text(
-            replay_r.center(),
-            Align2::CENTER_CENTER,
-            "REPLAY",
-            theme::mono(11.0),
-            if in_replay { TEXT } else { TEXT_2 },
-        );
-        p.text(
-            map_r.center(),
-            Align2::CENTER_CENTER,
-            "MAP",
-            theme::mono(11.0),
-            if in_map { TEXT } else { TEXT_2 },
-        );
-        let id = ui.scope_id();
-        if let Some(tr) = today_r
-            && ui.interact(tr, id.with("today"), Sense::click()).clicked()
-            && !in_today
-        {
-            self.stop_replay(rs);
-            self.map = None;
-            self.today = true;
-        }
-        if ui
-            .interact(live_r, id.with("live"), Sense::click())
-            .clicked()
-            && (in_replay || in_map || in_today)
-        {
-            self.stop_replay(rs);
-            self.map = None;
-            self.today = false;
-        }
-        if ui
-            .interact(replay_r, id.with("replay"), Sense::click())
-            .clicked()
-            && !in_replay
-        {
-            self.map = None;
-            self.today = false;
-            let t = now_us() as f64 / 1000.0 - 60_000.0;
-            self.start_replay(ui.ctx(), rs, t);
-        }
-        if ui.interact(map_r, id.with("map"), Sense::click()).clicked() && !in_map {
-            self.today = false;
-            self.start_map(ui.ctx(), rs);
-        }
-
-        for (k, r) in [("live", live_r), ("replay", replay_r), ("map", map_r)] {
-            self.bar_buttons
-                .push((k.into(), [r.min.x, r.min.y, r.width(), r.height()]));
-        }
-        if let Some(r) = today_r {
-            self.bar_buttons
-                .push(("today".into(), [r.min.x, r.min.y, r.width(), r.height()]));
-        }
-        let stats_r = if narrow {
-            Rect::from_min_size(pos2(seg.left(), cy), vec2(0.0, 0.0))
-        } else {
-            let stats_r = pill(seg.left() - 8.0, 64.0);
-            {
-                let resp = ui.interact(stats_r, id.with("stats"), Sense::click());
-                if resp.clicked() {
-                    self.show_stats = !self.show_stats;
-                }
-                p.rect_filled(stats_r, CornerRadius::same(theme::PILL_RADIUS), SURFACE);
-                let border = if self.show_stats || resp.hovered() {
-                    ACCENT
-                } else {
-                    LINE
-                };
-                p.rect_stroke(
-                    stats_r,
-                    CornerRadius::same(theme::PILL_RADIUS),
-                    Stroke::new(1.0, border),
-                    StrokeKind::Inside,
-                );
-                p.text(
-                    stats_r.center(),
-                    Align2::CENTER_CENTER,
-                    "Stats",
-                    theme::regular(12.5),
-                    if self.show_stats { TEXT } else { TEXT_2 },
-                );
-            }
-            stats_r
-        };
-        let mut left = stats_r.left();
-        let loaded = matches!(*self.cameras.borrow(), Cameras::Loaded(_));
-        let wide = bar.width() >= 900.0;
-        // Narrow screens: a Search pill opens the search panel.
-        if loaded && !wide {
-            let sr = pill(left - 8.0, 62.0);
-            self.bar_buttons.push((
-                "search".into(),
-                [sr.min.x, sr.min.y, sr.width(), sr.height()],
-            ));
-            let resp = ui.interact(sr, id.with("search"), Sense::click());
-            if resp.clicked() {
-                self.garage.close();
-                self.search.show();
-            }
-            p.rect_filled(sr, CornerRadius::same(theme::PILL_RADIUS), SURFACE);
-            p.rect_stroke(
-                sr,
-                CornerRadius::same(theme::PILL_RADIUS),
-                Stroke::new(
-                    1.0,
-                    if resp.hovered() || self.search.open {
-                        ACCENT
-                    } else {
-                        LINE
-                    },
-                ),
-                StrokeKind::Inside,
-            );
-            p.text(
-                sr.center(),
-                Align2::CENTER_CENTER,
-                "Search",
-                theme::regular(12.5),
-                TEXT_2,
-            );
-            left = sr.left();
-        }
-        // Garage (any device, when a door is set up): its state; opens the
-        // panel. Compact (just the door) on phones.
-        if loaded && let Some(state) = self.garage.pill() {
-            let compact = narrow;
-            let w = super::garage::pill_width(ui, &state, compact);
-            let gr = pill(left - 8.0, w);
-            self.bar_buttons.push((
-                "garage".into(),
-                [gr.min.x, gr.min.y, gr.width(), gr.height()],
-            ));
-            let open = self.garage.is_open();
-            if super::garage::bar_pill(ui, gr, id.with("garage"), open, &state, compact) {
-                if open {
-                    self.garage.close();
-                } else {
-                    self.search.open = false;
-                    self.alerts.open = false;
-                    self.zigbee.close();
-                    self.spend.close();
-                    self.garage.show();
-                }
-            }
-            left = gr.left();
-        }
-        // Spend (admin only, with a model): today's cost; opens the panel.
-        if self.phones.is_admin() && self.spend.available() && loaded {
-            let today = self.spend.today();
-            let w = super::spend::pill_width(ui, today);
-            if left - w - 8.0 > title.right() + 8.0 {
-                let sr = pill(left - 8.0, w);
-                self.bar_buttons.push((
-                    "spend".into(),
-                    [sr.min.x, sr.min.y, sr.width(), sr.height()],
-                ));
-                let open = self.spend.is_open();
-                if super::spend::bar_pill(ui, sr, id.with("spend"), open, today) {
-                    if open {
-                        self.spend.close();
-                    } else {
-                        self.search.open = false;
-                        self.alerts.open = false;
-                        self.zigbee.close();
-                        self.garage.close();
-                        self.spend.show(self.token.clone(), ui.ctx());
-                    }
-                }
-                left = sr.left();
-            }
-        }
-        // Alerts: notifications, rules and the daily brief.
-        if loaded {
-            let ar = pill(left - 8.0, 60.0);
-            self.bar_buttons.push((
-                "alerts".into(),
-                [ar.min.x, ar.min.y, ar.width(), ar.height()],
-            ));
-            let resp = ui.interact(ar, id.with("alerts"), Sense::click());
-            if resp.clicked() {
-                if self.alerts.open {
-                    self.alerts.open = false;
-                } else {
-                    self.search.open = false;
-                    self.zigbee.close();
-                    self.spend.close();
-                    self.garage.close();
-                    self.alerts.show(self.token.clone(), ui.ctx());
-                }
-            }
-            p.rect_filled(ar, CornerRadius::same(theme::PILL_RADIUS), SURFACE);
-            p.rect_stroke(
-                ar,
-                CornerRadius::same(theme::PILL_RADIUS),
-                Stroke::new(
-                    1.0,
-                    if resp.hovered() || self.alerts.open {
-                        ACCENT
-                    } else {
-                        LINE
-                    },
-                ),
-                StrokeKind::Inside,
-            );
-            p.text(
-                ar.center(),
-                Align2::CENTER_CENTER,
-                "Alerts",
-                theme::regular(12.5),
-                TEXT_2,
-            );
-            left = ar.left();
-        }
-        // Phones (admin only): add a phone by QR code, or revoke one.
-        if self.phones.is_admin()
-            && matches!(*self.cameras.borrow(), Cameras::Loaded(_))
-            && left - 88.0 > title.right() + 8.0
-        {
-            let phones_r = pill(left - 8.0, 72.0);
-            self.bar_buttons.push((
-                "phones".into(),
-                [
-                    phones_r.min.x,
-                    phones_r.min.y,
-                    phones_r.width(),
-                    phones_r.height(),
-                ],
-            ));
-            let resp = ui.interact(phones_r, id.with("phones"), Sense::click());
-            if resp.clicked() {
-                self.phones.show(self.token.clone(), ui.ctx());
-            }
-            p.rect_filled(phones_r, CornerRadius::same(theme::PILL_RADIUS), SURFACE);
-            p.rect_stroke(
-                phones_r,
-                CornerRadius::same(theme::PILL_RADIUS),
-                Stroke::new(1.0, if resp.hovered() { ACCENT } else { LINE }),
-                StrokeKind::Inside,
-            );
-            p.text(
-                phones_r.center(),
-                Align2::CENTER_CENTER,
-                "Phones",
-                theme::regular(12.5),
-                if resp.hovered() { TEXT } else { TEXT_2 },
-            );
-            left = phones_r.left();
-        }
-        // Zigbee (admin only, when the server has it): pairing and devices.
-        if self.phones.is_admin()
-            && self.zigbee.available()
-            && loaded
-            && left - 82.0 > title.right() + 8.0
-        {
-            let zr = pill(left - 8.0, if self.zigbee.pairing() { 82.0 } else { 70.0 });
-            self.bar_buttons.push((
-                "zigbee".into(),
-                [zr.min.x, zr.min.y, zr.width(), zr.height()],
-            ));
-            let open = self.zigbee.is_open();
-            if super::zigbee::bar_pill(ui, zr, id.with("zigbee"), open, self.zigbee.pairing()) {
-                if open {
-                    self.zigbee.close();
-                } else {
-                    self.search.open = false;
-                    self.alerts.open = false;
-                    self.spend.close();
-                    self.garage.close();
-                    self.zigbee.show(self.token.clone(), ui.ctx());
-                }
-            }
-            left = zr.left();
-        }
-        // On narrow screens (phones) the less useful labels give way.
-        let min_x = title.right() + 12.0;
-        let g = p.layout_no_wrap(self.backend.clone(), theme::mono(11.0), TEXT_3);
-        let backend = if left - 12.0 - g.size().x > min_x + 120.0 {
-            p.text(
-                pos2(left - 12.0, cy),
-                Align2::RIGHT_CENTER,
-                &self.backend,
-                theme::mono(11.0),
-                TEXT_3,
-            )
-        } else {
-            Rect::from_min_max(pos2(left - 4.0, cy), pos2(left - 4.0, cy))
-        };
-        let mut left_used = backend.left();
-        // Sign out: forget the token in this browser.
-        if self.token.is_some() && matches!(*self.cameras.borrow(), Cameras::Loaded(_)) {
-            let g = p.layout_no_wrap("Sign out".into(), theme::regular(12.5), TEXT_2);
-            let r = Rect::from_min_size(
-                pos2(backend.left() - 16.0 - g.size().x, cy - g.size().y / 2.0),
-                g.size(),
-            );
-            if r.left() >= min_x {
-                let resp = ui.interact(r.expand(4.0), id.with("signout"), Sense::click());
-                let color = if resp.hovered() { TEXT } else { TEXT_2 };
-                p.galley(r.min, g, color);
-                if resp.clicked() {
-                    self.sign_out(rs);
-                    return;
-                }
-                left_used = r.left();
-            }
-        }
-        // Wide screens: the search box, after the title and count.
-        if loaded && wide {
-            let x = title.right() + 130.0;
-            let w = (left_used - 24.0 - x).min(340.0);
-            if w >= 180.0 {
-                let r = Rect::from_min_size(pos2(x, cy - 14.0), vec2(w, 28.0));
-                let edit = ui.put(
-                    r,
-                    egui::TextEdit::singleline(&mut self.search.query)
-                        .hint_text("Search events…")
-                        .margin(vec2(12.0, 6.0))
-                        .desired_width(w),
-                );
-                if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                    let token = self.token.clone();
-                    self.search.run(token, ui.ctx());
-                }
-                left_used = left_used.min(x + w + 400.0);
-            }
-        }
-        // The camera count, if there's room left.
-        let what = match &*self.cameras.borrow() {
-            Cameras::Loading => "loading cameras…".to_string(),
-            Cameras::Loaded(_) => format!("{n} cameras"),
-            Cameras::Failed(_) => "no cameras".to_string(),
-            Cameras::NeedToken(_) => "signed out".to_string(),
-        };
-        let g = p.layout_no_wrap(what, theme::regular(13.5), TEXT_2);
-        if title.right() + 14.0 + g.size().x + 12.0 < left_used {
-            p.galley(pos2(title.right() + 14.0, cy - g.size().y / 2.0), g, TEXT_2);
         }
     }
 
@@ -1167,107 +1107,161 @@ impl App {
         }
     }
 
-    /// Play/pause, ±10 s, the time, and a bar of the last hour with the
-    /// recorded spans and the playhead. Click the bar to seek.
-    fn timeline(&mut self, ui: &mut egui::Ui) {
-        let Some((pos, playing)) = self.replay.as_ref().map(|r| (r.position_ms(), r.playing()))
-        else {
-            return;
-        };
+    /// The Cameras timeline, live or replaying. Live: the playhead sits at
+    /// now; click back in time to replay from there. Replaying: play/pause,
+    /// ±10 s, and LIVE to come back.
+    fn timeline(&mut self, ui: &mut egui::Ui) -> Option<TimelineAct> {
+        let replaying = self.replay.as_ref().map(|r| (r.position_ms(), r.playing()));
+        let live = replaying.is_none();
+        let now = now_us() as f64 / 1000.0;
+        let (pos, playing) = replaying.unwrap_or((now, true));
         let area = ui.max_rect();
+        let narrow = area.width() < 560.0;
         let p = ui.painter().clone();
         p.hline(area.x_range(), area.top() + 0.5, Stroke::new(1.0, LINE));
         let cy = area.center().y;
         let id = ui.scope_id();
+        let mut act = None;
+        let typing = ui.ctx().memory(|m| m.focused().is_some());
 
-        // Play / pause.
-        let play = Rect::from_center_size(pos2(area.left() + 32.0, cy), vec2(32.0, 32.0));
-        let resp = ui.interact(play, id.with("play"), Sense::click());
-        p.circle_filled(play.center(), 16.0, SURFACE);
-        p.circle_stroke(
-            play.center(),
-            16.0,
-            Stroke::new(1.0, if resp.hovered() { ACCENT } else { LINE }),
-        );
-        if playing {
-            for dx in [-4.0, 4.0] {
-                p.rect_filled(
-                    Rect::from_center_size(play.center() + vec2(dx, 0.0), vec2(3.0, 12.0)),
-                    CornerRadius::same(1),
-                    TEXT,
-                );
-            }
+        // Play / pause (replaying), or the live dot.
+        let play = Rect::from_center_size(pos2(area.left() + 30.0, cy), vec2(32.0, 32.0));
+        let mut toggle = false;
+        if live {
+            p.circle_filled(play.center(), 4.5, ALERT);
         } else {
-            let c = play.center();
-            p.add(egui::Shape::convex_polygon(
-                vec![
-                    c + vec2(-4.0, -7.0),
-                    c + vec2(7.0, 0.0),
-                    c + vec2(-4.0, 7.0),
-                ],
-                TEXT,
-                Stroke::NONE,
-            ));
+            let resp = ui.interact(play, id.with("play"), Sense::click());
+            p.circle_filled(play.center(), 16.0, SURFACE);
+            p.circle_stroke(
+                play.center(),
+                16.0,
+                Stroke::new(1.0, if resp.hovered() { ACCENT } else { LINE }),
+            );
+            if playing {
+                for dx in [-4.0, 4.0] {
+                    p.rect_filled(
+                        Rect::from_center_size(play.center() + vec2(dx, 0.0), vec2(3.0, 12.0)),
+                        CornerRadius::same(1),
+                        TEXT,
+                    );
+                }
+            } else {
+                let c = play.center();
+                p.add(egui::Shape::convex_polygon(
+                    vec![
+                        c + vec2(-4.0, -7.0),
+                        c + vec2(7.0, 0.0),
+                        c + vec2(-4.0, 7.0),
+                    ],
+                    TEXT,
+                    Stroke::NONE,
+                ));
+            }
+            toggle = resp.clicked() || (!typing && ui.input(|i| i.key_pressed(egui::Key::Space)));
         }
-        let toggle = resp.clicked() || ui.input(|i| i.key_pressed(egui::Key::Space));
 
-        // ±10 s.
+        // ±10 s (not on phones).
         let mut seek_to = None;
-        let mut x = play.right() + 12.0;
-        for (label, d) in [("−10 s", -10_000.0), ("+10 s", 10_000.0)] {
-            let b = Rect::from_min_size(pos2(x, cy - 13.0), vec2(56.0, 26.0));
-            let resp = ui.interact(b, id.with(label), Sense::click());
-            p.rect_filled(b, CornerRadius::same(theme::PILL_RADIUS), SURFACE);
+        let mut x = play.right() + 10.0;
+        if !narrow && !live {
+            for (label, d) in [("−10 s", -10_000.0), ("+10 s", 10_000.0)] {
+                let b = Rect::from_min_size(pos2(x, cy - 13.0), vec2(56.0, 26.0));
+                let resp = ui.interact(b, id.with(label), Sense::click());
+                p.rect_filled(b, CornerRadius::same(theme::PILL_RADIUS), SURFACE);
+                p.rect_stroke(
+                    b,
+                    CornerRadius::same(theme::PILL_RADIUS),
+                    Stroke::new(1.0, if resp.hovered() { ACCENT } else { LINE }),
+                    StrokeKind::Inside,
+                );
+                p.text(
+                    b.center(),
+                    Align2::CENTER_CENTER,
+                    label,
+                    theme::mono(11.0),
+                    TEXT_2,
+                );
+                if resp.clicked() {
+                    seek_to = Some(pos + d);
+                }
+                x = b.right() + 6.0;
+            }
+        }
+        if !typing {
+            ui.input(|i| {
+                if i.key_pressed(egui::Key::ArrowLeft) {
+                    seek_to = Some(pos - 10_000.0);
+                }
+                if i.key_pressed(egui::Key::ArrowRight) && !live {
+                    seek_to = Some(pos + 10_000.0);
+                }
+            });
+        }
+
+        // The playhead's time, or LIVE.
+        let g = if live {
+            p.text(
+                pos2(x + 2.0, cy),
+                Align2::LEFT_CENTER,
+                "LIVE",
+                theme::mono(12.5),
+                TEXT,
+            )
+        } else {
+            let clock = local_time(pos);
+            let a = p.text(
+                pos2(x + 4.0, cy - 7.0),
+                Align2::LEFT_CENTER,
+                clock.0,
+                theme::mono(13.5),
+                ACCENT,
+            );
+            let b = p.text(
+                pos2(x + 4.0, cy + 9.0),
+                Align2::LEFT_CENTER,
+                clock.1,
+                theme::mono(11.0),
+                TEXT_3,
+            );
+            a.union(b)
+        };
+
+        // Back to live, on the right while replaying.
+        let mut right = area.right() - 14.0;
+        if !live {
+            let lw = if narrow { 62.0 } else { 78.0 };
+            let lr = Rect::from_min_size(pos2(right - lw, cy - 14.0), vec2(lw, 28.0));
+            let resp = ui.interact(lr, id.with("golive"), Sense::click());
+            nav::remember("golive", lr);
+            p.rect_filled(lr, CornerRadius::same(theme::PILL_RADIUS), SURFACE);
             p.rect_stroke(
-                b,
+                lr,
                 CornerRadius::same(theme::PILL_RADIUS),
                 Stroke::new(1.0, if resp.hovered() { ACCENT } else { LINE }),
                 StrokeKind::Inside,
             );
+            p.circle_filled(pos2(lr.left() + 13.0, cy), 3.5, TEXT_3);
             p.text(
-                b.center(),
-                Align2::CENTER_CENTER,
-                label,
+                pos2(lr.left() + 22.0, cy),
+                Align2::LEFT_CENTER,
+                if narrow { "LIVE" } else { "GO LIVE" },
                 theme::mono(11.0),
-                TEXT_2,
+                TEXT,
             );
-            if resp.clicked() {
-                seek_to = Some(pos + d);
+            if resp.clicked() || (!typing && ui.input(|i| i.key_pressed(egui::Key::L))) {
+                act = Some(TimelineAct::Live);
             }
-            x = b.right() + 6.0;
+            right = lr.left() - 14.0;
         }
-        ui.input(|i| {
-            if i.key_pressed(egui::Key::ArrowLeft) {
-                seek_to = Some(pos - 10_000.0);
-            }
-            if i.key_pressed(egui::Key::ArrowRight) {
-                seek_to = Some(pos + 10_000.0);
-            }
-        });
-
-        // Time of the playhead, local.
-        let clock = local_time(pos);
-        let g = p.text(
-            pos2(x + 10.0, cy - 7.0),
-            Align2::LEFT_CENTER,
-            clock.0,
-            theme::mono(13.5),
-            TEXT,
-        );
-        p.text(
-            pos2(x + 10.0, cy + 9.0),
-            Align2::LEFT_CENTER,
-            clock.1,
-            theme::mono(11.0),
-            TEXT_3,
-        );
 
         // The bar.
-        let now = now_us() as f64 / 1000.0;
         let (t0, t1) = (now - TIMELINE_MS, now);
         let bar = Rect::from_min_max(
-            pos2(g.right().max(x + 90.0) + 20.0, cy - 14.0),
-            pos2(area.right() - 20.0, cy + 14.0),
+            pos2(
+                g.right().max(x + if live { 40.0 } else { 80.0 }) + 16.0,
+                cy - 14.0,
+            ),
+            pos2(right, cy + 14.0),
         );
         self.timeline_rect_cache = Some([
             f64::from(bar.min.x),
@@ -1294,7 +1288,6 @@ impl App {
             );
             p.rect_filled(s, CornerRadius::same(3), TEXT_3);
         }
-        // Hour labels at the ends.
         p.text(
             pos2(bar.left(), bar.bottom() + 2.0),
             Align2::LEFT_TOP,
@@ -1309,12 +1302,13 @@ impl App {
             theme::mono(11.0),
             TEXT_3,
         );
-        // Playhead.
+        // Playhead: red at now when live.
         let px = to_x(pos);
-        p.vline(px, bar.y_range(), Stroke::new(1.5, ACCENT));
-        p.circle_filled(pos2(px, cy), 4.0, ACCENT);
-        // Hover hint and click to seek.
-        let resp = ui.interact(bar, id.with("bar"), Sense::click());
+        let head = if live { ALERT } else { ACCENT };
+        p.vline(px, bar.y_range(), Stroke::new(1.5, head));
+        p.circle_filled(pos2(px, cy), 4.0, head);
+        // Hover hint and click to seek (or to start replaying).
+        let resp = ui.interact(bar, id.with("bar"), Sense::click_and_drag());
         self.hover_ms = resp
             .hover_pos()
             .map(|h| t0 + f64::from((h.x - bar.left()) / bar.width()) * (t1 - t0));
@@ -1328,18 +1322,27 @@ impl App {
                 theme::mono(11.0),
                 TEXT_2,
             );
-            if resp.clicked() {
+            if resp.clicked() || resp.drag_stopped() {
                 seek_to = Some(h);
             }
         }
-        if let Some(r) = &mut self.replay {
+        if live {
+            if let Some(t) = seek_to {
+                act = Some(TimelineAct::From(t.min(now - 2_000.0)));
+            }
+        } else if let Some(r) = &mut self.replay {
             if toggle {
                 r.set_playing(!playing);
             }
             if let Some(t) = seek_to {
-                r.seek(t.min(now));
+                if t >= now - 1_000.0 {
+                    act = Some(TimelineAct::Live);
+                } else {
+                    r.seek(t);
+                }
             }
         }
+        act
     }
 }
 
@@ -1466,18 +1469,27 @@ impl eframe::App for App {
             self.kind_checked = true;
             self.fridge_device = fridge;
             if fridge {
-                self.today = true;
+                self.go(ctx, &rs, Place::Home);
             }
+        }
+        // Where to go first, once the cameras are in: a notification's
+        // replay, or the place we were last time.
+        if matches!(*self.cameras.borrow(), Cameras::Loaded(_))
+            && let Some(p) = self.pending_place.take()
+        {
+            let p = if self.open_at.is_some() {
+                Place::Cameras
+            } else {
+                p
+            };
+            self.go(ctx, &rs, p);
         }
         let touched = ctx.input(|i| i.pointer.any_pressed() || i.pointer.is_moving());
         if touched {
             self.last_touch_ms = now_ms();
         }
         if self.fridge_device && !self.today && now_ms() - self.last_touch_ms > FRIDGE_IDLE_MS {
-            self.stop_replay(&rs);
-            self.map = None;
-            self.set_focus(None);
-            self.today = true;
+            self.go(ctx, &rs, Place::Home);
         }
         // A visitor at the doorbell: their camera, live, over everything.
         let visitor = if self.today || self.fridge_device {
@@ -1486,9 +1498,7 @@ impl eframe::App for App {
             None
         };
         if visitor.is_some() && !self.today {
-            self.stop_replay(&rs);
-            self.map = None;
-            self.today = true;
+            self.go(ctx, &rs, Place::Home);
         }
         let stale = match (&visitor, &self.visitor_tile) {
             (Some(c), Some(t)) => {
@@ -1507,7 +1517,7 @@ impl eframe::App for App {
             t.update(&rs);
         }
         if self.garage.take_want_zigbee() {
-            self.zigbee.show(self.token.clone(), ctx);
+            self.open_setting(ctx, &rs, Setting::Zigbee);
         }
         if self.open_garage && self.garage.available() {
             self.open_garage = false;
@@ -1536,22 +1546,99 @@ impl eframe::App for App {
             self.spend.show(self.token.clone(), ctx);
         }
 
-        // The fridge on Today is all screen: no bar.
-        let bare = self.today && self.fridge_device;
-        if !bare {
-            egui::Panel::top("bar")
-                .exact_size(44.0)
-                .show_separator_line(false)
-                .frame(egui::Frame::NONE.fill(BG))
-                .show(ui, |ui| self.top_bar(ui, &rs));
+        // The nav: a rail, a header and tab bar, or the fridge's dock.
+        let signed_in = matches!(*self.cameras.borrow(), Cameras::Loaded(_));
+        let shell = nav::shell(ctx.content_rect().width(), self.fridge_device);
+        let here = self.place();
+        // Night and a visitor at the door take the fridge's whole screen.
+        let bare = here == Place::Home
+            && (visitor.is_some() || (self.fridge_device && self.fridge.is_night()));
+        let inset = nav::safe_bottom();
+        nav::clear_buttons();
+        let mut act: Option<NavAction> = None;
+        if signed_in && !bare {
+            let who = self.who();
+            match shell {
+                Shell::Rail => {
+                    let rows = self.setting_rows();
+                    let status = self.rail_status();
+                    let open = self.open_setting_now();
+                    egui::Panel::left("rail")
+                        .exact_size(nav::RAIL_W)
+                        .resizable(false)
+                        .show_separator_line(false)
+                        .frame(egui::Frame::NONE.fill(BG))
+                        .show(ui, |ui| {
+                            act = nav::rail(ui, here, &rows, open, &status, &who);
+                        });
+                }
+                Shell::Tabs => {
+                    egui::Panel::bottom("tabs")
+                        .exact_size(nav::TABS_H + inset)
+                        .show_separator_line(false)
+                        .frame(egui::Frame::NONE.fill(BG))
+                        .show(ui, |ui| {
+                            act = nav::tabs(ui, here, inset);
+                        });
+                    egui::Panel::top("header")
+                        .exact_size(nav::HEADER_H)
+                        .show_separator_line(false)
+                        .frame(egui::Frame::NONE.fill(BG))
+                        .show(ui, |ui| {
+                            if let Some(a) = nav::header(ui, here.label(), &who) {
+                                act = Some(a);
+                            }
+                        });
+                }
+                Shell::Dock => {
+                    let talk = self.fridge.voice_on();
+                    let garage = self.garage.pill();
+                    egui::Panel::bottom("dock")
+                        .exact_size(nav::DOCK_H)
+                        .show_separator_line(false)
+                        .frame(egui::Frame::NONE.fill(BG))
+                        .show(ui, |ui| {
+                            act = nav::dock(ui, here, talk, garage);
+                        });
+                }
+            }
+            // The fridge's Home and dock already show the door.
+            let quiet = shell == Shell::Dock && here == Place::Home;
+            if let Some(a) = self.attention().filter(|_| !quiet) {
+                egui::Panel::top("strip")
+                    .exact_size(nav::STRIP_H)
+                    .show_separator_line(false)
+                    .frame(egui::Frame::NONE.fill(BG))
+                    .show(ui, |ui| {
+                        if let Some(x) = nav::strip(ui, &a) {
+                            act = Some(x);
+                        }
+                    });
+            }
         }
-        if self.replay.is_some() {
+        let mut tl = None;
+        if signed_in && here == Place::Cameras {
             egui::Panel::bottom("timeline")
                 .exact_size(TIMELINE_H)
                 .show_separator_line(false)
                 .frame(egui::Frame::NONE.fill(BG))
-                .show(ui, |ui| self.timeline(ui));
+                .show(ui, |ui| tl = self.timeline(ui));
         }
+        match tl {
+            Some(TimelineAct::From(t)) => {
+                let focus = self.focus;
+                self.start_replay(ctx, &rs, t);
+                self.set_focus(focus);
+            }
+            Some(TimelineAct::Live) => {
+                let focus = self.focus;
+                self.stop_replay(&rs);
+                self.focus = focus;
+            }
+            None => {}
+        }
+        let mut search_act = None;
+        let mut alert_act = None;
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(BG).inner_margin(GAP))
             .show(ui, |ui| {
@@ -1574,34 +1661,54 @@ impl eframe::App for App {
                         .ui(ui, full, self.garage.pill(), admin, fridge, video);
                     match action {
                         Some(FridgeAction::Garage) => {
-                            self.family.close();
-                            self.plans.close();
-                            self.lists.close();
-                            self.garage.show();
-                        }
-                        Some(FridgeAction::Cameras) => {
-                            self.today = false;
-                            self.last_touch_ms = now_ms();
+                            self.open_setting(ui.ctx(), &rs, Setting::Garage);
                         }
                         Some(FridgeAction::Lists(reminders)) => {
-                            self.garage.close();
-                            self.family.close();
-                            self.plans.close();
-                            self.lists.show(self.token.clone(), ui.ctx(), reminders);
+                            self.plans_tab = 1;
+                            self.go(ui.ctx(), &rs, Place::Plans);
+                            if reminders {
+                                self.lists.show(self.token.clone(), ui.ctx(), true);
+                            }
                         }
                         Some(FridgeAction::Calendar) => {
-                            self.garage.close();
-                            self.family.close();
-                            self.lists.close();
-                            self.plans.show(self.token.clone(), ui.ctx(), false);
-                        }
-                        Some(FridgeAction::Setup) => {
-                            self.garage.close();
-                            self.plans.close();
-                            self.lists.close();
-                            self.family.show(self.token.clone(), ui.ctx());
+                            self.plans_tab = 0;
+                            self.go(ui.ctx(), &rs, Place::Plans);
                         }
                         None => {}
+                    }
+                    return;
+                }
+                if self.page != Page::None {
+                    let full = ui.max_rect().expand(GAP);
+                    let token = self.token.clone();
+                    let (labels, on) = match self.page {
+                        Page::Plans => (["Calendar", "Lists"], self.plans_tab),
+                        _ => (["Events", "Alerts"], self.activity_tab),
+                    };
+                    let seg = Rect::from_min_max(
+                        pos2(full.left(), full.top() + 6.0),
+                        pos2(full.right(), full.top() + 48.0),
+                    );
+                    if let Some(i) = nav::segments(ui, seg, &labels, on) {
+                        if self.page == Page::Plans {
+                            self.plans_tab = i;
+                            self.open_plans_tab(ui.ctx());
+                        } else {
+                            self.activity_tab = i;
+                            self.open_activity_tab(ui.ctx());
+                        }
+                    }
+                    let w = full.width().min(PAGE_W);
+                    let body = Rect::from_min_max(
+                        pos2(full.center().x - w / 2.0, seg.bottom() + 4.0),
+                        pos2(full.center().x + w / 2.0, full.bottom()),
+                    );
+                    let admin = self.phones.is_admin();
+                    match (self.page, on) {
+                        (Page::Plans, 0) => self.plans.ui(ui, body, token),
+                        (Page::Plans, _) => self.lists.ui(ui, body, token),
+                        (_, 0) => search_act = self.search.ui(ui, body, token),
+                        _ => alert_act = self.alerts.ui(ui, body, token, admin),
                     }
                     return;
                 }
@@ -1615,11 +1722,10 @@ impl eframe::App for App {
                         .and_then(|m| m.ui(ui, full, &names, admin));
                     match action {
                         Some(MapAction::Live(camera)) => {
-                            self.map = None;
-                            self.focus = names.iter().position(|n| *n == camera);
+                            act = Some(NavAction::Camera(camera));
                         }
                         Some(MapAction::Replay { camera, t_ms }) => {
-                            self.map = None;
+                            self.go(ui.ctx(), &rs, Place::Cameras);
                             // A few seconds before the event starts.
                             self.start_replay(ui.ctx(), &rs, t_ms - 3000.0);
                             self.set_focus(names.iter().position(|n| *n == camera));
@@ -1690,151 +1796,85 @@ impl eframe::App for App {
             });
         self.phones
             .ui(ctx, self.token.clone(), now_us() as f64 / 1000.0);
-        // Search results, over the right of everything below the bar.
+        // An event picked in Activity: replay it.
+        let pick = match (search_act, alert_act) {
+            (Some(SearchAction::Replay { camera, t_ms }), _) => Some((camera, t_ms - 3000.0)),
+            (_, Some(AlertAction::Replay { camera, t_ms })) => Some((camera, t_ms)),
+            _ => None,
+        };
+        if let Some((camera, t)) = pick {
+            self.go(ctx, &rs, Place::Cameras);
+            let names = self.camera_names();
+            self.start_replay(ctx, &rs, t);
+            self.set_focus(names.iter().position(|n| *n == camera));
+        }
         // Opened from a notification: replay that event once cameras are in.
         if let Some((t, camera)) = self.open_at.clone()
-            && matches!(*self.cameras.borrow(), Cameras::Loaded(_))
+            && signed_in
         {
             self.open_at = None;
+            self.go(ctx, &rs, Place::Cameras);
             let names = self.camera_names();
             self.start_replay(ctx, &rs, t - 3000.0);
             self.set_focus(names.iter().position(|n| *n == camera));
         }
-        if self.alerts.open {
-            if self.search.open {
-                self.search.open = false;
-            }
-            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                self.alerts.open = false;
-            }
+
+        // Settings panels, over the content (whole screen on phones).
+        let panel = |w: f32| -> Rect {
             let c = ctx.content_rect();
-            let w = c.width().min(480.0);
-            let panel = Rect::from_min_max(pos2(c.right() - w, c.top() + 44.0), c.max);
-            let token = self.token.clone();
-            let admin = self.phones.is_admin();
-            let action = egui::Area::new(egui::Id::unique("argus-alerts"))
-                .order(egui::Order::Foreground)
-                .fixed_pos(panel.min)
-                .show(ctx, |ui| {
-                    ui.set_min_size(panel.size());
-                    self.alerts.ui(ui, panel, token, admin)
-                })
-                .inner;
-            if let Some(AlertAction::Replay { camera, t_ms }) = action {
-                let names = self.camera_names();
-                self.map = None;
-                self.alerts.open = false;
-                self.start_replay(ctx, &rs, t_ms);
-                self.set_focus(names.iter().position(|n| *n == camera));
+            match shell {
+                Shell::Tabs => c,
+                Shell::Rail => {
+                    let left = (c.right() - w).max(c.left() + nav::RAIL_W);
+                    Rect::from_min_max(pos2(left, c.top()), c.max)
+                }
+                Shell::Dock => Rect::from_min_max(
+                    pos2((c.right() - w).max(c.left()), c.top()),
+                    pos2(c.right(), c.bottom() - nav::DOCK_H),
+                ),
             }
-        }
+        };
+        let token = self.token.clone();
         if self.zigbee.is_open() {
-            if self.search.open || self.alerts.open {
-                self.zigbee.close();
-            } else {
-                let c = ctx.content_rect();
-                let w = c.width().min(super::zigbee::WIDTH);
-                let panel = Rect::from_min_max(pos2(c.right() - w, c.top() + 44.0), c.max);
-                let token = self.token.clone();
-                egui::Area::new(egui::Id::unique("argus-zigbee"))
-                    .order(egui::Order::Foreground)
-                    .fixed_pos(panel.min)
-                    .show(ctx, |ui| {
-                        ui.set_min_size(panel.size());
-                        self.zigbee.ui(ui, panel, token);
-                    });
-            }
+            let r = panel(super::zigbee::WIDTH);
+            egui::Area::new(egui::Id::unique("argus-zigbee"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(r.min)
+                .show(ctx, |ui| {
+                    ui.set_min_size(r.size());
+                    self.zigbee.ui(ui, r, token.clone());
+                });
         }
         if self.spend.is_open() {
-            if self.search.open || self.alerts.open || self.zigbee.is_open() {
-                self.spend.close();
-            } else {
-                let c = ctx.content_rect();
-                let w = c.width().min(super::spend::WIDTH);
-                let panel = Rect::from_min_max(pos2(c.right() - w, c.top() + 44.0), c.max);
-                let token = self.token.clone();
-                egui::Area::new(egui::Id::unique("argus-spend"))
-                    .order(egui::Order::Foreground)
-                    .fixed_pos(panel.min)
-                    .show(ctx, |ui| {
-                        ui.set_min_size(panel.size());
-                        self.spend.ui(ui, panel, token);
-                    });
-            }
+            let r = panel(super::spend::WIDTH);
+            egui::Area::new(egui::Id::unique("argus-spend"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(r.min)
+                .show(ctx, |ui| {
+                    ui.set_min_size(r.size());
+                    self.spend.ui(ui, r, token.clone());
+                });
         }
         if self.garage.is_open() {
-            if self.search.open || self.alerts.open || self.zigbee.is_open() || self.spend.is_open()
-            {
-                self.garage.close();
-            } else {
-                let c = ctx.content_rect();
-                let w = c.width().min(super::garage::WIDTH);
-                let panel = Rect::from_min_max(pos2(c.right() - w, c.top() + 44.0), c.max);
-                let token = self.token.clone();
-                let video = self.garage_tile.as_mut().and_then(|t| t.view().texture);
-                egui::Area::new(egui::Id::unique("argus-garage"))
-                    .order(egui::Order::Foreground)
-                    .fixed_pos(panel.min)
-                    .show(ctx, |ui| {
-                        ui.set_min_size(panel.size());
-                        self.garage.ui(ui, panel, token, video);
-                    });
-            }
+            let r = panel(super::garage::WIDTH);
+            let video = self.garage_tile.as_mut().and_then(|t| t.view().texture);
+            egui::Area::new(egui::Id::unique("argus-garage"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(r.min)
+                .show(ctx, |ui| {
+                    ui.set_min_size(r.size());
+                    self.garage.ui(ui, r, token.clone(), video);
+                });
         }
         if self.family.is_open() {
-            if !self.today || self.garage.is_open() {
-                self.family.close();
-            } else {
-                let c = ctx.content_rect();
-                let w = c.width().min(super::family::WIDTH);
-                let top = if bare { c.top() } else { c.top() + 44.0 };
-                let panel = Rect::from_min_max(pos2(c.right() - w, top), c.max);
-                let token = self.token.clone();
-                egui::Area::new(egui::Id::unique("argus-family"))
-                    .order(egui::Order::Foreground)
-                    .fixed_pos(panel.min)
-                    .show(ctx, |ui| {
-                        ui.set_min_size(panel.size());
-                        self.family.ui(ui, panel, token);
-                    });
-            }
-        }
-        if self.plans.is_open() {
-            if !self.today || self.garage.is_open() || self.family.is_open() {
-                self.plans.close();
-            } else {
-                let c = ctx.content_rect();
-                let w = c.width().min(super::plans::WIDTH);
-                let top = if bare { c.top() } else { c.top() + 44.0 };
-                let panel = Rect::from_min_max(pos2(c.right() - w, top), c.max);
-                let token = self.token.clone();
-                egui::Area::new(egui::Id::unique("argus-plans"))
-                    .order(egui::Order::Foreground)
-                    .fixed_pos(panel.min)
-                    .show(ctx, |ui| {
-                        ui.set_min_size(panel.size());
-                        self.plans.ui(ui, panel, token);
-                    });
-            }
-        }
-        if self.lists.is_open() {
-            if !self.today || self.garage.is_open() || self.family.is_open() || self.plans.is_open()
-            {
-                self.lists.close();
-            } else {
-                let c = ctx.content_rect();
-                let w = c.width().min(super::lists::WIDTH);
-                let top = if bare { c.top() } else { c.top() + 44.0 };
-                let panel = Rect::from_min_max(pos2(c.right() - w, top), c.max);
-                let token = self.token.clone();
-                egui::Area::new(egui::Id::unique("argus-lists"))
-                    .order(egui::Order::Foreground)
-                    .fixed_pos(panel.min)
-                    .show(ctx, |ui| {
-                        ui.set_min_size(panel.size());
-                        self.lists.ui(ui, panel, token);
-                    });
-            }
+            let r = panel(super::family::WIDTH);
+            egui::Area::new(egui::Id::unique("argus-family"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(r.min)
+                .show(ctx, |ui| {
+                    ui.set_min_size(r.size());
+                    self.family.ui(ui, r, token.clone());
+                });
         }
         if self.lists.changes() != self.lists_seen {
             self.lists_seen = self.lists.changes();
@@ -1844,29 +1884,52 @@ impl eframe::App for App {
             self.plans_seen = self.plans.changes();
             self.fridge.poke_calendar();
         }
-        if self.search.open {
-            if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-                self.search.open = false;
+
+        // Settings sheet (phones), the palette, and keys.
+        if signed_in && self.sheet {
+            let rows = self.setting_rows();
+            let who = self.who();
+            let (a, close) = nav::sheet(ctx, &who, &rows, inset);
+            if close {
+                self.sheet = false;
             }
-            let c = ctx.content_rect();
-            let w = c.width().min(460.0);
-            let panel = Rect::from_min_max(pos2(c.right() - w, c.top() + 44.0), c.max);
-            let token = self.token.clone();
-            let action = egui::Area::new(egui::Id::unique("argus-search"))
-                .order(egui::Order::Foreground)
-                .fixed_pos(panel.min)
-                .show(ctx, |ui| {
-                    ui.set_min_size(panel.size());
-                    self.search.ui(ui, panel, token)
-                })
-                .inner;
-            if let Some(SearchAction::Replay { camera, t_ms }) = action {
-                let names = self.camera_names();
-                self.map = None;
-                self.search.open = false;
-                self.start_replay(ctx, &rs, t_ms - 3000.0);
-                self.set_focus(names.iter().position(|n| *n == camera));
+            if a.is_some() {
+                act = a;
             }
+        }
+        if signed_in && shell != Shell::Dock {
+            if Palette::hotkey(ctx) {
+                if self.palette.open {
+                    self.palette.open = false;
+                } else {
+                    self.palette.show();
+                }
+            }
+            let targets = self.targets();
+            if let Some(a) = self.palette.ui(ctx, &targets) {
+                act = Some(a);
+            }
+            let free = !self.palette.open
+                && !self.sheet
+                && ctx.memory(|m| m.focused().is_none())
+                && shell == Shell::Rail;
+            if free {
+                let keys = [
+                    egui::Key::Num1,
+                    egui::Key::Num2,
+                    egui::Key::Num3,
+                    egui::Key::Num4,
+                    egui::Key::Num5,
+                ];
+                for (k, p) in keys.into_iter().zip(Place::ALL) {
+                    if ctx.input(|i| i.key_pressed(k) && i.modifiers.is_none()) {
+                        act = Some(NavAction::Go(p));
+                    }
+                }
+            }
+        }
+        if let Some(a) = act {
+            self.nav_action(ctx, &rs, a);
         }
         // Keep the stats readout fresh even without new frames.
         ctx.request_repaint_after(std::time::Duration::from_millis(500));

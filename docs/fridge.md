@@ -8,8 +8,8 @@ camera pops up full screen for 90 seconds.
 
 ## Set it up
 
-1. On the computer (main token), click **TODAY** in the top bar, then
-   **Set up**.
+1. On the computer (main token), open **Family & calendar** under
+   Settings in the rail.
 2. Add the family under **People**. Each person gets a colour and a role
    (adult, child or guest).
 3. Under **Where the house is**, type your suburb and pick it. The forecast
@@ -53,7 +53,7 @@ reviews the app, a service account key keeps working.
    on the organisation. The family calendars can stay in Gmail or
    Workspace; work Outlook can subscribe to a Google calendar's *secret
    address in iCal format* (read-only).
-3. In Argus, **TODAY, Set up, Google Calendar**: paste the whole file and
+3. In Argus, **Family & calendar, Google Calendar**: paste the whole file and
    **Connect**. Argus checks it with Google and keeps it in
    `<storage>/calendar/google.json` (readable only by Argus's user).
 4. Share each calendar with the address Set up shows

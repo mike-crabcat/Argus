@@ -7,6 +7,7 @@ mod fridge;
 mod garage;
 mod garage_setup;
 mod lists;
+mod nav;
 mod phones;
 mod plan;
 mod plans;

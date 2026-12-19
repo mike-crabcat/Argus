@@ -10,7 +10,7 @@ use eframe::egui::{
     self, Align2, CornerRadius, Rect, Sense, Stroke, StrokeKind, TextureHandle, pos2, vec2,
 };
 
-use super::theme::{self, ALERT, BG, LINE, SURFACE, TEXT, TEXT_2, TEXT_3};
+use super::theme::{self, ALERT, BG, SURFACE, TEXT, TEXT_2, TEXT_3};
 use super::{fetch_image, send};
 
 thread_local! {
@@ -76,10 +76,10 @@ fn when(ms: i64) -> (String, String) {
 }
 
 impl Search {
-    /// Opens the panel with the cursor in its box.
-    pub fn show(&mut self) {
-        self.open = true;
-        self.focus = true;
+    /// Whether a search has run (or is running) yet.
+    pub fn ran(&self) -> bool {
+        let s = self.shared.borrow();
+        s.busy || !s.results.is_empty() || s.error.is_some()
     }
 
     pub fn rows() -> Vec<(i64, [f32; 4])> {
@@ -207,11 +207,10 @@ impl Search {
         }
         let ctx = ui.ctx().clone();
         self.check_agent(token.clone(), &ctx);
-        let w = area.width().min(460.0);
-        let panel = Rect::from_min_max(pos2(area.right() - w, area.top()), area.max);
+        // Activity's Events half fills `area`.
+        let panel = area;
         let p = ui.painter().clone();
         p.rect_filled(panel, CornerRadius::ZERO, BG);
-        p.vline(panel.left() + 0.5, panel.y_range(), Stroke::new(1.0, LINE));
         // Clicks inside the panel stay in it.
         let _ = ui.interact(panel, ui.scope_id().with("search-bg"), Sense::click());
         let mut action = None;
@@ -222,7 +221,7 @@ impl Search {
                 let edit = ui.add(
                     egui::TextEdit::singleline(&mut self.query)
                         .hint_text("Search events: parcel, van, back gate…")
-                        .desired_width(ui.available_width() - 64.0)
+                        .desired_width(ui.available_width())
                         .margin(vec2(12.0, 7.0)),
                 );
                 if std::mem::take(&mut self.focus) {
@@ -230,9 +229,6 @@ impl Search {
                 }
                 if edit.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                     self.run(token.clone(), &ctx);
-                }
-                if ui.button("Close").clicked() {
-                    self.open = false;
                 }
             });
             if self.shared.borrow().agent == Some(true) {

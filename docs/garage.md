@@ -15,7 +15,8 @@ garage camera:
 
 ## What it does
 
-The app never shows "toggle". The Garage pill in the top bar shows the
+The app never shows "toggle". **Garage door** in Settings (the rail on a
+computer, the initial on a phone, the dock on the fridge) shows the
 door's state (`closed`, `open 14m`, `opening`), and its panel has one
 button named by what it will do:
 
@@ -110,8 +111,8 @@ Phones see the settings but can't change them. There's no `[garage]` in
 argus.toml any more; an old one stops Argus with a message saying so.
 
 1. **Pair the switch and the door sensor** in the Zigbee panel and name
-   them. Once a switch and a contact sensor are paired, the top bar shows
-   **Garage · set up**.
+   them. Once a switch and a contact sensor are paired, Settings shows
+   **Garage door · set up**.
 2. **Devices.** Pick the switch and, for a multi-channel switch, the
    channel wired to the opener. Each channel shows its value now. Pick
    the door sensor; open the door at the wall to see its row change.
