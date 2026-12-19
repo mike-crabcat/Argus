@@ -48,6 +48,8 @@ struct Shared {
     cameras: Vec<String>,
     /// The saved areas, by camera.
     saved: BTreeMap<String, Area>,
+    /// Cameras Argus's own detection watches (None: not loaded yet).
+    detecting: Option<Vec<String>>,
     /// The camera being drawn on, and its area as drawn so far.
     camera: Option<String>,
     draft: Area,
@@ -83,6 +85,7 @@ impl Cars {
             "camera": s.camera,
             "draft": s.draft,
             "saved": s.saved,
+            "detecting": s.detecting,
             "error": s.error,
             "buttons": buttons(),
         })
@@ -109,13 +112,19 @@ impl Cars {
                     serde_json::from_str::<serde_json::Value>(&b)
                         .map_err(|e| e.to_string())
                         .and_then(|v| {
-                            serde_json::from_value::<BTreeMap<String, Area>>(v["areas"].clone())
-                                .map_err(|e| e.to_string())
+                            let a = serde_json::from_value::<BTreeMap<String, Area>>(
+                                v["areas"].clone(),
+                            )
+                            .map_err(|e| e.to_string())?;
+                            let d = serde_json::from_value::<Vec<String>>(v["detecting"].clone())
+                                .unwrap_or_default();
+                            Ok((a, d))
                         })
                 });
             let mut s = sh.borrow_mut();
             match r {
-                Ok(a) => {
+                Ok((a, d)) => {
+                    s.detecting = Some(d);
                     if let Some(cam) = &s.camera {
                         s.draft = a.get(cam).cloned().unwrap_or_default();
                     }
@@ -192,7 +201,9 @@ impl Cars {
                 Ok(_) => {
                     if points.is_empty() {
                         s.saved.remove(&camera);
-                        s.note = Some(format!("Cleared: every moving car on {camera} counts."));
+                        s.note = Some(format!(
+                            "Cleared: {camera} is back to the camera's own detection."
+                        ));
                     } else {
                         s.saved.insert(camera.clone(), points);
                         s.note = Some(format!(
@@ -269,14 +280,19 @@ impl Cars {
         });
         note(
             ui,
-            "Draw your driveway on each camera's picture. A car only counts \
+            "Draw your driveway on a camera's picture. A car only counts \
              when it drives into this area and stops there for a few seconds, so \
              cars passing on the street are ignored. People and animals count \
-             anywhere. Cameras with no area count every moving car.",
+             anywhere. Saving an area switches that camera to Argus's own \
+             detection straight away; clearing it switches back.",
             TEXT_2,
         );
-        let (cameras, camera, saved_here, loading, saving, error, msg, failed_pic) = {
+        let (cameras, camera, saved_here, loading, saving, error, msg, failed_pic, watched) = {
             let s = self.shared.borrow();
+            let watched = match (&s.detecting, &s.camera) {
+                (Some(d), Some(c)) => d.contains(c),
+                _ => true,
+            };
             (
                 s.cameras.clone(),
                 s.camera.clone(),
@@ -286,6 +302,7 @@ impl Cars {
                 s.error.clone(),
                 s.note.clone(),
                 s.picture_failed.clone(),
+                watched,
             )
         };
         // The camera picker: a pill per camera, a dot where an area is set.
@@ -384,9 +401,21 @@ impl Cars {
             (_, true) => "Save when the shaded area covers the driveway.",
             (_, false) => "This is the saved area.",
         };
-        note(ui, hint, TEXT_3);
+        if watched {
+            note(ui, hint, TEXT_3);
+        } else {
+            note(
+                ui,
+                "Argus's own detection isn't watching this camera (it needs the \
+                 detection model), so an area here can't be used yet.",
+                ALERT,
+            );
+        }
         ui.horizontal(|ui| {
-            let can_save = changed && (draft.is_empty() || draft.len() >= 3) && !saving;
+            let can_save = changed
+                && (draft.is_empty() || draft.len() >= 3)
+                && !saving
+                && (watched || draft.is_empty());
             let r = draw_pill(
                 ui,
                 if saving { "Saving…" } else { "Save" },

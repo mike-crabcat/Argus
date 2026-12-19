@@ -380,6 +380,10 @@ async fn run(cfg: Config) -> Result<()> {
             .filter(|c| live.get(&c.name, &d.stream).is_some())
             .map(|c| c.name.clone())
             .collect();
+        if d.model.is_some() {
+            // A car area drawn on one of these hands its events to Argus.
+            car_areas.set_detecting(cameras.iter().cloned());
+        }
         info!(cameras = cameras.len(), stream = %d.stream, fps = d.fps, "detection: decoding");
         let model = match &d.model {
             Some(path) => Some(argus_server::detect::ModelSpec {
@@ -682,6 +686,7 @@ async fn run(cfg: Config) -> Result<()> {
         if let Some(start) = still_starters.get(&cam.name).cloned() {
             t = t.on_start(move |id| start(id));
         }
+        t = t.with_car_areas(car_areas.clone());
         background.push(tokio::spawn(t.run(ev.poll)));
     }
 

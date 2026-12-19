@@ -90,10 +90,9 @@ summarize = true                     # let the agent summarise this camera's eve
 # detect = "shadow"                  # with [detect]: "shadow" stores Argus's tracks
                                      # to compare; "events" makes this camera's
                                      # events from them instead
-                                     # With "events", Settings > Driveway lets you
-                                     # draw where cars count: a car is then only an
-                                     # event once it pulls in there and stops, so
-                                     # cars passing on the street are ignored
+                                     # Settings > Driveway in the app draws where
+                                     # cars count; that also switches the camera to
+                                     # "events" (no restart, nothing to set here)
 
 # Optional: a model for agent features (importing a floor plan from a
 # sketch, "ask the agent to change the plan"). Any OpenAI-compatible

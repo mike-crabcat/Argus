@@ -423,11 +423,10 @@ impl Tracking {
         let Some(c) = self.cameras.get_mut(&f.camera) else {
             return;
         };
-        // Cars here wait to arrive in the car area before they're events.
-        let area = self
-            .areas
-            .get(&*f.camera)
-            .filter(|_| c.mode == Mode::Events);
+        // With a car area Argus makes this camera's events (in place of the
+        // camera's own), and cars wait to arrive in it before they count.
+        let area = self.areas.get(&*f.camera);
+        let mode = if area.is_some() { Mode::Events } else { c.mode };
         let watch = |t: &argus_detect::track::Track| area.filter(|_| t.label == "vehicle");
         // A track's box (and where it stands, if calibrated).
         let make = |t: &argus_detect::track::Track, at: &mut Option<argus_plan::Point>| {
@@ -461,7 +460,7 @@ impl Tracking {
                         start_ms: start,
                         outside: !in_area(a, &t, size),
                     });
-                    let event_id = match c.mode {
+                    let event_id = match mode {
                         Mode::Events if arriving.is_some() => None,
                         Mode::Events => index
                             .add_event(&f.camera, start, ms(t.last_us), "argus", t.label)
@@ -1135,7 +1134,7 @@ mod tests {
         // The driveway: the lower middle of the picture. The street runs
         // across at y = 240 px (0.36), above it.
         let drive = vec![[0.3, 0.6], [0.7, 0.6], [0.7, 1.0], [0.3, 1.0]];
-        for cam in ["pass", "arrive", "leave", "walk", "shadow"] {
+        for cam in ["pass", "arrive", "leave", "walk", "handover"] {
             areas.set(cam, drive.clone()).unwrap();
         }
         let index = Arc::new(Mutex::new(Index::open_in_memory().unwrap()));
@@ -1151,6 +1150,8 @@ mod tests {
             );
         }
         t.camera("shadow", Mode::Shadow, Duration::from_secs(5), None);
+        // In shadow mode (the camera's own events), until an area is drawn.
+        t.camera("handover", Mode::Shadow, Duration::from_secs(5), None);
         for i in 0..70 {
             // Along the street and out of view.
             let street = (i < 25).then_some((60.0 + 32.0 * i as f32, 240.0));
@@ -1164,6 +1165,7 @@ mod tests {
                 _ => (448.0, 600.0),
             };
             t.feed(&car("arrive", i, Some(arrive)));
+            t.feed(&car("handover", i, Some(arrive)));
             // Parked, then backs out and drives off along the street.
             let leave = match i {
                 0..20 => Some((448.0, 600.0)),
@@ -1201,6 +1203,8 @@ mod tests {
         assert_eq!(a.end_ms, t0 + 19 * 200, "to when it stopped");
         let started = started.lock().unwrap();
         assert!(started.contains(&ev), "stills were asked for");
+        // A shadow camera with an area makes its own events from then on.
+        assert!(track("handover").event_id.is_some());
         assert_eq!(started.len(), 3, "arrive, plain and walk: {started:?}");
     }
 }

@@ -115,6 +115,9 @@ pub struct ReolinkTriggers {
     event_ids: BTreeMap<&'static str, i64>,
     /// Called with each new event's id (to take stills).
     on_start: Option<Box<dyn Fn(i64) + Send>>,
+    /// While Argus's own detection makes this camera's events (a car area
+    /// is drawn on it), the camera's own are ignored.
+    car_areas: Option<Arc<crate::car_areas::CarAreas>>,
 }
 
 impl ReolinkTriggers {
@@ -133,7 +136,14 @@ impl ReolinkTriggers {
             index,
             event_ids: BTreeMap::new(),
             on_start: None,
+            car_areas: None,
         }
+    }
+
+    /// Steps aside while `areas` says Argus makes this camera's events.
+    pub fn with_car_areas(mut self, areas: Arc<crate::car_areas::CarAreas>) -> Self {
+        self.car_areas = Some(areas);
+        self
     }
 
     /// Runs `f` with the id of every event as it starts.
@@ -144,6 +154,17 @@ impl ReolinkTriggers {
 
     /// One poll at `now_ms`; returns the changes it made.
     pub async fn step(&mut self, now_ms: i64) -> Result<Vec<Change>> {
+        if self
+            .car_areas
+            .as_ref()
+            .is_some_and(|a| a.takes_over(&self.camera))
+        {
+            // Argus's detection has this camera: end what's open, and
+            // don't ask the camera.
+            let changes = self.detector.observe(now_ms, &[]);
+            self.apply(&changes)?;
+            return Ok(changes);
+        }
         let d = self.client.detections().await?;
         let active: Vec<_> = d
             .active()
@@ -344,5 +365,41 @@ mod tests {
             events(&index),
             [(3_000, 60_000, "reolink".into(), "person".into())]
         );
+    }
+
+    #[tokio::test]
+    async fn steps_aside_while_a_car_area_hands_the_camera_to_argus() {
+        let cam = Arc::new(FakeCam {
+            password: "pw".into(),
+            ..Default::default()
+        });
+        let base = serve(cam.clone()).await;
+        let client = reolink::Client::new(&base, "admin", "pw").unwrap();
+        let index = Arc::new(Mutex::new(Index::open_in_memory().unwrap()));
+        let dir = tempfile::tempdir().unwrap();
+        let areas = Arc::new(crate::car_areas::CarAreas::open(dir.path()).unwrap());
+        areas.set_detecting(["door".to_string()]);
+        let labels = ["person", "vehicle"].map(String::from).to_vec();
+        let mut t = ReolinkTriggers::new("door", client, HOLD, labels, index.clone())
+            .with_car_areas(areas.clone());
+        *cam.state.lock().unwrap() = (true, false, true, false);
+        t.step(1_000).await.unwrap();
+        assert_eq!(events(&index).len(), 1);
+        // The driveway is drawn: the open event ends after the hold and the
+        // camera's vehicles make no more.
+        areas
+            .set("door", vec![[0.0, 0.5], [1.0, 0.5], [1.0, 1.0]])
+            .unwrap();
+        t.step(2_000).await.unwrap();
+        t.step(7_000).await.unwrap();
+        t.step(20_000).await.unwrap();
+        assert_eq!(
+            events(&index),
+            [(1_000, 1_000, "reolink".into(), "vehicle".into())]
+        );
+        // Cleared: the camera's own events again.
+        areas.set("door", vec![]).unwrap();
+        t.step(30_000).await.unwrap();
+        assert_eq!(events(&index).len(), 2);
     }
 }
