@@ -1468,9 +1468,18 @@ impl eframe::App for App {
         {
             self.kind_checked = true;
             self.fridge_device = fridge;
+            // "Hi Argus": the fridge and computers listen for the wake word
+            // (if it's on in Set up); phones use the Talk button.
+            if fridge || self.phones.is_admin() {
+                super::voice::listen(self.token.as_deref());
+            }
             if fridge {
                 self.go(ctx, &rs, Place::Home);
             }
+        }
+        // A call started by the wake word shows on Today, wherever we were.
+        if self.kind_checked && self.place() != Place::Home && super::voice::now().active() {
+            self.go(ctx, &rs, Place::Home);
         }
         // Where to go first, once the cameras are in: a notification's
         // replay, or the place we were last time.

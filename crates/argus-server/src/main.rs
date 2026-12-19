@@ -528,6 +528,10 @@ async fn run(cfg: Config) -> Result<()> {
                 &cfg.storage.root,
                 argus_server::voice::API_URL,
             )?)),
+            wake: Some(Arc::new(argus_server::wake::Wake::open(
+                &cfg.storage.root,
+                argus_server::wake::RELEASES_URL,
+            )?)),
             public_url: h
                 .public_url
                 .as_deref()

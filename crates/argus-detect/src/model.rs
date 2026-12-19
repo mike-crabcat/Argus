@@ -140,7 +140,7 @@ pub fn postprocess(
     out
 }
 
-fn environment() -> Result<&'static ort::environment::Environment, ModelError> {
+pub(crate) fn environment() -> Result<&'static ort::environment::Environment, ModelError> {
     static ENV: OnceLock<ort::environment::Environment> = OnceLock::new();
     if let Some(e) = ENV.get() {
         return Ok(e);

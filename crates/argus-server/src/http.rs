@@ -47,6 +47,7 @@
 //! * `/api/lists/...`, `/api/reminders/...`: the family's lists and
 //!   reminders (see [`crate::lists`], [`crate::reminders`]).
 //! * `/api/voice/...`: talking to Argus (see [`crate::voice`]).
+//! * `/api/wake/...`: the "Hi Argus" wake word (see [`crate::wake`]).
 //! * `/api/calendar/...`: the family calendar, kept in Google (see
 //!   [`crate::calendar`]).
 //! * `/api/garage/...`: the garage door: state, open, close, stop (any
@@ -129,6 +130,8 @@ pub struct AppState {
     pub reminders: Option<Arc<crate::reminders::Reminders>>,
     /// Talking to Argus (OpenAI Realtime). None disables the voice routes.
     pub voice: Option<Arc<crate::voice::Voice>>,
+    /// The wake word. None disables its routes.
+    pub wake: Option<Arc<crate::wake::Wake>>,
 }
 
 /// Who made a request, set by the auth middleware.
@@ -348,6 +351,24 @@ pub fn router(state: AppState) -> Router {
             "/api/reminders/{id}",
             axum::routing::put(crate::reminders::http::edit).delete(crate::reminders::http::remove),
         )
+        .route("/api/wake", get(crate::wake::http::status))
+        .route(
+            "/api/wake/settings",
+            axum::routing::put(crate::wake::http::put_settings),
+        )
+        .route(
+            "/api/wake/models/{name}",
+            axum::routing::put(crate::wake::http::put_model)
+                .delete(crate::wake::http::delete_model)
+                .layer(axum::extract::DefaultBodyLimit::max(
+                    crate::wake::MAX_MODEL_BYTES + 1024,
+                )),
+        )
+        .route(
+            "/api/wake/models/{name}/fetch",
+            axum::routing::post(crate::wake::http::fetch_model),
+        )
+        .route("/api/wake/listen", get(crate::wake::http::listen))
         .route("/api/voice", get(crate::voice::http::status))
         .route(
             "/api/voice/settings",

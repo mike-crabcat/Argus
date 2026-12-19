@@ -312,6 +312,51 @@ pub(crate) async fn fetch_image(
 /// Opens the browser's file picker for an image; `on_file` gets the file.
 /// The input stays in the page (id `argus-file`) so scripts can fill it.
 pub(crate) fn pick_image(on_file: impl Fn(web_sys::File) + 'static) {
+    pick_file("image/png,image/jpeg", on_file);
+}
+
+/// Sends a file as the whole body of `method path`; the reply's text.
+pub(crate) async fn send_file(
+    method: &str,
+    path: &str,
+    file: &web_sys::File,
+    token: Option<&str>,
+) -> Result<String, String> {
+    let window = web_sys::window().unwrap();
+    let init = RequestInit::new();
+    init.set_method(method);
+    let headers = web_sys::Headers::new().map_err(|e| format!("{e:?}"))?;
+    if let Some(t) = token {
+        headers
+            .set("Authorization", &format!("Bearer {t}"))
+            .map_err(|e| format!("{e:?}"))?;
+    }
+    headers
+        .set("Content-Type", "application/octet-stream")
+        .map_err(|e| format!("{e:?}"))?;
+    init.set_headers(&headers);
+    init.set_body(file);
+    let resp: Response = JsFuture::from(window.fetch_with_str_and_init(path, &init))
+        .await
+        .map_err(|e| format!("{e:?}"))?
+        .dyn_into()
+        .map_err(|_| "not a Response".to_string())?;
+    let text = JsFuture::from(resp.text().map_err(|e| format!("{e:?}"))?)
+        .await
+        .map_err(|e| format!("{e:?}"))?
+        .as_string()
+        .unwrap_or_default();
+    if resp.ok() {
+        Ok(text)
+    } else if text.trim().is_empty() || text.len() > 300 {
+        Err(format!("HTTP {}", resp.status()))
+    } else {
+        Err(text.trim().to_owned())
+    }
+}
+
+/// Opens the browser's file picker for files matching `accept`.
+pub(crate) fn pick_file(accept: &str, on_file: impl Fn(web_sys::File) + 'static) {
     let document = web_sys::window().unwrap().document().unwrap();
     let input: web_sys::HtmlInputElement = match document.get_element_by_id("argus-file") {
         Some(el) => el.dyn_into().unwrap(),
@@ -323,12 +368,12 @@ pub(crate) fn pick_image(on_file: impl Fn(web_sys::File) + 'static) {
                 .unwrap();
             el.set_type("file");
             el.set_id("argus-file");
-            el.set_accept("image/png,image/jpeg");
             let _ = el.style().set_property("display", "none");
             let _ = document.body().unwrap().append_child(&el);
             el
         }
     };
+    input.set_accept(accept);
     let target = input.clone();
     let cb = wasm_bindgen::closure::Closure::<dyn FnMut()>::new(move || {
         if let Some(f) = target.files().and_then(|l| l.get(0)) {

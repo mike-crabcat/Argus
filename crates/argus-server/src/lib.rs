@@ -28,6 +28,7 @@ pub mod summaries;
 pub mod timearg;
 pub mod triggers;
 pub mod voice;
+pub mod wake;
 pub mod weather;
 pub mod zigbee;
 

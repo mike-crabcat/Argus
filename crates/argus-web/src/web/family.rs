@@ -47,6 +47,8 @@ struct Shared {
     cal: Option<CalStatus>,
     /// `/api/voice`: configured, model, voice, models, voices.
     voice: Option<Value>,
+    /// `/api/wake`: enabled, model, phrase, threshold, ready, models.
+    wake: Option<Value>,
     error: Option<String>,
     busy: bool,
 }
@@ -95,6 +97,7 @@ impl Family {
             let devices = get_text("/api/devices", token.as_deref()).await;
             let cal = get_text("/api/calendar", token.as_deref()).await;
             let voice = get_text("/api/voice", token.as_deref()).await;
+            let wake = get_text("/api/wake", token.as_deref()).await;
             let mut s = sh.borrow_mut();
             match home.and_then(|b| serde_json::from_str::<HomeInfo>(&b).map_err(|e| e.to_string()))
             {
@@ -110,6 +113,7 @@ impl Family {
                 .ok()
                 .and_then(|b| serde_json::from_str::<CalStatus>(&b).ok());
             s.voice = voice.ok().and_then(|b| serde_json::from_str(&b).ok());
+            s.wake = wake.ok().and_then(|b| serde_json::from_str(&b).ok());
             drop(s);
             ctx.request_repaint();
         });
@@ -183,7 +187,7 @@ impl Family {
         p.vline(panel.left() + 0.5, panel.y_range(), Stroke::new(1.0, LINE));
         let _ = ui.interact(panel, ui.scope_id().with("family-bg"), Sense::click());
         let inner = panel.shrink2(vec2(16.0, 12.0));
-        let (home, devices, places, cal, voice, error, busy) = {
+        let (home, devices, places, cal, voice, wake, error, busy) = {
             let s = self.shared.borrow();
             (
                 s.home.clone(),
@@ -191,6 +195,7 @@ impl Family {
                 s.places.clone(),
                 s.cal.clone(),
                 s.voice.clone(),
+                s.wake.clone(),
                 s.error.clone(),
                 s.busy,
             )
@@ -229,6 +234,9 @@ impl Family {
                     self.devices_ui(ui, &home, &devices, &token, &ctx);
                     self.calendar_ui(ui, &home, cal.as_ref(), &token, &ctx);
                     self.voice_ui(ui, voice.as_ref(), &token, &ctx);
+                    if voice.as_ref().is_some_and(|v| v["configured"] == true) {
+                        self.wake_ui(ui, wake.as_ref(), &token, &ctx);
+                    }
                     self.place_ui(ui, &home, &places, &token, &ctx);
                     self.night_ui(ui, &home, &token, &ctx);
                     self.doorbell_ui(ui, &home, &token, &ctx);
@@ -358,6 +366,190 @@ impl Family {
             self.save(
                 "PUT",
                 "/api/voice/settings".into(),
+                Some(c),
+                token.clone(),
+                ctx,
+            );
+        }
+    }
+
+    fn wake_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        wake: Option<&Value>,
+        token: &Option<String>,
+        ctx: &egui::Context,
+    ) {
+        section(ui, "Wake word");
+        let Some(w) = wake else {
+            note(ui, "Not available.", TEXT_3);
+            return;
+        };
+        note(
+            ui,
+            "Say the wake word instead of tapping Talk, on the fridge and on computers \
+             (phones keep the button). The microphone is heard only by Argus, on your \
+             network; nothing goes to OpenAI until the wake word starts a call. Say it \
+             while Argus is talking to cut in.",
+            TEXT_2,
+        );
+        let models: Vec<(String, String)> = w["models"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .map(|m| {
+                        (
+                            m["name"].as_str().unwrap_or_default().to_owned(),
+                            m["phrase"].as_str().unwrap_or_default().to_owned(),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let chosen = w["model"].as_str().map(str::to_owned);
+        let mut change: Option<Value> = None;
+        if models.is_empty() {
+            note(
+                ui,
+                "A \"Hi Argus\" model is trained once on a computer with a graphics card \
+                 (docs/fridge.md shows how, about 15 minutes) and uploaded here. Until then, \
+                 try a ready-made one.",
+                TEXT_2,
+            );
+        } else {
+            let on = w["enabled"] == true;
+            ui.horizontal(|ui| {
+                if pill(
+                    ui,
+                    if on { "On" } else { "Off" },
+                    "wake-toggle",
+                    if on { Kind::Primary } else { Kind::Plain },
+                    true,
+                )
+                .clicked()
+                {
+                    change = Some(json!({ "enabled": !on }));
+                }
+                ui.label(
+                    egui::RichText::new("Say")
+                        .font(theme::regular(13.0))
+                        .color(TEXT_2),
+                );
+                let shown = chosen
+                    .as_deref()
+                    .and_then(|c| models.iter().find(|m| m.0 == c))
+                    .map_or("Choose".to_string(), |m| m.1.clone());
+                egui::ComboBox::from_id_salt("wake-model")
+                    .selected_text(shown)
+                    .width(130.0)
+                    .show_ui(ui, |ui| {
+                        for (name, phrase) in &models {
+                            if ui
+                                .selectable_label(chosen.as_deref() == Some(name), phrase)
+                                .clicked()
+                            {
+                                change = Some(json!({ "model": name }));
+                            }
+                        }
+                    });
+            });
+            let t = w["threshold"].as_f64().unwrap_or(0.5);
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("Wakes")
+                        .font(theme::regular(13.0))
+                        .color(TEXT_2),
+                );
+                for (label, key, v) in [
+                    ("Easily", "wake-easy", 0.35),
+                    ("Normally", "wake-normal", 0.5),
+                    ("Only when sure", "wake-sure", 0.7),
+                ] {
+                    let here = (t - v).abs() < 0.01;
+                    if pill(
+                        ui,
+                        label,
+                        key,
+                        if here { Kind::Primary } else { Kind::Plain },
+                        true,
+                    )
+                    .clicked()
+                    {
+                        change = Some(json!({ "threshold": v }));
+                    }
+                }
+            });
+            note(
+                ui,
+                "If it wakes by itself (the TV, talking), choose Only when sure; if it \
+                 misses you, Easily.",
+                TEXT_3,
+            );
+        }
+        ui.horizontal(|ui| {
+            if pill(ui, "Upload a model…", "wake-upload", Kind::Plain, true).clicked() {
+                let (sh, token, ctx) = (self.shared.clone(), token.clone(), ctx.clone());
+                let me = Family {
+                    shared: self.shared.clone(),
+                    ..Family::default()
+                };
+                super::pick_file(".onnx", move |file| {
+                    let stem = file
+                        .name()
+                        .trim_end_matches(".onnx")
+                        .to_lowercase()
+                        .replace([' ', '-'], "_");
+                    let (sh, token, ctx) = (sh.clone(), token.clone(), ctx.clone());
+                    let me = Family {
+                        shared: me.shared.clone(),
+                        ..Family::default()
+                    };
+                    sh.borrow_mut().busy = true;
+                    wasm_bindgen_futures::spawn_local(async move {
+                        let path =
+                            format!("/api/wake/models/{}", js_sys::encode_uri_component(&stem));
+                        let r = super::send_file("PUT", &path, &file, token.as_deref()).await;
+                        {
+                            let mut s = sh.borrow_mut();
+                            s.busy = false;
+                            s.error = r.err();
+                        }
+                        me.reload(token, &ctx);
+                    });
+                });
+            }
+            for (name, label) in [
+                ("hey_jarvis", "Get “Hey Jarvis”"),
+                ("hey_livekit", "Get “Hey LiveKit”"),
+            ] {
+                if !models.iter().any(|m| m.0 == name)
+                    && pill(ui, label, &format!("wake-fetch-{name}"), Kind::Plain, true).clicked()
+                {
+                    self.save(
+                        "POST",
+                        format!("/api/wake/models/{name}/fetch"),
+                        None,
+                        token.clone(),
+                        ctx,
+                    );
+                }
+            }
+        });
+        if let Some(c) = &chosen
+            && pill(ui, "Remove this model", "wake-remove", Kind::Danger, true).clicked()
+        {
+            self.save(
+                "DELETE",
+                format!("/api/wake/models/{c}"),
+                None,
+                token.clone(),
+                ctx,
+            );
+        }
+        if let Some(c) = change {
+            self.save(
+                "PUT",
+                "/api/wake/settings".into(),
                 Some(c),
                 token.clone(),
                 ctx,
