@@ -29,6 +29,21 @@ pub struct Hit {
     pub notable: Option<bool>,
     #[serde(default)]
     pub stills: Vec<String>,
+    /// Who the person is, when Argus recognised a face.
+    #[serde(default)]
+    pub who: Option<crate::home::EventWho>,
+}
+
+impl Hit {
+    /// "person", or the name Argus recognised ("Sarah", "Sarah?").
+    pub fn label(&self) -> String {
+        let named = self.who.as_ref().and_then(|w| {
+            let sure = w.named()?.1;
+            let n = w.name.as_deref()?;
+            Some(if sure { n.to_owned() } else { format!("{n}?") })
+        });
+        named.unwrap_or_else(|| self.label.clone())
+    }
 }
 
 #[derive(Default)]
@@ -304,9 +319,9 @@ impl Search {
                         let (t, d) = when(h.start_ms);
                         // Today's events don't need the date.
                         let head = if d == when(js_sys::Date::now() as i64).1 {
-                            format!("{} · {t} · {}", h.camera, h.label)
+                            format!("{} · {t} · {}", h.camera, h.label())
                         } else {
-                            format!("{} · {d} {t} · {}", h.camera, h.label)
+                            format!("{} · {d} {t} · {}", h.camera, h.label())
                         };
                         p.text(
                             pos2(x, row.top() + 14.0),

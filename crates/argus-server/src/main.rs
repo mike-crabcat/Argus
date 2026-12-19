@@ -329,6 +329,28 @@ async fn run(cfg: Config) -> Result<()> {
             );
         }
     }
+    // Faces: the library, and a look at who it is when something happens
+    // at a face camera (on the detection GPU, or the CPU without one).
+    let face_device = match &cfg.detect {
+        Some(d) => d.device()?,
+        None => argus_detect::model::Device::Cpu,
+    };
+    let faces = argus_server::faces::Faces::open(&cfg.storage.root, face_device)?;
+    for (name, source) in &snapshots {
+        faces.add_source(name, source.clone());
+        let faces = faces.clone();
+        let name = name.clone();
+        let stills = still_starters.remove(&name);
+        still_starters.insert(
+            name.clone(),
+            Arc::new(move |id| {
+                if let Some(f) = &stills {
+                    f(id);
+                }
+                faces.on_event(&name, id);
+            }),
+        );
+    }
     let mut detect_events = std::collections::HashSet::new();
     let latest_finds = Arc::new(argus_server::detect::Latest::default());
     let mut detector = None;
@@ -481,6 +503,7 @@ async fn run(cfg: Config) -> Result<()> {
             cfg.cameras.iter().map(|c| c.name.clone()).collect(),
             argus_server::weather::Client::default(),
         )?);
+        faces.set_home(home.clone());
         let lists = Arc::new(argus_server::lists::Lists::open(
             &cfg.storage.root,
             chrono::Utc::now().timestamp_millis(),
@@ -510,6 +533,8 @@ async fn run(cfg: Config) -> Result<()> {
                     index: index.clone(),
                     notifier: Some(alerts.notifier.clone()),
                     stills: still_starters.clone(),
+                    faces: Some(faces.clone()),
+                    home: Some(home.clone()),
                 },
             ));
         }
@@ -548,6 +573,7 @@ async fn run(cfg: Config) -> Result<()> {
                 argus_server::voice::API_URL,
             )?)),
             doorbell: Some(doorbell),
+            faces: Some(faces.clone()),
             wake: Some(Arc::new(argus_server::wake::Wake::open(
                 &cfg.storage.root,
                 argus_server::wake::RELEASES_URL,

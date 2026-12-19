@@ -75,8 +75,25 @@ impl Default for Doorbell {
 pub struct Ring {
     pub index: Arc<Mutex<Index>>,
     pub notifier: Option<Arc<Notifier>>,
-    /// Takes stills for an event, per camera.
+    /// Takes stills for an event, per camera (and looks for faces).
     pub stills: HashMap<String, crate::detect::OnEvent>,
+    /// Who it is, if the doorbell camera looks for faces.
+    pub faces: Option<Arc<crate::faces::Faces>>,
+    /// Names for the people faces are matched to.
+    pub home: Option<Arc<crate::home::Home>>,
+}
+
+/// How long the doorbell's notification waits for a name.
+const NAME_WAIT: Duration = Duration::from_secs(4);
+
+/// The notification's title for a ring, given who Argus thinks it is.
+pub fn ring_title(name: Option<&str>, level: Option<crate::faces::Level>) -> String {
+    use crate::faces::Level;
+    match (name, level) {
+        (Some(n), Some(Level::Sure)) => format!("{n} is at the door"),
+        (Some(n), Some(Level::Probably)) => format!("Probably {n} at the door"),
+        _ => "Someone's at the door".into(),
+    }
 }
 
 impl Ring {
@@ -93,14 +110,29 @@ impl Ring {
         if let Some(f) = self.stills.get(camera) {
             f(id);
         }
-        if let Some(n) = &self.notifier {
-            let note = Notification {
-                title: "Someone's at the door".into(),
-                body: "The doorbell rang.".into(),
-                url: crate::alerts::replay_url(camera, now_ms - 2_000),
-                tag: "doorbell".into(),
-            };
-            n.send(&note, None).await;
+        if let Some(n) = self.notifier.clone() {
+            // Wait a moment for a name, without holding up the doorbell.
+            let faces = self.faces.clone();
+            let home = self.home.clone();
+            let url = crate::alerts::replay_url(camera, now_ms - 2_000);
+            tokio::spawn(async move {
+                let who = match &faces {
+                    Some(f) => f.wait(id, NAME_WAIT).await,
+                    None => None,
+                };
+                let name = who
+                    .as_ref()
+                    .and_then(|w| w.person.as_ref())
+                    .and_then(|p| home.as_ref()?.person(p))
+                    .map(|p| p.name);
+                let note = Notification {
+                    title: ring_title(name.as_deref(), who.map(|w| w.level)),
+                    body: "The doorbell rang.".into(),
+                    url,
+                    tag: "doorbell".into(),
+                };
+                n.send(&note, None).await;
+            });
         }
         Ok(id)
     }
@@ -235,6 +267,24 @@ mod tests {
         assert!(!e.observe(2_500, false));
         // Ten seconds on: a new ring.
         assert!(e.observe(10_600, true));
+    }
+
+    #[test]
+    fn ring_titles() {
+        use crate::faces::Level;
+        assert_eq!(
+            ring_title(Some("Sarah"), Some(Level::Sure)),
+            "Sarah is at the door"
+        );
+        assert_eq!(
+            ring_title(Some("Sarah"), Some(Level::Probably)),
+            "Probably Sarah at the door"
+        );
+        assert_eq!(
+            ring_title(None, Some(Level::Unknown)),
+            "Someone's at the door"
+        );
+        assert_eq!(ring_title(None, None), "Someone's at the door");
     }
 
     #[test]

@@ -20,6 +20,9 @@ use crate::{Device, DeviceList};
 
 pub const WIDTH: f32 = 460.0;
 
+/// The green of "has a face".
+const FACE_GREEN: Color32 = Color32::from_rgb(0x7F, 0xC8, 0xA9);
+
 thread_local! {
     static BUTTONS: RefCell<Vec<(String, [f32; 4])>> = const { RefCell::new(Vec::new()) };
 }
@@ -52,6 +55,8 @@ struct Shared {
     wake: Option<Value>,
     /// `/api/doorbell`: camera, supported, last_ring_ms, error.
     doorbell: Option<Value>,
+    /// `/api/faces`: on/off, cameras, models, who has a face.
+    faces: Option<Value>,
     error: Option<String>,
     busy: bool,
 }
@@ -97,6 +102,8 @@ pub struct Family {
     cal_id: String,
     /// The OpenAI API key, pasted.
     voice_key: String,
+    /// Someone's face to teach, for the app to start: (id, name, colour).
+    enrol: Option<(String, String, Color32)>,
 }
 
 fn rgb(c: [u8; 3]) -> Color32 {
@@ -117,6 +124,16 @@ impl Family {
         self.part
     }
 
+    /// A face enrolment asked for here, once.
+    pub fn take_enrol(&mut self) -> Option<(String, String, Color32)> {
+        self.enrol.take()
+    }
+
+    /// Reads everything again (after a face was taught).
+    pub fn refresh(&self, token: Option<String>, ctx: &egui::Context) {
+        self.reload(token, ctx);
+    }
+
     pub fn show(&mut self, token: Option<String>, ctx: &egui::Context, part: Part) {
         self.open = true;
         self.part = part;
@@ -133,6 +150,7 @@ impl Family {
             let voice = get_text("/api/voice", token.as_deref()).await;
             let wake = get_text("/api/wake", token.as_deref()).await;
             let bell = get_text("/api/doorbell", token.as_deref()).await;
+            let faces = get_text("/api/faces", token.as_deref()).await;
             let mut s = sh.borrow_mut();
             match home.and_then(|b| serde_json::from_str::<HomeInfo>(&b).map_err(|e| e.to_string()))
             {
@@ -150,6 +168,7 @@ impl Family {
             s.voice = voice.ok().and_then(|b| serde_json::from_str(&b).ok());
             s.wake = wake.ok().and_then(|b| serde_json::from_str(&b).ok());
             s.doorbell = bell.ok().and_then(|b| serde_json::from_str(&b).ok());
+            s.faces = faces.ok().and_then(|b| serde_json::from_str(&b).ok());
             drop(s);
             ctx.request_repaint();
         });
@@ -223,6 +242,7 @@ impl Family {
         p.vline(panel.left() + 0.5, panel.y_range(), Stroke::new(1.0, LINE));
         let _ = ui.interact(panel, ui.scope_id().with("family-bg"), Sense::click());
         let inner = panel.shrink2(vec2(16.0, 12.0));
+        let faces = self.shared.borrow().faces.clone();
         let (home, devices, places, cal, voice, wake, bell, error, busy) = {
             let s = self.shared.borrow();
             (
@@ -269,7 +289,8 @@ impl Family {
                     };
                     match self.part {
                         Part::Family => {
-                            self.people_ui(ui, &home, &token, &ctx);
+                            self.people_ui(ui, &home, faces.as_ref(), &token, &ctx);
+                            self.faces_ui(ui, &home, faces.as_ref(), &token, &ctx);
                             self.devices_ui(ui, &home, &devices, &token, &ctx);
                         }
                         Part::Calendar => self.calendar_ui(ui, &home, cal.as_ref(), &token, &ctx),
@@ -606,9 +627,11 @@ impl Family {
         &mut self,
         ui: &mut egui::Ui,
         home: &HomeInfo,
+        faces: Option<&Value>,
         token: &Option<String>,
         ctx: &egui::Context,
     ) {
+        let face_ready = faces.is_some_and(|f| f["ready"] == true);
         section(ui, "People");
         note(
             ui,
@@ -650,6 +673,19 @@ impl Family {
                             .font(theme::regular(12.5))
                             .color(TEXT_3),
                     );
+                    if let Some(f) = faces {
+                        let n = f["people"][&person.id]["samples"].as_u64().unwrap_or(0);
+                        let (text, c) = if n > 0 {
+                            ("● Face", FACE_GREEN)
+                        } else {
+                            ("No face", TEXT_3)
+                        };
+                        ui.label(
+                            egui::RichText::new(text)
+                                .font(theme::regular(12.5))
+                                .color(c),
+                        );
+                    }
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if editing {
@@ -736,6 +772,44 @@ impl Family {
                         }
                     }
                 });
+                if face_ready {
+                    let has = faces
+                        .and_then(|f| f["people"][&person.id]["samples"].as_u64())
+                        .unwrap_or(0)
+                        > 0;
+                    ui.horizontal(|ui| {
+                        let label = if has { "Redo face" } else { "Teach face" };
+                        if pill(
+                            ui,
+                            label,
+                            &format!("face-{}", person.name),
+                            Kind::Primary,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            self.enrol = Some((person.id.clone(), person.name.clone(), c));
+                        }
+                        if has
+                            && pill(
+                                ui,
+                                "Forget face",
+                                &format!("forget-face-{}", person.name),
+                                Kind::Danger,
+                                true,
+                            )
+                            .clicked()
+                        {
+                            self.save(
+                                "DELETE",
+                                format!("/api/faces/people/{}", person.id),
+                                None,
+                                token.clone(),
+                                ctx,
+                            );
+                        }
+                    });
+                }
                 ui.horizontal(|ui| {
                     if pill(
                         ui,
@@ -793,6 +867,153 @@ impl Family {
                 );
             }
         });
+    }
+
+    /// Reads `/api/faces` every few seconds while the models download.
+    fn follow_download(&self, token: Option<String>, ctx: &egui::Context) {
+        let (sh, ctx) = (self.shared.clone(), ctx.clone());
+        wasm_bindgen_futures::spawn_local(async move {
+            for _ in 0..400 {
+                super::sleep_ms(3_000).await;
+                let Ok(b) = get_text("/api/faces", token.as_deref()).await else {
+                    continue;
+                };
+                let v: Option<Value> = serde_json::from_str(&b).ok();
+                let busy = v
+                    .as_ref()
+                    .is_some_and(|v| v["fetching"].as_str() == Some("downloading"));
+                sh.borrow_mut().faces = v;
+                ctx.request_repaint();
+                if !busy {
+                    break;
+                }
+            }
+        });
+    }
+
+    /// Face recognition: on or off, which cameras, and the models.
+    fn faces_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        home: &HomeInfo,
+        faces: Option<&Value>,
+        token: &Option<String>,
+        ctx: &egui::Context,
+    ) {
+        section(ui, "Faces");
+        let Some(f) = faces else {
+            note(ui, "This Argus can't recognise faces.", TEXT_3);
+            return;
+        };
+        let have_models = f["models"]["detector"] == true && f["models"]["fingerprint"] == true;
+        let fetching = f["fetching"].as_str();
+        if !have_models {
+            note(
+                ui,
+                "Argus can learn the family's faces and say who's at the door. It needs two \
+                 models first (about 275 MB, from GitHub); they run on this computer's GPU and \
+                 nothing leaves the house.",
+                TEXT_2,
+            );
+            match fetching {
+                Some("downloading") => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(egui::RichText::new("Downloading").color(TEXT_2));
+                    });
+                }
+                other => {
+                    if let Some(e) = other {
+                        note(ui, e, ALERT);
+                    }
+                    if pill(ui, "Download models", "faces-fetch", Kind::Primary, true).clicked() {
+                        self.save(
+                            "POST",
+                            "/api/faces/models/fetch".into(),
+                            None,
+                            token.clone(),
+                            ctx,
+                        );
+                        self.follow_download(token.clone(), ctx);
+                    }
+                }
+            }
+            return;
+        }
+        if let Some(e) = f["error"].as_str() {
+            note(ui, &format!("The face models didn't load: {e}"), ALERT);
+        }
+        let on = f["enabled"] == true;
+        let watching: Vec<String> = f["watching"]
+            .as_array()
+            .map(|a| {
+                a.iter()
+                    .filter_map(|v| v.as_str().map(str::to_owned))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let line = if !on {
+            "Off. Argus doesn't look for faces.".to_string()
+        } else if watching.is_empty() {
+            "On, but no camera is chosen. Pick one below, or set the doorbell in House.".into()
+        } else {
+            format!(
+                "On. When someone shows up on the {} camera{}, Argus says who it is. \
+                 Teach each person their face with Edit above.",
+                watching.join(" or "),
+                if watching.len() > 1 { "s" } else { "" }
+            )
+        };
+        note(ui, &line, TEXT_2);
+        ui.horizontal(|ui| {
+            let label = if on { "Turn off" } else { "Turn on" };
+            if pill(ui, label, "faces-toggle", Kind::Plain, true).clicked() {
+                self.save(
+                    "PUT",
+                    "/api/faces/settings".into(),
+                    Some(json!({ "enabled": !on })),
+                    token.clone(),
+                    ctx,
+                );
+            }
+        });
+        if on {
+            let chosen: Vec<String> = f["cameras"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .filter_map(|v| v.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default();
+            note(ui, "Cameras that look for faces:", TEXT_3);
+            ui.horizontal_wrapped(|ui| {
+                for cam in &home.cameras {
+                    let is_on = watching.contains(cam);
+                    let kind = if is_on { Kind::Primary } else { Kind::Plain };
+                    if pill(ui, cam, &format!("faces-cam-{cam}"), kind, true).clicked() {
+                        // The first change turns "the doorbell" into a list.
+                        let mut next = if chosen.is_empty() {
+                            watching.clone()
+                        } else {
+                            chosen.clone()
+                        };
+                        if is_on {
+                            next.retain(|c| c != cam);
+                        } else {
+                            next.push(cam.clone());
+                        }
+                        self.save(
+                            "PUT",
+                            "/api/faces/settings".into(),
+                            Some(json!({ "cameras": next })),
+                            token.clone(),
+                            ctx,
+                        );
+                    }
+                }
+            });
+        }
     }
 
     fn calendar_ui(

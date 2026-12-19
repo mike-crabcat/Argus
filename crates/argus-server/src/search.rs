@@ -114,6 +114,7 @@ pub fn event_json(e: &EventRow, stills: &StillStore) -> Value {
         "notable": e.summary.as_ref().map(|s| s.notable),
         "confidence": e.summary.as_ref().map(|s| s.confidence),
         "stills": stills.list(e.id).into_iter().map(|n| StillStore::key(e.id, n)).collect::<Vec<_>>(),
+        "who": crate::faces::who_json(stills.root(), e.id),
     })
 }
 

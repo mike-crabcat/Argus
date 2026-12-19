@@ -243,6 +243,47 @@ pub struct DoorEvent {
     pub start_ms: i64,
     #[serde(default)]
     pub label: Option<String>,
+    /// Who Argus thinks it is, once it has looked.
+    #[serde(default)]
+    pub who: Option<EventWho>,
+}
+
+/// Who an event's person is (`who` in `/api/events`).
+#[derive(Clone, Debug, PartialEq, Eq, Deserialize)]
+pub struct EventWho {
+    pub person: Option<String>,
+    /// The person's name, when Argus knew it.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// "sure", "probably" or "unknown".
+    pub level: String,
+    #[serde(default)]
+    pub confirmed: bool,
+    /// Media key of the face, if one was seen.
+    #[serde(default)]
+    pub face: Option<String>,
+}
+
+impl EventWho {
+    /// The person, if Argus is at least fairly sure.
+    pub fn named(&self) -> Option<(&str, bool)> {
+        let p = self.person.as_deref()?;
+        match self.level.as_str() {
+            "sure" => Some((p, true)),
+            "probably" => Some((p, false)),
+            _ => None,
+        }
+    }
+}
+
+/// "Sarah is at the front door", "Probably Sarah at the front door" or
+/// "Someone's at the door", for a visitor Argus may know.
+pub fn visitor_title(name: Option<&str>, sure: bool) -> String {
+    match (name, sure) {
+        (Some(n), true) => format!("{n} is at the front door"),
+        (Some(n), false) => format!("Probably {n} at the front door"),
+        (None, _) => "Someone's at the door".into(),
+    }
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -369,6 +410,7 @@ mod tests {
             camera: "doorbell".into(),
             start_ms,
             label: Some(label.into()),
+            who: None,
         };
         let events = vec![
             ev(1, 0, "person"),
