@@ -2,6 +2,7 @@
 
 mod alerts;
 mod app;
+mod cars;
 mod face;
 mod family;
 mod fridge;

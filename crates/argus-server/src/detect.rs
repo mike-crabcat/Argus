@@ -290,7 +290,21 @@ struct Spell {
     flushed_us: i64,
     /// The smoothed floor position so far.
     at: Option<argus_plan::Point>,
+    /// A car on a camera with a car area: no event until it arrives.
+    arriving: Option<Arriving>,
 }
+
+/// A car being watched for pulling into the camera's car area.
+struct Arriving {
+    /// When its moving spell started (the event's start, if it arrives).
+    start_ms: i64,
+    /// It has been seen outside the area (so it came from elsewhere, not
+    /// a parked car moving off).
+    outside: bool,
+}
+
+/// How long a car must have stood still in the car area to have arrived.
+pub const SETTLE_US: i64 = 3_000_000;
 
 /// How much each new floor position counts against the path so far
 /// (exponential smoothing: foot points jitter a little picture to picture).
@@ -311,6 +325,10 @@ pub struct Tracking {
     /// Placed cameras by name, with their level, as of `plan_version`.
     placed: HashMap<String, (i64, argus_plan::CameraPlacement)>,
     plan_version: Option<u64>,
+    car_areas: Option<Arc<crate::car_areas::CarAreas>>,
+    /// Each camera's car area, as of `areas_version`.
+    areas: HashMap<String, crate::car_areas::Area>,
+    areas_version: Option<u64>,
 }
 
 fn ms(us: i64) -> i64 {
@@ -327,7 +345,28 @@ impl Tracking {
             plan,
             placed: HashMap::new(),
             plan_version: None,
+            car_areas: None,
+            areas: HashMap::new(),
+            areas_version: None,
         }
+    }
+
+    /// Cars on a camera with a car area only become events once they pull
+    /// into it and stop (see [`crate::car_areas`]).
+    pub fn with_car_areas(mut self, areas: Arc<crate::car_areas::CarAreas>) -> Self {
+        self.car_areas = Some(areas);
+        self
+    }
+
+    /// Re-reads the car areas when they have changed.
+    fn refresh_areas(&mut self) {
+        let Some(store) = &self.car_areas else { return };
+        let v = store.version();
+        if self.areas_version == Some(v) {
+            return;
+        }
+        self.areas_version = Some(v);
+        self.areas = store.all().into_iter().collect();
     }
 
     /// Re-reads camera placements when the plan has changed.
@@ -374,6 +413,7 @@ impl Tracking {
             return;
         }
         self.refresh_plan();
+        self.refresh_areas();
         let placed = self
             .placed
             .get(&*f.camera)
@@ -383,6 +423,12 @@ impl Tracking {
         let Some(c) = self.cameras.get_mut(&f.camera) else {
             return;
         };
+        // Cars here wait to arrive in the car area before they're events.
+        let area = self
+            .areas
+            .get(&*f.camera)
+            .filter(|_| c.mode == Mode::Events);
+        let watch = |t: &argus_detect::track::Track| area.filter(|_| t.label == "vehicle");
         // A track's box (and where it stands, if calibrated).
         let make = |t: &argus_detect::track::Track, at: &mut Option<argus_plan::Point>| {
             let mut b = tbox(t);
@@ -411,7 +457,12 @@ impl Tracking {
             let r = match ch {
                 Change::Moving(t) => {
                     let start = ms(t.moving_since_us.unwrap_or(t.last_us));
+                    let arriving = watch(&t).map(|a| Arriving {
+                        start_ms: start,
+                        outside: !in_area(a, &t, size),
+                    });
                     let event_id = match c.mode {
+                        Mode::Events if arriving.is_some() => None,
                         Mode::Events => index
                             .add_event(&f.camera, start, ms(t.last_us), "argus", t.label)
                             .ok(),
@@ -445,12 +496,26 @@ impl Tracking {
                                 boxes: vec![first],
                                 flushed_us: t.last_us,
                                 at,
+                                arriving,
                             },
                         );
                     })
                 }
                 Change::StillMoving(t) => match c.spells.get_mut(&t.id) {
                     Some(s) => {
+                        if let Some(a) = watch(&t) {
+                            let settled = t.moved_us.is_some_and(|m| f.wall_us - m >= SETTLE_US);
+                            arrive(
+                                &index,
+                                &f.camera,
+                                c.on_event.as_ref(),
+                                s,
+                                &t,
+                                a,
+                                size,
+                                settled,
+                            );
+                        }
                         let b = make(&t, &mut s.at);
                         s.boxes.push(b);
                         if t.last_us - s.flushed_us >= FLUSH_US {
@@ -464,6 +529,18 @@ impl Tracking {
                 },
                 Change::Stopped(t) => match c.spells.remove(&t.id) {
                     Some(mut s) => {
+                        if let Some(a) = watch(&t) {
+                            arrive(
+                                &index,
+                                &f.camera,
+                                c.on_event.as_ref(),
+                                &mut s,
+                                &t,
+                                a,
+                                size,
+                                true,
+                            );
+                        }
                         let end = ms(t.last_us);
                         s.boxes.retain(|b| b.t_ms <= end);
                         flush(&index, &mut s, &t, end)
@@ -476,6 +553,53 @@ impl Tracking {
                 warn!(camera = %f.camera, "storing a track: {e:#}");
             }
         }
+    }
+}
+
+/// Whether the bottom centre of `t`'s box (where a car meets the ground)
+/// is in `area`. `size` is the picture's, in pixels.
+fn in_area(area: &[[f32; 2]], t: &argus_detect::track::Track, size: (f64, f64)) -> bool {
+    let b = t.bbox;
+    let p = [((b[0] + b[2]) / 2.0) / size.0 as f32, b[3] / size.1 as f32];
+    crate::car_areas::contains(area, p)
+}
+
+/// A car being watched (`s.arriving`) becomes an event once it is in the
+/// car area, `settled` there, having come from outside it.
+#[allow(clippy::too_many_arguments)]
+fn arrive(
+    index: &Index,
+    camera: &str,
+    on_event: Option<&OnEvent>,
+    s: &mut Spell,
+    t: &argus_detect::track::Track,
+    area: &[[f32; 2]],
+    size: (f64, f64),
+    settled: bool,
+) {
+    let Some(a) = &mut s.arriving else { return };
+    let inside = in_area(area, t, size);
+    if !inside {
+        a.outside = true;
+        return;
+    }
+    if !(settled && a.outside) {
+        return;
+    }
+    let start = a.start_ms;
+    s.arriving = None;
+    let r = index
+        .add_event(camera, start, ms(t.last_us), "argus", t.label)
+        .and_then(|id| index.set_track_event(s.track_id, id).map(|_| id));
+    match r {
+        Ok(id) => {
+            s.event_id = Some(id);
+            info!(camera, "event started (car pulled in)");
+            if let Some(cb) = on_event {
+                cb(id);
+            }
+        }
+        Err(e) => warn!(camera, "storing a car's event: {e:#}"),
     }
 }
 
@@ -982,6 +1106,102 @@ mod tests {
             Some([last.bbox[0] + 25.0, 318.0]),
             "foot points kept"
         );
+    }
+
+    /// A 120x80 car whose box's bottom centre is at (`x`, `y`), or none.
+    fn car(camera: &str, i: i64, at: Option<(f32, f32)>) -> Found {
+        Found {
+            camera: camera.into(),
+            wall_us: 1_800_000_000_000_000 + i * 200_000,
+            width: 896,
+            height: 672,
+            detections: at
+                .map(|(x, y)| Detection {
+                    label: "vehicle",
+                    class: "car",
+                    score: 0.9,
+                    bbox: [x - 60.0, y - 80.0, x + 60.0, y],
+                    foot: None,
+                })
+                .into_iter()
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn cars_count_only_when_they_pull_into_the_car_area() {
+        let dir = tempfile::tempdir().unwrap();
+        let areas = Arc::new(crate::car_areas::CarAreas::open(dir.path()).unwrap());
+        // The driveway: the lower middle of the picture. The street runs
+        // across at y = 240 px (0.36), above it.
+        let drive = vec![[0.3, 0.6], [0.7, 0.6], [0.7, 1.0], [0.3, 1.0]];
+        for cam in ["pass", "arrive", "leave", "walk", "shadow"] {
+            areas.set(cam, drive.clone()).unwrap();
+        }
+        let index = Arc::new(Mutex::new(Index::open_in_memory().unwrap()));
+        let started = Arc::new(Mutex::new(Vec::new()));
+        let mut t = Tracking::new(index.clone(), None).with_car_areas(areas);
+        for cam in ["pass", "arrive", "leave", "walk", "plain"] {
+            let s2 = started.clone();
+            t.camera(
+                cam,
+                Mode::Events,
+                Duration::from_secs(5),
+                Some(Arc::new(move |id| s2.lock().unwrap().push(id))),
+            );
+        }
+        t.camera("shadow", Mode::Shadow, Duration::from_secs(5), None);
+        for i in 0..70 {
+            // Along the street and out of view.
+            let street = (i < 25).then_some((60.0 + 32.0 * i as f32, 240.0));
+            t.feed(&car("pass", i, street));
+            t.feed(&car("plain", i, street));
+            t.feed(&car("shadow", i, street));
+            // Along the street, down the driveway, then parked.
+            let arrive = match i {
+                0..10 => (140.0 + 32.0 * i as f32, 240.0),
+                10..20 => (448.0, 240.0 + 36.0 * (i - 9) as f32),
+                _ => (448.0, 600.0),
+            };
+            t.feed(&car("arrive", i, Some(arrive)));
+            // Parked, then backs out and drives off along the street.
+            let leave = match i {
+                0..20 => Some((448.0, 600.0)),
+                20..30 => Some((448.0, 600.0 - 36.0 * (i - 19) as f32)),
+                30..45 => Some((448.0 + 32.0 * (i - 29) as f32, 240.0)),
+                _ => None,
+            };
+            t.feed(&car("leave", i, leave));
+            t.feed(&walker("walk", i, i < 20));
+        }
+        let i = index.lock().unwrap();
+        let tracks = i.tracks(None, 0, i64::MAX).unwrap();
+        let track = |cam: &str| tracks.iter().find(|t| t.camera == cam).unwrap();
+        let t0 = 1_800_000_000_000i64;
+        // Passing and leaving cars are tracked, but aren't events.
+        for cam in ["pass", "leave"] {
+            assert!(track(cam).event_id.is_none(), "{cam}");
+            assert!(i.events(cam, 0, i64::MAX).unwrap().is_empty(), "{cam}");
+        }
+        // Without an area every moving car still counts.
+        assert!(track("plain").event_id.is_some());
+        assert!(track("shadow").event_id.is_none());
+        // People don't wait for the car area.
+        assert!(track("walk").event_id.is_some());
+        // The arriving car: one event once it has stood 3 s in the
+        // driveway, from when it started moving to when it stopped.
+        let a = track("arrive");
+        let ev = a.event_id.expect("the arriving car is an event");
+        let events = i.events("arrive", 0, i64::MAX).unwrap();
+        assert_eq!(
+            events,
+            [(a.start_ms, a.end_ms, "argus".into(), "vehicle".into())]
+        );
+        assert_eq!(a.start_ms, t0 + 400, "from when it started moving");
+        assert_eq!(a.end_ms, t0 + 19 * 200, "to when it stopped");
+        let started = started.lock().unwrap();
+        assert!(started.contains(&ev), "stills were asked for");
+        assert_eq!(started.len(), 3, "arrive, plain and walk: {started:?}");
     }
 }
 

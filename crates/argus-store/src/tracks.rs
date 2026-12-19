@@ -106,6 +106,16 @@ impl Index {
         Ok(self.conn.last_insert_rowid())
     }
 
+    /// Links a track to the event made from it after it started (a car
+    /// that only counts once it has stopped in the driveway).
+    pub fn set_track_event(&self, id: i64, event_id: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE track SET event_id = ?2 WHERE id = ?1",
+            params![id, event_id],
+        )?;
+        Ok(())
+    }
+
     /// Moves a track's end and adds its boxes since the last call.
     pub fn extend_track(
         &self,

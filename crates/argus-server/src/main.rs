@@ -282,6 +282,8 @@ async fn run(cfg: Config) -> Result<()> {
     let plan_store = Some(Arc::new(argus_server::plan::PlanStore::open(
         &cfg.storage.root,
     )?));
+    // Where cars count (the driveway), drawn in the app per camera.
+    let car_areas = Arc::new(argus_server::car_areas::CarAreas::open(&cfg.storage.root)?);
     // Stills when an event starts, from the camera's Snap API on a session
     // of its own: for the camera's events and for Argus's.
     let mut still_starters: std::collections::HashMap<String, argus_server::detect::OnEvent> =
@@ -355,7 +357,8 @@ async fn run(cfg: Config) -> Result<()> {
     let latest_finds = Arc::new(argus_server::detect::Latest::default());
     let mut detector = None;
     if let Some(d) = &cfg.detect {
-        let mut tracking = argus_server::detect::Tracking::new(index.clone(), plan_store.clone());
+        let mut tracking = argus_server::detect::Tracking::new(index.clone(), plan_store.clone())
+            .with_car_areas(car_areas.clone());
         for c in &cfg.cameras {
             if d.cameras.is_empty() || d.cameras.contains(&c.name) {
                 let mode = c.detect_mode()?;
@@ -574,6 +577,7 @@ async fn run(cfg: Config) -> Result<()> {
             )?)),
             doorbell: Some(doorbell),
             faces: Some(faces.clone()),
+            car_areas: Some(car_areas.clone()),
             wake: Some(Arc::new(argus_server::wake::Wake::open(
                 &cfg.storage.root,
                 argus_server::wake::RELEASES_URL,
