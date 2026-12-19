@@ -25,7 +25,7 @@ use super::voice;
 use super::{UNAUTHORIZED, get_text, now_ms, sleep_ms};
 use crate::calendar::{CalStatus, Event, EventList as CalEvents, clock12};
 use crate::home::{
-    EventList, HomeInfo, Sky, Weather, colour_rgb, condition, deg, greeting, long_date,
+    EventList, HomeInfo, Sky, Weather, colour_rgb, condition, deg, greeting, is_visitor, long_date,
     new_visitor, rain_line, short_hour,
 };
 use crate::lists::{ListsInfo, Reminder, RemindersInfo, for_today};
@@ -271,7 +271,8 @@ impl Fridge {
                 }
             });
         }
-        // The doorbell: a person there pops up.
+        // The doorbell: a person there, or the button pressed, pops up
+        // (a press also chimes).
         {
             let (sh, ctx) = (self.shared.clone(), ctx.clone());
             wasm_bindgen_futures::spawn_local(async move {
@@ -293,10 +294,7 @@ impl Fridge {
                             let list: EventList = serde_json::from_str(&b).unwrap_or_default();
                             let now = wall_ms() as i64;
                             let mut s = sh.borrow_mut();
-                            let people = list
-                                .events
-                                .iter()
-                                .filter(|e| e.label.as_deref() == Some("person"));
+                            let people = list.events.iter().filter(|e| is_visitor(e));
                             if let Some(last) = people.clone().max_by_key(|e| e.start_ms) {
                                 s.last_visitor_ms = Some(last.start_ms);
                             }
@@ -307,6 +305,9 @@ impl Fridge {
                             } else if let Some(v) = new_visitor(&list.events, s.seen, now) {
                                 s.visitor = Some((v.camera.clone(), now_ms()));
                                 s.seen = Some(v.id);
+                                if v.label.as_deref() == Some("ring") {
+                                    voice::ding();
+                                }
                             }
                             first = false;
                             drop(s);

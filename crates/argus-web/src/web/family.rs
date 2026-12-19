@@ -50,6 +50,8 @@ struct Shared {
     voice: Option<Value>,
     /// `/api/wake`: enabled, model, phrase, threshold, ready, models.
     wake: Option<Value>,
+    /// `/api/doorbell`: camera, supported, last_ring_ms, error.
+    doorbell: Option<Value>,
     error: Option<String>,
     busy: bool,
 }
@@ -130,6 +132,7 @@ impl Family {
             let cal = get_text("/api/calendar", token.as_deref()).await;
             let voice = get_text("/api/voice", token.as_deref()).await;
             let wake = get_text("/api/wake", token.as_deref()).await;
+            let bell = get_text("/api/doorbell", token.as_deref()).await;
             let mut s = sh.borrow_mut();
             match home.and_then(|b| serde_json::from_str::<HomeInfo>(&b).map_err(|e| e.to_string()))
             {
@@ -146,6 +149,7 @@ impl Family {
                 .and_then(|b| serde_json::from_str::<CalStatus>(&b).ok());
             s.voice = voice.ok().and_then(|b| serde_json::from_str(&b).ok());
             s.wake = wake.ok().and_then(|b| serde_json::from_str(&b).ok());
+            s.doorbell = bell.ok().and_then(|b| serde_json::from_str(&b).ok());
             drop(s);
             ctx.request_repaint();
         });
@@ -219,7 +223,7 @@ impl Family {
         p.vline(panel.left() + 0.5, panel.y_range(), Stroke::new(1.0, LINE));
         let _ = ui.interact(panel, ui.scope_id().with("family-bg"), Sense::click());
         let inner = panel.shrink2(vec2(16.0, 12.0));
-        let (home, devices, places, cal, voice, wake, error, busy) = {
+        let (home, devices, places, cal, voice, wake, bell, error, busy) = {
             let s = self.shared.borrow();
             (
                 s.home.clone(),
@@ -228,6 +232,7 @@ impl Family {
                 s.cal.clone(),
                 s.voice.clone(),
                 s.wake.clone(),
+                s.doorbell.clone(),
                 s.error.clone(),
                 s.busy,
             )
@@ -277,7 +282,7 @@ impl Family {
                         Part::House => {
                             self.place_ui(ui, &home, &places, &token, &ctx);
                             self.night_ui(ui, &home, &token, &ctx);
-                            self.doorbell_ui(ui, &home, &token, &ctx);
+                            self.doorbell_ui(ui, &home, bell.as_ref(), &token, &ctx);
                         }
                     }
                 });
@@ -1188,15 +1193,23 @@ impl Family {
         &mut self,
         ui: &mut egui::Ui,
         home: &HomeInfo,
+        bell: Option<&Value>,
         token: &Option<String>,
         ctx: &egui::Context,
     ) {
         section(ui, "Doorbell");
         note(
             ui,
-            "When this camera sees someone, the fridge shows them full screen.",
+            "When someone presses the doorbell, or this camera sees someone, the fridge \
+             chimes (on a press) and shows them full screen, and phones get a push.",
             TEXT_2,
         );
+        if home.settings.doorbell.is_some()
+            && let Some(b) = bell
+        {
+            let (line, colour) = bell_line(b, js_sys::Date::now() as i64);
+            note(ui, &line, colour);
+        }
         ui.horizontal_wrapped(|ui| {
             let none = home.settings.doorbell.is_none();
             if pill(
@@ -1240,6 +1253,36 @@ impl Family {
             }
         });
         ui.add_space(16.0);
+    }
+}
+
+/// What Argus knows about the doorbell button, for Set up.
+fn bell_line(b: &Value, now_ms: i64) -> (String, Color32) {
+    if let Some(e) = b["error"].as_str() {
+        return (format!("Can't reach the doorbell: {e}"), ALERT);
+    }
+    match b["supported"].as_bool() {
+        None => ("Checking the doorbell button…".into(), TEXT_3),
+        Some(false) => (
+            "This camera doesn't report button presses, so only people it sees pop up.".into(),
+            TEXT_3,
+        ),
+        Some(true) => {
+            let when = b["last_ring_ms"].as_i64().map(|t| {
+                let min = (now_ms - t).max(0) / 60_000;
+                match min {
+                    0 => "just now".to_string(),
+                    1..=59 => format!("{min} min ago"),
+                    _ if min < 48 * 60 => format!("{} h ago", min / 60),
+                    _ => format!("{} days ago", min / 1440),
+                }
+            });
+            let line = match when {
+                Some(w) => format!("Listening for the button. Last rang {w}."),
+                None => "Listening for the button. No rings yet.".into(),
+            };
+            (line, TEXT_3)
+        }
     }
 }
 

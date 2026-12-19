@@ -3,8 +3,9 @@
 Argus has a Today screen meant for an always-on tablet in the kitchen: a big
 clock, the weather, the family and today's plans from Google Calendar, and
 the house (garage door, room temperatures, the front door). At night it goes dark to a dim clock; a
-touch wakes it for a minute. When the doorbell camera sees someone, their
-camera pops up full screen for 90 seconds.
+touch wakes it for a minute. When someone presses the doorbell, or the
+doorbell camera sees someone, their camera pops up full screen for 90
+seconds (a press also chimes).
 
 ## Set it up
 
@@ -154,6 +155,23 @@ Browsers keep audio paused until the page is touched once after loading,
 so touch the fridge screen once after it starts (Fully Kiosk can also be
 set to allow autoplay).
 
+## Doorbell
+
+Argus reads a Reolink doorbell's button straight from the camera: it asks
+the camera's HTTP API (`GetEvents`, the `visitor` state) twice a second,
+with the same login Argus already uses for it. No Home Assistant, cloud or
+app is involved. A press:
+
+- records a **ring** event on the doorbell camera (it shows on the
+  timeline and in Events),
+- saves stills of the moment,
+- chimes on the fridge and pops the doorbell up full screen,
+- sends every phone a "Someone's at the door" push that opens the replay.
+
+Presses within 10 seconds count as one ring. **Settings > House >
+Doorbell** says whether the camera reports presses; older firmware that
+doesn't still gets the "someone's there" pop-up from detection.
+
 ## Tablet
 
 A Samsung Galaxy Tab A11+ (or any Android tablet) running
@@ -183,6 +201,9 @@ Wake word: `GET /api/wake`, `PUT /api/wake/settings`,
 `PUT|DELETE /api/wake/models/{name}`, `POST /api/wake/models/{name}/fetch`
 (main token for changes) and `GET /api/wake/listen` (WebSocket: 16 kHz
 s16le audio in, `{"wake": …}` out). See `crates/argus-server/src/wake.rs`.
+
+Doorbell: `GET /api/doorbell` (camera, whether presses are supported, the
+last ring, any error). See `crates/argus-server/src/doorbell.rs`.
 
 The calendar: `GET /api/calendar`, `PUT|DELETE /api/calendar/key`,
 `POST /api/calendar/calendars`, `PUT|DELETE /api/calendar/calendars/{id}`,

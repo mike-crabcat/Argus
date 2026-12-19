@@ -103,6 +103,7 @@ async fn server() -> Server {
         lists: None,
         reminders: None,
         voice: None,
+        doorbell: None,
         wake: Some(Arc::new(Wake::open(dir.path(), &releases().await).unwrap())),
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

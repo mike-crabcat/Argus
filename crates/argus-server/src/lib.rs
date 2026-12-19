@@ -6,6 +6,7 @@ pub mod calendar;
 pub mod config;
 pub mod detect;
 pub mod devices;
+pub mod doorbell;
 pub mod garage;
 pub mod home;
 pub mod http;

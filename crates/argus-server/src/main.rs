@@ -494,6 +494,25 @@ async fn run(cfg: Config) -> Result<()> {
             Some(devices.clone()),
             Some(home.clone()),
         ));
+        // Doorbell presses, straight from the doorbell camera.
+        let doorbell = Arc::new(argus_server::doorbell::Doorbell::default());
+        {
+            let mut apis = std::collections::HashMap::new();
+            for cam in &cfg.cameras {
+                if let Some(ev) = cam.reolink_events()? {
+                    apis.insert(cam.name.clone(), (ev.base, ev.user, ev.password));
+                }
+            }
+            background.push(doorbell.clone().spawn(
+                home.clone(),
+                apis,
+                argus_server::doorbell::Ring {
+                    index: index.clone(),
+                    notifier: Some(alerts.notifier.clone()),
+                    stills: still_starters.clone(),
+                },
+            ));
+        }
         let state = http::AppState {
             live: live.clone(),
             token: h.token.as_deref().map(Arc::from),
@@ -528,6 +547,7 @@ async fn run(cfg: Config) -> Result<()> {
                 &cfg.storage.root,
                 argus_server::voice::API_URL,
             )?)),
+            doorbell: Some(doorbell),
             wake: Some(Arc::new(argus_server::wake::Wake::open(
                 &cfg.storage.root,
                 argus_server::wake::RELEASES_URL,

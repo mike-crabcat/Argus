@@ -48,6 +48,7 @@
 //!   reminders (see [`crate::lists`], [`crate::reminders`]).
 //! * `/api/voice/...`: talking to Argus (see [`crate::voice`]).
 //! * `/api/wake/...`: the "Hi Argus" wake word (see [`crate::wake`]).
+//! * `GET /api/doorbell`: doorbell presses (see [`crate::doorbell`]).
 //! * `/api/calendar/...`: the family calendar, kept in Google (see
 //!   [`crate::calendar`]).
 //! * `/api/garage/...`: the garage door: state, open, close, stop (any
@@ -130,6 +131,8 @@ pub struct AppState {
     pub reminders: Option<Arc<crate::reminders::Reminders>>,
     /// Talking to Argus (OpenAI Realtime). None disables the voice routes.
     pub voice: Option<Arc<crate::voice::Voice>>,
+    /// Doorbell presses. None disables `/api/doorbell`.
+    pub doorbell: Option<Arc<crate::doorbell::Doorbell>>,
     /// The wake word. None disables its routes.
     pub wake: Option<Arc<crate::wake::Wake>>,
 }
@@ -351,6 +354,7 @@ pub fn router(state: AppState) -> Router {
             "/api/reminders/{id}",
             axum::routing::put(crate::reminders::http::edit).delete(crate::reminders::http::remove),
         )
+        .route("/api/doorbell", get(crate::doorbell::http::status))
         .route("/api/wake", get(crate::wake::http::status))
         .route(
             "/api/wake/settings",

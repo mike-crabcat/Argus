@@ -43,6 +43,7 @@ async fn zigbee_api() {
         lists: None,
         reminders: None,
         voice: None,
+        doorbell: None,
         wake: None,
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

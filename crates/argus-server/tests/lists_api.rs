@@ -73,6 +73,7 @@ async fn server() -> Server {
             Reminders::open(dir.path(), chrono_tz::Australia::Perth).unwrap(),
         )),
         voice: None,
+        doorbell: None,
         wake: None,
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

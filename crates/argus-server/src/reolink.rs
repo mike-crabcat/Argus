@@ -105,6 +105,34 @@ impl Client {
         parse_detections(&reply)
     }
 
+    /// Whether the doorbell button is pressed now (GetEvents' `visitor`).
+    /// `None` when this camera doesn't report it (not a doorbell, or
+    /// firmware without GetEvents). Logs in (again) as needed.
+    pub async fn visitor(&mut self) -> Result<Option<bool>> {
+        let body = json!([{"cmd": "GetEvents", "action": 0, "param": {"channel": 0}}]);
+        let mut reply = self.visitor_once(&body).await;
+        if matches!(&reply, Err(e) if is_login_first(e)) {
+            self.token = None;
+            reply = self.visitor_once(&body).await;
+        }
+        let reply = match reply {
+            Ok(r) => r,
+            // The camera answered, but not GetEvents: it doesn't have it.
+            Err(e)
+                if e.downcast_ref::<ApiError>()
+                    .is_some_and(|a| a.cmd == "GetEvents") =>
+            {
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
+        };
+        Ok(parse_visitor(&reply))
+    }
+
+    async fn visitor_once(&mut self, body: &Value) -> Result<Vec<Value>> {
+        self.call_authed("GetEvents", body).await
+    }
+
     /// A JPEG of what the camera sees now, at its main stream's resolution
     /// (Reolink's Snap). Logs in (again) as needed.
     pub async fn snap(&mut self) -> Result<Vec<u8>> {
@@ -246,6 +274,12 @@ fn check(reply: &Value) -> Result<()> {
 fn is_login_first(e: &anyhow::Error) -> bool {
     e.downcast_ref::<ApiError>()
         .is_some_and(|a| a.code == RSP_LOGIN_FIRST)
+}
+
+/// `Some(pressed)` from a GetEvents reply that has a supported visitor.
+pub fn parse_visitor(reply: &[Value]) -> Option<bool> {
+    let v = &reply.iter().find(|r| r["cmd"] == "GetEvents")?["value"]["visitor"];
+    (v["support"].as_i64() == Some(1)).then(|| v["alarm_state"].as_i64().unwrap_or(0) != 0)
 }
 
 fn parse_detections(reply: &[Value]) -> Result<Detections> {

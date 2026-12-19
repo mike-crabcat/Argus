@@ -72,6 +72,11 @@ fn call(method: &str, arg: Option<&str>) {
     }
 }
 
+/// Plays the doorbell's ding-dong.
+pub fn ding() {
+    call("ding", None);
+}
+
 /// Listens for the wake word (if it's on in Settings > Voice), from now on.
 pub fn listen(token: Option<&str>) {
     call("listen", Some(token.unwrap_or_default()));
