@@ -25,7 +25,7 @@ pub struct Now {
 impl Now {
     /// A call is on (or just failed and wants reading).
     pub fn active(&self) -> bool {
-        !matches!(self.state.as_str(), "" | "idle")
+        !matches!(self.state.as_str(), "" | "idle" | "warming" | "warm")
     }
 }
 
@@ -72,9 +72,44 @@ fn call(method: &str, arg: Option<&str>) {
     }
 }
 
+/// Listens for the wake word (if it's on in Settings > Voice), from now on.
+pub fn listen(token: Option<&str>) {
+    call("listen", Some(token.unwrap_or_default()));
+}
+
+/// The wake word's state ("off", "starting", "listening", "error") and
+/// phrase ("Hi Argus").
+pub fn wake() -> (String, String) {
+    let Some(v) = voice_js() else {
+        return ("off".into(), String::new());
+    };
+    let w = field(&v, "wake");
+    (
+        field(&w, "state").as_string().unwrap_or_default(),
+        field(&w, "phrase").as_string().unwrap_or_default(),
+    )
+}
+
+/// Connects in the background (mic off) so a tap is answered at once.
+/// Does nothing unless the microphone is already allowed.
+/// With `keep` (the fridge) the call stays open, renewed every ten minutes:
+/// an open call with the mic off costs nothing.
+pub fn warm(token: Option<&str>, keep: bool) {
+    let Some(v) = voice_js() else { return };
+    if let Ok(f) = field(&v, "warm").dyn_into::<js_sys::Function>() {
+        let _ = f.call2(&v, &token.unwrap_or_default().into(), &keep.into());
+    }
+}
+
 /// Starts a call as this device (asks for the microphone the first time).
 pub fn start(token: Option<&str>) {
     call("start", Some(token.unwrap_or_default()));
+}
+
+/// Stops Argus mid-sentence so you can talk (the mic is off while it
+/// speaks).
+pub fn interrupt() {
+    call("interrupt", None);
 }
 
 pub fn stop() {
@@ -142,8 +177,6 @@ pub fn overlay(ui: &mut egui::Ui, area: Rect, now: &Now, k: f32) -> (bool, Rect)
         Stroke::new(1.0, LINE),
         egui::StrokeKind::Inside,
     );
-    // Swallow taps on the card itself.
-    let _ = ui.interact(card, ui.scope_id().with("voice-card"), Sense::click());
 
     // The orb: breathes while listening, ripples while speaking, spins
     // while thinking or connecting.
@@ -195,6 +228,13 @@ pub fn overlay(ui: &mut egui::Ui, area: Rect, now: &Now, k: f32) -> (bool, Rect)
         base * 1.05,
         if now.state == "error" { TEXT } else { BG },
     );
+    // While Argus talks the mic is off; a tap on the orb (or the card)
+    // stops it and listens.
+    let tap = ui.interact(card, ui.scope_id().with("voice-card"), Sense::click());
+    if now.state == "speaking" && tap.clicked() {
+        interrupt();
+    }
+
     p.text(
         oc + vec2(0.0, base * 1.9 + 16.0 * k),
         Align2::CENTER_CENTER,
@@ -202,13 +242,22 @@ pub fn overlay(ui: &mut egui::Ui, area: Rect, now: &Now, k: f32) -> (bool, Rect)
         theme::semibold(20.0 * k),
         TEXT,
     );
+    if now.state == "speaking" {
+        p.text(
+            oc + vec2(0.0, base * 1.9 + 42.0 * k),
+            Align2::CENTER_CENTER,
+            "Tap to interrupt",
+            theme::regular(14.0 * k),
+            TEXT_3,
+        );
+    }
 
     // Captions, newest at the bottom, older ones fading out above.
     let pad = 32.0 * k;
     let text_w = card.width() - pad * 2.0;
     let done_h = 48.0 * k;
     let bottom = card.bottom() - pad - done_h - 20.0 * k;
-    let top = oc.y + base * 1.9 + 50.0 * k;
+    let top = oc.y + base * 1.9 + 64.0 * k;
     let mut y = bottom;
     let mut lines: Vec<(bool, String)> = now.lines.clone();
     if now.state == "error" && !now.error.is_empty() {

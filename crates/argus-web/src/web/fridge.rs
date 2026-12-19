@@ -382,6 +382,7 @@ impl Fridge {
             "reminders": s.reminders.as_ref().map_or(0, |r| r.reminders.len()),
             "voice_on": s.voice_on,
             "voice": voice::now().state,
+            "wake": voice::wake().0,
             "captions": voice::now().lines.len(),
         })
     }
@@ -454,8 +455,14 @@ impl Fridge {
             }
             return true;
         }
-        if !button {
-            return false;
+        // Get the call ready before the tap: the fridge keeps one open all
+        // the time; other screens open one when someone touches them.
+        if now.state == "idle" {
+            if !button {
+                voice::warm(self.token.as_deref(), true);
+            } else if ui.input(|i| i.pointer.any_pressed()) {
+                voice::warm(self.token.as_deref(), false);
+            }
         }
         let pad = (area.width() * 0.035).clamp(20.0, 48.0);
         let d = 72.0 * k.max(0.9);
@@ -464,6 +471,27 @@ impl Fridge {
             area.bottom() - pad - d / 2.0 + 6.0,
         );
         let p = ui.painter_at(area);
+        // "Say “Hi Argus”" while the wake word is listening: beside the
+        // Talk button, or bottom left on the fridge (its Talk is in the dock).
+        let (wake, phrase) = voice::wake();
+        if wake == "listening" && !phrase.is_empty() {
+            let at = if button {
+                pos2(c.x + d / 2.0 + 16.0 * k, c.y)
+            } else {
+                pos2(area.left() + pad, area.bottom() - 16.0 * k)
+            };
+            p.circle_filled(at + vec2(5.0 * k, 0.0), 4.0 * k, ACCENT);
+            p.text(
+                at + vec2(16.0 * k, 0.0),
+                Align2::LEFT_CENTER,
+                format!("Say “{phrase}”"),
+                theme::regular(16.0 * k),
+                TEXT_2,
+            );
+        }
+        if !button {
+            return false;
+        }
         let (pressed, r) = voice::talk_button(ui, &p, c, d);
         remember("talk", r);
         if pressed {
@@ -594,13 +622,32 @@ impl Fridge {
                     TEXT,
                 );
                 if let Some(d) = w.days.first() {
+                    // Which place the forecast is for ("Perth, Western
+                    // Australia"), so a wrong pick in Set up shows.
+                    let place = s
+                        .home
+                        .as_ref()
+                        .and_then(|h| h.settings.place.as_ref())
+                        .map(
+                            |pl| match pl.region.as_deref().and_then(|r| r.split(',').next()) {
+                                Some(r) => format!("{}, {}", pl.name, r.trim()),
+                                None => pl.name.clone(),
+                            },
+                        );
+                    let font = theme::regular(17.0 * k);
+                    let top = y + icon / 2.0 + 4.0 * k;
                     p.text(
-                        pos2(x, y + icon / 2.0 + 4.0 * k),
+                        pos2(x, top),
                         Align2::LEFT_TOP,
                         format!("High {} · Low {}", deg(d.max), deg(d.min)),
-                        theme::regular(17.0 * k),
+                        font.clone(),
                         TEXT_2,
                     );
+                    if let Some(pl) = place {
+                        let font = theme::regular(14.0 * k);
+                        let pl = fit_text(p, &pl, font.clone(), (left.right() - x).max(40.0));
+                        p.text(pos2(x, top + 23.0 * k), Align2::LEFT_TOP, pl, font, TEXT_3);
+                    }
                 }
                 y += icon + 12.0 * k;
                 if let Some(r) = rain_line(w.days.first().and_then(|d| d.rain)) {

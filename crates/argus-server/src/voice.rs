@@ -107,7 +107,11 @@ impl Voice {
         Ok(Voice {
             path,
             settings: Mutex::new(settings),
+            // Keep the connection to OpenAI open between calls, so starting
+            // one doesn't pay for a fresh TLS handshake.
             http: reqwest::Client::builder()
+                .pool_idle_timeout(Duration::from_secs(600))
+                .tcp_keepalive(Duration::from_secs(30))
                 .timeout(Duration::from_secs(20))
                 .user_agent("argus")
                 .build()?,
@@ -351,7 +355,17 @@ pub fn session(settings: &Settings, instructions: String) -> Value {
         "audio": {
             "input": {
                 "transcription": {"model": "gpt-4o-mini-transcribe"},
-                "turn_detection": {"type": "server_vad", "silence_duration_ms": 600},
+                // The tablet or phone plays Argus out loud a hand's width
+                // from its own mic: far-field noise reduction, and a VAD
+                // that needs a clear voice. The browser also mutes the mic
+                // while Argus talks (see static/voice.js), so its own voice
+                // can't cut it off.
+                "noise_reduction": {"type": "far_field"},
+                "turn_detection": {
+                    "type": "server_vad",
+                    "threshold": 0.6,
+                    "silence_duration_ms": 600,
+                },
             },
             "output": {"voice": settings.voice},
         },
