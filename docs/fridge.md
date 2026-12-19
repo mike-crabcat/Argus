@@ -8,17 +8,18 @@ camera pops up full screen for 90 seconds.
 
 ## Set it up
 
-1. On the computer (main token), open **Family & calendar** under
-   Settings in the rail.
+1. On the computer (main token), open **Settings > Family** in the
+   rail.
 2. Add the family under **People**. Each person gets a colour and a role
    (adult, child or guest).
-3. Under **Where the house is**, type your suburb and pick it. The forecast
-   comes from [Open-Meteo](https://open-meteo.com); only the rounded
+3. In **Settings > House**, under **Where the house is**, type your suburb
+   and pick it. The forecast comes from [Open-Meteo](https://open-meteo.com); only the rounded
    position (about 1 km) is sent.
-4. Pick the **Doorbell** camera and check the **Night** hours.
-5. Add the tablet with **Phones** like any phone, then under **Devices**
-   switch it from **Phone** to **Fridge**. It opens on Today with no top
-   bar, and goes back to Today three minutes after anyone leaves it on the
+4. In the same place, pick the **Doorbell** camera and check the **Night**
+   hours.
+5. Add the tablet with **Phones & tablets** like any phone, then in
+   **Settings > Family** under **Devices** switch it from **Phone** to
+   **Fridge**. It opens on Home with the dock instead of a rail, and goes back to Today three minutes after anyone leaves it on the
    cameras.
 
 Phones can be given to a person under **Devices**; that's what lets Argus
@@ -53,14 +54,14 @@ reviews the app, a service account key keeps working.
    on the organisation. The family calendars can stay in Gmail or
    Workspace; work Outlook can subscribe to a Google calendar's *secret
    address in iCal format* (read-only).
-3. In Argus, **Family & calendar, Google Calendar**: paste the whole file and
+3. In Argus, **Settings > Calendar**: paste the whole file and
    **Connect**. Argus checks it with Google and keeps it in
    `<storage>/calendar/google.json` (readable only by Argus's user).
-4. Share each calendar with the address Set up shows
+4. Share each calendar with the address Calendar shows
    (`…@….iam.gserviceaccount.com`): in Google Calendar on a computer, the
    calendar's **Settings and sharing, Share with specific people**, with
    **Make changes to events** (or **See all event details** for read only).
-5. Back in Set up, add each calendar by its owner's Gmail address (for
+5. Back in Calendar, add each calendar by its owner's Gmail address (for
    someone's main calendar) or its **Calendar ID** (under *Integrate
    calendar* in its settings), and say whose it is. A calendar with no one
    is the family's; each person's events show in their colour.
@@ -90,7 +91,7 @@ captions of both sides; **Done** (or 30 seconds of quiet) hangs up.
 Voice uses OpenAI's realtime speech model (`gpt-realtime-2.1`, or the
 cheaper `-mini`). To turn it on, make an API key at
 [platform.openai.com](https://platform.openai.com/api-keys) and paste it in
-**Set up > Voice**, where you can also pick the model and the voice. The key
+**Settings > Voice**, where you can also pick the model and the voice. The key
 stays on the Argus server (`<storage>/voice.json`, readable only by Argus);
 the tablet sends its microphone straight to OpenAI over WebRTC, but the call
 is started by Argus and every action the model asks for runs on Argus, as

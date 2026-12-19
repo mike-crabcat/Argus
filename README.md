@@ -64,8 +64,8 @@ The app has five places, the same on every screen: **Home** (the Today
 screen), **Plans** (calendar and lists), **Cameras** (live and replay on one
 timeline), **Map** and **Activity** (events, search, alerts and the daily
 brief). Computers and wide tablets get a rail on the left with the places,
-then Settings (garage door, Zigbee, family and calendar, phones, agent spend,
-video stats), then the door, today's spend and the cameras at its foot;
+then Settings (garage door, Zigbee, house, family, calendar, phones, voice,
+agent spend, video stats), then the door, today's spend and the cameras at its foot;
 Ctrl/⌘K opens a palette that goes to any place, camera or setting or
 searches events, and keys 1–5 switch places. Phones get a tab bar at the
 bottom and their Settings behind the initial at the top right. The fridge

@@ -830,7 +830,7 @@ impl Fridge {
                 fam.min + vec2(20.0, 52.0) * k,
                 Align2::LEFT_TOP,
                 if admin {
-                    "Add the family in Set up."
+                    "Add the family in Settings, Family."
                 } else {
                     "No one added yet."
                 },
@@ -880,7 +880,7 @@ impl Fridge {
                 pos2(fam.left() + 20.0 * k, py),
                 Align2::LEFT_TOP,
                 if admin {
-                    "Connect Google Calendar in Set up to see the family's plans here."
+                    "Connect Google Calendar in Settings, Calendar, to see the family's plans here."
                 } else {
                     "The family's plans will show here once Google Calendar is connected."
                 },

@@ -346,7 +346,7 @@ impl Plans {
             if !status.connected || status.calendars.is_empty() {
                 note(
                     ui,
-                    "Google Calendar isn't connected yet. Connect it in Set up on the computer.",
+                    "Google Calendar isn't connected yet. Connect it in Settings, Calendar, on the computer.",
                     TEXT_2,
                 );
                 return;
