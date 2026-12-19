@@ -123,6 +123,12 @@ impl Phones {
         Some((d.name.clone(), person))
     }
 
+    /// The person this device belongs to, if any.
+    pub fn person(&self) -> Option<crate::home::Person> {
+        let st = self.state.borrow();
+        st.info.as_ref()?.device.as_ref()?.person.clone()
+    }
+
     pub fn role(&self) -> Option<String> {
         self.state.borrow().info.as_ref().map(|i| i.role.clone())
     }

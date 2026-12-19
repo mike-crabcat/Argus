@@ -110,6 +110,12 @@ impl StillStore {
         .ok()
     }
 
+    /// The folder events' stills live in (`events/` under the storage
+    /// root).
+    pub fn root(&self) -> &Path {
+        &self.dir
+    }
+
     /// The media key of still `n` of event `id` (`/api/media/{key}`).
     pub fn key(id: i64, n: u32) -> String {
         format!("events/{id}/{n}.jpg")

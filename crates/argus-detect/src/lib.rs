@@ -3,6 +3,7 @@
 //! ([`model`]).
 
 pub mod decode;
+pub mod face;
 pub mod model;
 pub mod pose;
 pub mod testing;

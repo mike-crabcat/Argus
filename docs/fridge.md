@@ -172,6 +172,30 @@ Presses within 10 seconds count as one ring. **Settings > House >
 Doorbell** says whether the camera reports presses; older firmware that
 doesn't still gets the "someone's there" pop-up from detection.
 
+## Faces
+
+Argus can put a name on the person at the front door ("Sarah is at the
+door") instead of "Someone's at the door". Only people in the household are
+recognised; nobody else is ever saved.
+
+1. **Set up > Family > Faces > Download models.** Argus fetches two models
+   from GitHub (about 260 MB): RetinaFace mv2 (MIT) finds faces and AuraFace
+   (Apache 2.0) turns each face into a fingerprint. They land in
+   `<storage>/faces/`.
+2. **Teach each face.** On the fridge, tap a person on the Family card; on a
+   phone, open *Your face*; an admin can use *Edit > Teach face*. The screen
+   asks for six angles (straight, both sides, up, down, straight) and saves
+   when they're all in.
+3. **Pick cameras.** By default only the doorbell camera looks for faces. Add
+   the porch or driveway under Faces.
+
+When a person event starts on one of those cameras, Argus checks a few
+stills, writes `events/<id>/who.json` and a small face crop, and the doorbell
+push waits up to 4 s for a name. Levels: *sure* (name), *probably*
+("Probably Sarah", with a Yes button on the fridge) or *unknown*. Tapping
+"Yes, it's …" or "Not …" teaches Argus. Activity rows show the name too.
+*Forget face* deletes a person's fingerprints and crops.
+
 ## Tablet
 
 A Samsung Galaxy Tab A11+ (or any Android tablet) running

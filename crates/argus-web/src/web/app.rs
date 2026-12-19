@@ -154,6 +154,8 @@ pub struct App {
     last_touch_ms: f64,
     /// People, devices, place, night, doorbell (admin only).
     family: Family,
+    /// Teaching Argus someone's face (full screen).
+    enrol: super::face::Enrol,
     /// The family's week from Google Calendar (from Today).
     plans: Plans,
     /// The calendar changes the Today card has caught up with.
@@ -240,6 +242,7 @@ impl App {
             visitor_tile: None,
             last_touch_ms: 0.0,
             family: Family::default(),
+            enrol: Default::default(),
             plans: Plans::default(),
             plans_seen: 0,
             lists: ListsPanel::default(),
@@ -619,6 +622,17 @@ impl App {
             Setting::Spend => self.spend.show(self.token.clone(), ctx),
             Setting::Stats => self.show_stats = !self.show_stats,
             Setting::SignOut => self.sign_out(rs),
+            Setting::Face => {
+                if let Some(person) = self.phones.person() {
+                    let [r, g, b] = crate::home::colour_rgb(&person.colour);
+                    self.enrol.open(
+                        &person.id,
+                        &person.name,
+                        egui::Color32::from_rgb(r, g, b),
+                        self.token.clone(),
+                    );
+                }
+            }
         }
     }
 
@@ -684,6 +698,9 @@ impl App {
                 None => (String::new(), TEXT_2),
             };
             rows.push(row(Setting::Spend, v, c));
+        }
+        if !admin && self.phones.person().is_some() {
+            rows.push(row(Setting::Face, String::new(), TEXT_2));
         }
         rows.push(row(
             Setting::Stats,
@@ -1003,6 +1020,8 @@ impl App {
             "fridge_buttons": super::fridge::buttons(),
             "family_open": self.family.is_open(),
             "family_buttons": super::family::buttons(),
+            "face": self.enrol.debug(),
+            "face_buttons": super::face::buttons(),
             "plans": self.plans.stats(),
             "plans_buttons": super::plans::buttons(),
             "lists": self.lists.stats(),
@@ -1699,6 +1718,9 @@ impl eframe::App for App {
                             self.plans_tab = 0;
                             self.go(ui.ctx(), &rs, Place::Plans);
                         }
+                        Some(FridgeAction::Face(id, name, colour)) => {
+                            self.enrol.open(&id, &name, colour, self.token.clone());
+                        }
                         None => {}
                     }
                     return;
@@ -1900,6 +1922,12 @@ impl eframe::App for App {
                     ui.set_min_size(r.size());
                     self.family.ui(ui, r, token.clone());
                 });
+            if let Some((id, name, colour)) = self.family.take_enrol() {
+                self.enrol.open(&id, &name, colour, token.clone());
+            }
+        }
+        if self.enrol.is_open() && self.enrol.ui(ctx, ctx.content_rect()) && self.family.is_open() {
+            self.family.refresh(token.clone(), ctx);
         }
         if self.lists.changes() != self.lists_seen {
             self.lists_seen = self.lists.changes();

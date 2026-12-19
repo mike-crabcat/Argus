@@ -58,6 +58,8 @@ pub enum FridgeAction {
     Calendar,
     /// The Lists panel; true opens it on reminders.
     Lists(bool),
+    /// Teach Argus this person's face: (id, name, colour).
+    Face(String, String, Color32),
 }
 
 #[derive(Default)]
@@ -71,6 +73,9 @@ struct Shared {
     last_visitor_ms: Option<i64>,
     /// Showing a visitor: (camera, since, page ms).
     visitor: Option<(String, f64)>,
+    /// The event showing, and who Argus thinks it is.
+    visitor_event: Option<i64>,
+    visitor_who: Option<crate::home::EventWho>,
     /// The calendar, and the events from today to the day after tomorrow.
     cal: Option<CalStatus>,
     events: Vec<Event>,
@@ -91,6 +96,8 @@ pub struct Fridge {
     /// How tall the one-column layout drew last frame.
     content_h: f32,
     token: Option<String>,
+    /// Tapping a person teaches Argus their face (the fridge, or admin).
+    can_teach: bool,
 }
 
 /// Local wall-clock parts now: (hour, minute, weekday, day, month).
@@ -304,10 +311,19 @@ impl Fridge {
                                 s.seen = newest;
                             } else if let Some(v) = new_visitor(&list.events, s.seen, now) {
                                 s.visitor = Some((v.camera.clone(), now_ms()));
+                                s.visitor_event = Some(v.id);
+                                s.visitor_who = None;
                                 s.seen = Some(v.id);
                                 if v.label.as_deref() == Some("ring") {
                                     voice::ding();
                                 }
+                            }
+                            // The name comes a moment after the event.
+                            if let Some(id) = s.visitor_event
+                                && let Some(e) = list.events.iter().find(|e| e.id == id)
+                                && e.who.is_some()
+                            {
+                                s.visitor_who = e.who.clone();
                             }
                             first = false;
                             drop(s);
@@ -401,6 +417,7 @@ impl Fridge {
         video: Option<(egui::TextureId, (u32, u32))>,
     ) -> Option<FridgeAction> {
         BUTTONS.with(|b| b.borrow_mut().clear());
+        self.can_teach = admin || fridge;
         let p = ui.painter_at(area);
         p.rect_filled(area, CornerRadius::ZERO, BG);
         let touched = ui.input(|i| i.pointer.any_pressed());
@@ -865,6 +882,7 @@ impl Fridge {
         let house_h = 58.0 * k + row_h * rows.max(1) as f32;
         panel(p, fam);
         let fam_resp = ui.interact(fam, ui.scope_id().with("fridge-plans"), Sense::click());
+        let mut face_pick = None;
         remember("plans", fam);
         p.text(
             fam.min + vec2(20.0, 18.0) * k,
@@ -889,6 +907,7 @@ impl Fridge {
             let mut x = fam.left() + 20.0 * k;
             let mut row = fam.top() + 70.0 * k;
             for person in &people {
+                let start = x;
                 let r = 18.0 * k;
                 let name = p.layout_no_wrap(person.name.clone(), theme::regular(17.0 * k), TEXT);
                 let w = r * 2.0 + 10.0 * k + name.size().x + 24.0 * k;
@@ -912,6 +931,21 @@ impl Fridge {
                     TEXT,
                 );
                 x += w;
+                if self.can_teach {
+                    let hit = Rect::from_min_max(
+                        pos2(start, row - r - 4.0 * k),
+                        pos2(x - 20.0 * k, row + r + 4.0 * k),
+                    );
+                    let id = ui.scope_id().with(("fridge-person", &person.id));
+                    remember(&format!("person-{}", person.name), hit);
+                    if ui.interact(hit, id, Sense::click()).clicked() {
+                        face_pick = Some(FridgeAction::Face(
+                            person.id.clone(),
+                            person.name.clone(),
+                            c,
+                        ));
+                    }
+                }
             }
         }
         let mut py = fam.top() + 52.0 * k + chips_h + 4.0 * k;
@@ -1065,7 +1099,9 @@ impl Fridge {
         }
         let mut action = None;
         // (The tick is sent once the screen's state is let go, below.)
-        if ticked.is_none() && fam_resp.clicked() {
+        if face_pick.is_some() {
+            action = face_pick;
+        } else if ticked.is_none() && fam_resp.clicked() {
             action = Some(if cal_on {
                 FridgeAction::Calendar
             } else {
@@ -1261,10 +1297,40 @@ impl Fridge {
             ui.scope_id().with("fridge-visitor-bg"),
             Sense::click(),
         );
+        // Who it is, once Argus has looked (a few seconds in).
+        let (who, event) = {
+            let s = self.shared.borrow();
+            let named = s.visitor_who.as_ref().and_then(|w| {
+                let (pid, sure) = w.named()?;
+                let person = s.home.as_ref()?.people.iter().find(|p| p.id == pid)?;
+                Some((person.clone(), sure, w.confirmed))
+            });
+            (named, s.visitor_event)
+        };
+        let title = crate::home::visitor_title(
+            who.as_ref().map(|w| w.0.name.as_str()),
+            who.as_ref().is_some_and(|w| w.1),
+        );
+        let mut tx = area.left() + 32.0 * k;
+        if let Some((person, ..)) = &who {
+            let c = rgb(colour_rgb(&person.colour));
+            let r = 20.0 * k;
+            let cc = pos2(tx + r, area.top() + 46.0 * k);
+            p.circle_filled(cc, r, c.linear_multiply(0.22));
+            p.circle_stroke(cc, r, Stroke::new(1.5, c));
+            p.text(
+                cc,
+                Align2::CENTER_CENTER,
+                person.initial(),
+                theme::semibold(18.0 * k),
+                c,
+            );
+            tx += r * 2.0 + 14.0 * k;
+        }
         p.text(
-            area.left_top() + vec2(32.0, 28.0) * k,
+            pos2(tx, area.top() + 28.0 * k),
             Align2::LEFT_TOP,
-            "Someone's at the door",
+            title,
             theme::semibold(30.0 * k),
             TEXT,
         );
@@ -1321,6 +1387,63 @@ impl Fridge {
         p.galley(cr.center() - g.size() / 2.0, g, TEXT);
         if resp.clicked() {
             self.shared.borrow_mut().visitor = None;
+        }
+        // "Yes, it's Sarah" / "Not Sarah", left of Close, until answered.
+        if let (Some((person, sure, false)), Some(event)) = (&who, event) {
+            let mut right = cr.left() - 12.0 * k;
+            let mut answer = None;
+            let mut button = |label: String, key: &str, yes: bool| {
+                let g = p.layout_no_wrap(label, theme::regular(17.0 * k), TEXT);
+                let w = g.size().x + 44.0 * k;
+                let r = Rect::from_min_size(pos2(right - w, cr.top()), vec2(w, cr.height()));
+                right -= w + 12.0 * k;
+                let resp = ui.interact(r, ui.scope_id().with(key), Sense::click());
+                remember(key, r);
+                p.rect_filled(r, CornerRadius::same(theme::PILL_RADIUS), SURFACE);
+                p.rect_stroke(
+                    r,
+                    CornerRadius::same(theme::PILL_RADIUS),
+                    Stroke::new(1.0, LINE),
+                    StrokeKind::Inside,
+                );
+                p.galley(r.center() - g.size() / 2.0, g, TEXT);
+                if resp.clicked() {
+                    answer = Some(yes);
+                }
+            };
+            button(format!("Not {}", person.name), "visitor-not", false);
+            if !*sure {
+                button(format!("Yes, it's {}", person.name), "visitor-yes", true);
+            }
+            if let Some(yes) = answer {
+                let body = if yes {
+                    serde_json::json!({ "person": person.id })
+                } else {
+                    serde_json::json!({ "person": null })
+                };
+                {
+                    let mut s = self.shared.borrow_mut();
+                    if let Some(w) = s.visitor_who.as_mut() {
+                        w.confirmed = true;
+                        if !yes {
+                            w.person = None;
+                            w.level = "unknown".into();
+                        } else {
+                            w.level = "sure".into();
+                        }
+                    }
+                }
+                let token = self.token.clone();
+                wasm_bindgen_futures::spawn_local(async move {
+                    let _ = super::request(
+                        "POST",
+                        &format!("/api/faces/events/{event}/confirm"),
+                        Some(&body.to_string()),
+                        token.as_deref(),
+                    )
+                    .await;
+                });
+            }
         }
         None
     }

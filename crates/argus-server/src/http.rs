@@ -135,6 +135,7 @@ pub struct AppState {
     pub doorbell: Option<Arc<crate::doorbell::Doorbell>>,
     /// The wake word. None disables its routes.
     pub wake: Option<Arc<crate::wake::Wake>>,
+    pub faces: Option<Arc<crate::faces::Faces>>,
 }
 
 /// Who made a request, set by the auth middleware.
@@ -355,6 +356,36 @@ pub fn router(state: AppState) -> Router {
             axum::routing::put(crate::reminders::http::edit).delete(crate::reminders::http::remove),
         )
         .route("/api/doorbell", get(crate::doorbell::http::status))
+        .route("/api/faces", get(crate::faces::http::status))
+        .route(
+            "/api/faces/settings",
+            axum::routing::put(crate::faces::http::put_settings),
+        )
+        .route(
+            "/api/faces/models/fetch",
+            axum::routing::post(crate::faces::http::fetch_models),
+        )
+        .route(
+            "/api/faces/enrol/{person}",
+            axum::routing::post(crate::faces::http::enrol_frame)
+                .delete(crate::faces::http::enrol_cancel),
+        )
+        .route(
+            "/api/faces/enrol/{person}/save",
+            axum::routing::post(crate::faces::http::enrol_save),
+        )
+        .route(
+            "/api/faces/people/{person}",
+            axum::routing::delete(crate::faces::http::forget),
+        )
+        .route(
+            "/api/faces/crops/{person}/{id}",
+            get(crate::faces::http::crop),
+        )
+        .route(
+            "/api/faces/events/{id}/confirm",
+            axum::routing::post(crate::faces::http::confirm),
+        )
         .route("/api/wake", get(crate::wake::http::status))
         .route(
             "/api/wake/settings",
