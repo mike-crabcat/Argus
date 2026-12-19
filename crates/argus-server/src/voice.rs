@@ -107,7 +107,11 @@ impl Voice {
         Ok(Voice {
             path,
             settings: Mutex::new(settings),
+            // Keep the connection to OpenAI open between calls, so starting
+            // one doesn't pay for a fresh TLS handshake.
             http: reqwest::Client::builder()
+                .pool_idle_timeout(Duration::from_secs(600))
+                .tcp_keepalive(Duration::from_secs(30))
                 .timeout(Duration::from_secs(20))
                 .user_agent("argus")
                 .build()?,

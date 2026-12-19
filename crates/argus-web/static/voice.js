@@ -7,10 +7,13 @@
 (function () {
   const QUIET_MS = 30000; // hang up after this long with nobody talking
   const MAX_LINES = 6;
+  const WARM_MS = 60000; // a warmed-up call nobody used hangs up after this
   const MUTE_MAX_MS = 20000; // the mic comes back on if Argus goes quiet this long
 
   const v = {
-    // "idle", "connecting", "listening", "thinking", "speaking" or "error".
+    // "idle", "warming" / "warm" (connecting / connected in the background,
+    // not talking yet), "connecting", "listening", "thinking", "speaking"
+    // or "error".
     state: "idle",
     // Recent captions, oldest first: { who: "you" | "argus", text }.
     lines: [],
@@ -29,13 +32,61 @@
     _muted: false,
     _mutedAt: 0,
     _tools: 0,
+    // Warmed up but not talking yet: the mic stays off.
+    _held: false,
+    _stoppedAt: 0,
+    // How long each step of the last connect took, ms from the start.
+    timings: {},
 
+    // Connects in the background with the mic held off, so a tap a moment
+    // later is answered at once (the call setup takes a second or two).
+    // Only once the microphone is already allowed: a warm-up never asks.
+    // Unused, it hangs up after WARM_MS.
+    async warm(token) {
+      if (this._pc || this.state !== "idle") return this.state;
+      // Not straight after a call (the tap on Done would warm up another).
+      if (Date.now() - this._stoppedAt < 5000) return this.state;
+      try {
+        const p = navigator.permissions && (await navigator.permissions.query({ name: "microphone" }));
+        if (!p || p.state !== "granted") return this.state;
+      } catch (_) {
+        return this.state;
+      }
+      if (this._pc || this.state !== "idle") return this.state;
+      await this._connect(token, true);
+      return this.state;
+    },
+
+    // Starts talking: at once if warmed up, else connects first.
     async start(token) {
+      if (this.state === "warm") {
+        this._held = false;
+        this._apply();
+        this.state = "listening";
+        this._touch();
+        return this.state;
+      }
+      if (this.state === "warming") {
+        // Still connecting in the background: talk as soon as it's up.
+        this._held = false;
+        this._apply();
+        this.state = "connecting";
+        return this.state;
+      }
       if (this._pc) return this.state;
-      this._token = token || "";
       this.error = "";
       this.lines = [];
-      this.state = "connecting";
+      await this._connect(token, false);
+      return this.state;
+    },
+
+    async _connect(token, warm) {
+      this._token = token || "";
+      this._held = warm;
+      this.state = warm ? "warming" : "connecting";
+      const t0 = performance.now();
+      const mark = (what) => { this.timings[what] = Math.round(performance.now() - t0); };
+      this.timings = {};
       try {
         if (!navigator.mediaDevices || !window.RTCPeerConnection) {
           throw new Error("This browser can't do voice (needs HTTPS and a microphone).");
@@ -43,6 +94,8 @@
         this._mic = await navigator.mediaDevices.getUserMedia({
           audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
         });
+        mark("mic");
+        this._apply();
         const pc = new RTCPeerConnection();
         this._pc = pc;
         const audio = document.createElement("audio");
@@ -53,14 +106,19 @@
         pc.ontrack = (e) => { audio.srcObject = e.streams[0]; };
         pc.onconnectionstatechange = () => {
           if (["failed", "closed"].includes(pc.connectionState) && this._pc === pc) {
-            this._fail("The voice call dropped.");
+            if (this.state === "warming" || this.state === "warm") this._quiet_stop();
+            else this._fail("The voice call dropped.");
           }
         };
         pc.addTrack(this._mic.getTracks()[0], this._mic);
         const dc = pc.createDataChannel("oai-events");
         this._dc = dc;
         dc.onmessage = (e) => this._event(JSON.parse(e.data));
-        dc.onopen = () => { this.state = "listening"; this._touch(); };
+        dc.onopen = () => {
+          mark("open");
+          this.state = this._held ? "warm" : "listening";
+          this._touch();
+        };
 
         const offer = await pc.createOffer();
         await pc.setLocalDescription(offer);
@@ -71,19 +129,33 @@
           body: offer.sdp,
         });
         const text = await r.text();
+        mark("answer");
         if (!r.ok) throw new Error(text || "Argus couldn't start the voice call.");
         await pc.setRemoteDescription({ type: "answer", sdp: text });
+        this._touch();
         this._timer = setInterval(() => {
+          const idle = Date.now() - this._last;
           // A missed "stopped" event mustn't leave the mic off.
-          if (this._muted && Date.now() - this._last > MUTE_MAX_MS) this._mic_on();
-          if (Date.now() - this._last > QUIET_MS && this.state === "listening") this.stop();
+          if (this._muted && idle > MUTE_MAX_MS) this._mic_on();
+          if (this.state === "warm" && idle > WARM_MS) this._quiet_stop();
+          if (idle > QUIET_MS && this.state === "listening") this.stop();
         }, 1000);
       } catch (e) {
+        if (this._held) {
+          // A warm-up that fails is forgotten; a tap tries again.
+          this._quiet_stop();
+          return;
+        }
         this._fail(e && e.name === "NotAllowedError"
           ? "Argus needs the microphone. Allow it in the browser's site settings."
           : (e && e.message) || String(e));
       }
-      return this.state;
+    },
+
+    _quiet_stop() {
+      this.stop();
+      this.state = "idle";
+      this.error = "";
     },
 
     stop() {
@@ -96,6 +168,8 @@
       this._pc = this._dc = this._mic = this._audio = null;
       this._partial = null;
       this._muted = false;
+      this._held = false;
+      this._stoppedAt = Date.now();
       if (this.state !== "error") this.state = "idle";
       return this.state;
     },
@@ -111,16 +185,22 @@
     },
 
     _mic_off() {
-      if (this._mic && !this._muted) {
-        this._mic.getAudioTracks().forEach((t) => { t.enabled = false; });
+      if (!this._muted) {
         this._muted = true;
         this._mutedAt = Date.now();
       }
+      this._apply();
     },
 
     _mic_on() {
-      if (this._mic) this._mic.getAudioTracks().forEach((t) => { t.enabled = true; });
       this._muted = false;
+      this._apply();
+    },
+
+    // The mic is live only when talking and Argus isn't.
+    _apply() {
+      const on = !this._held && !this._muted;
+      if (this._mic) this._mic.getAudioTracks().forEach((t) => { t.enabled = on; });
     },
 
     // Clears an error so the button reads "Talk" again.

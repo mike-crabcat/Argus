@@ -25,7 +25,7 @@ pub struct Now {
 impl Now {
     /// A call is on (or just failed and wants reading).
     pub fn active(&self) -> bool {
-        !matches!(self.state.as_str(), "" | "idle")
+        !matches!(self.state.as_str(), "" | "idle" | "warming" | "warm")
     }
 }
 
@@ -70,6 +70,12 @@ fn call(method: &str, arg: Option<&str>) {
             None => f.call0(&v),
         };
     }
+}
+
+/// Connects in the background (mic off) so a tap is answered at once.
+/// Does nothing unless the microphone is already allowed.
+pub fn warm(token: Option<&str>) {
+    call("warm", Some(token.unwrap_or_default()));
 }
 
 /// Starts a call as this device (asks for the microphone the first time).
