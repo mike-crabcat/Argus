@@ -77,6 +77,12 @@ pub fn start(token: Option<&str>) {
     call("start", Some(token.unwrap_or_default()));
 }
 
+/// Stops Argus mid-sentence so you can talk (the mic is off while it
+/// speaks).
+pub fn interrupt() {
+    call("interrupt", None);
+}
+
 pub fn stop() {
     call("stop", None);
     call("reset", None);
@@ -142,8 +148,6 @@ pub fn overlay(ui: &mut egui::Ui, area: Rect, now: &Now, k: f32) -> (bool, Rect)
         Stroke::new(1.0, LINE),
         egui::StrokeKind::Inside,
     );
-    // Swallow taps on the card itself.
-    let _ = ui.interact(card, ui.scope_id().with("voice-card"), Sense::click());
 
     // The orb: breathes while listening, ripples while speaking, spins
     // while thinking or connecting.
@@ -195,6 +199,13 @@ pub fn overlay(ui: &mut egui::Ui, area: Rect, now: &Now, k: f32) -> (bool, Rect)
         base * 1.05,
         if now.state == "error" { TEXT } else { BG },
     );
+    // While Argus talks the mic is off; a tap on the orb (or the card)
+    // stops it and listens.
+    let tap = ui.interact(card, ui.scope_id().with("voice-card"), Sense::click());
+    if now.state == "speaking" && tap.clicked() {
+        interrupt();
+    }
+
     p.text(
         oc + vec2(0.0, base * 1.9 + 16.0 * k),
         Align2::CENTER_CENTER,
@@ -202,13 +213,22 @@ pub fn overlay(ui: &mut egui::Ui, area: Rect, now: &Now, k: f32) -> (bool, Rect)
         theme::semibold(20.0 * k),
         TEXT,
     );
+    if now.state == "speaking" {
+        p.text(
+            oc + vec2(0.0, base * 1.9 + 42.0 * k),
+            Align2::CENTER_CENTER,
+            "Tap to interrupt",
+            theme::regular(14.0 * k),
+            TEXT_3,
+        );
+    }
 
     // Captions, newest at the bottom, older ones fading out above.
     let pad = 32.0 * k;
     let text_w = card.width() - pad * 2.0;
     let done_h = 48.0 * k;
     let bottom = card.bottom() - pad - done_h - 20.0 * k;
-    let top = oc.y + base * 1.9 + 50.0 * k;
+    let top = oc.y + base * 1.9 + 64.0 * k;
     let mut y = bottom;
     let mut lines: Vec<(bool, String)> = now.lines.clone();
     if now.state == "error" && !now.error.is_empty() {
