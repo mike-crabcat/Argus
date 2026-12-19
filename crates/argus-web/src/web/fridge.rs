@@ -459,6 +459,10 @@ impl Fridge {
         } else if action.is_some() {
             return action;
         }
+        // A call (say, from the wake word) comes first.
+        if voice::now().active() {
+            self.teach = None;
+        }
         if let Some(t) = self.teach.clone() {
             return self.teach_ui(ui, area, t);
         }
@@ -476,9 +480,21 @@ impl Fridge {
         let p = ui.painter_at(area);
         p.rect_filled(area, CornerRadius::ZERO, Color32::from_black_alpha(200));
         let scrim = ui.interact(area, ui.scope_id().with("teach-scrim"), Sense::click());
+        let cw = (area.width() - 40.0).min(560.0 * k);
+        let about = p.layout(
+            "Their face, so the doorbell knows them, or their voice, so Argus knows who's \
+             asking."
+                .into(),
+            theme::regular(15.0 * k),
+            TEXT_2,
+            cw - 72.0 * k,
+        );
         let card = Rect::from_center_size(
             area.center(),
-            vec2((area.width() - 40.0).min(560.0 * k), 300.0 * k),
+            vec2(
+                cw,
+                36.0 * k + 44.0 * k + 22.0 * k + about.size().y + 32.0 * k + 64.0 * k + 36.0 * k,
+            ),
         );
         p.rect_filled(card, CornerRadius::same(theme::TILE_RADIUS * 2), SURFACE);
         p.rect_stroke(
@@ -510,11 +526,9 @@ impl Fridge {
             theme::semibold(24.0 * k),
             TEXT,
         );
-        p.text(
+        p.galley(
             pos2(card.left() + 36.0 * k, top + 2.0 * r + 22.0 * k),
-            Align2::LEFT_TOP,
-            "Their face, so the doorbell knows them, or their voice, so Argus knows who's asking.",
-            theme::regular(15.0 * k),
+            about,
             TEXT_2,
         );
         let bw = (card.width() - 36.0 * 2.0 * k - 16.0 * k) / 2.0;

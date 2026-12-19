@@ -334,7 +334,7 @@ fn draw(ui: &mut egui::Ui, area: Rect, n: &Now, name: &str, colour: Color32) -> 
         let wobble = 0.55 + 0.45 * ((t * 7.0 + i as f32 * 0.9).sin() * 0.5 + 0.5);
         let centre = 1.0 - ((i as f32 - bars as f32 / 2.0).abs() / (bars as f32 / 2.0)) * 0.6;
         let h = if on {
-            (n.level * wobble * centre * mh).max(4.0 * k)
+            (n.level.sqrt() * wobble * centre * mh).max(4.0 * k)
         } else {
             4.0 * k
         };
