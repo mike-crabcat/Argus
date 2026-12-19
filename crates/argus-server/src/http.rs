@@ -138,6 +138,7 @@ pub struct AppState {
     /// The wake word. None disables its routes.
     pub wake: Option<Arc<crate::wake::Wake>>,
     pub faces: Option<Arc<crate::faces::Faces>>,
+    pub voices: Option<Arc<crate::voices::Voices>>,
     /// Where cars count, per camera. None disables `/api/car-areas`.
     pub car_areas: Option<Arc<crate::car_areas::CarAreas>>,
 }
@@ -360,6 +361,28 @@ pub fn router(state: AppState) -> Router {
             axum::routing::put(crate::reminders::http::edit).delete(crate::reminders::http::remove),
         )
         .route("/api/doorbell", get(crate::doorbell::http::status))
+        .route("/api/voices", get(crate::voices::http::status))
+        .route(
+            "/api/voices/settings",
+            axum::routing::put(crate::voices::http::put_settings),
+        )
+        .route(
+            "/api/voices/model/fetch",
+            axum::routing::post(crate::voices::http::fetch_model),
+        )
+        .route(
+            "/api/voices/enrol/{person}",
+            axum::routing::post(crate::voices::http::enrol_clip)
+                .delete(crate::voices::http::enrol_cancel),
+        )
+        .route(
+            "/api/voices/enrol/{person}/save",
+            axum::routing::post(crate::voices::http::enrol_save),
+        )
+        .route(
+            "/api/voices/people/{person}",
+            axum::routing::delete(crate::voices::http::forget),
+        )
         .route("/api/faces", get(crate::faces::http::status))
         .route(
             "/api/faces/settings",

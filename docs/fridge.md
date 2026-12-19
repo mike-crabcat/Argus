@@ -196,6 +196,27 @@ push waits up to 4 s for a name. Levels: *sure* (name), *probably*
 "Yes, it's …" or "Not …" teaches Argus. Activity rows show the name too.
 *Forget face* deletes a person's fingerprints and crops.
 
+## Voices
+
+On the fridge, Argus can tell who is talking, so "remind me to call Nana"
+goes on the right person's reminders and "add it to my list" knows whose.
+
+1. **Set up > Family > Voices > Download model.** CAM++ (3D-Speaker,
+   Apache 2.0, about 30 MB) from GitHub, into `<storage>/voices/`. It runs
+   on the CPU, about 50 ms per sentence.
+2. **Teach each voice.** On the fridge, tap a person on the Family card and
+   choose *Voice*; on a phone, *Your voice*; an admin can use *Edit > Teach
+   voice*. They read three short sentences; Argus checks each one (too
+   quiet, too short, someone else) before keeping it.
+
+It works on the wake-word stream (so the wake word has to be on): while a
+call is on, or for 20 s after "Hi Argus", each stretch of speech is matched
+against the taught voices. The fridge's call card shows the name, and the
+voice tools treat "me" as that person for two minutes. Nothing said is
+kept, only the three enrolment recordings (in `voices/clips/`, deleted with
+*Forget voice*). A voice is never a password: the garage stays off for
+voice.
+
 ## Tablet
 
 A Samsung Galaxy Tab A11+ (or any Android tablet) running

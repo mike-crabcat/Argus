@@ -57,6 +57,8 @@ struct Shared {
     doorbell: Option<Value>,
     /// `/api/faces`: on/off, cameras, models, who has a face.
     faces: Option<Value>,
+    /// `/api/voices`: on/off, model, who has a voice.
+    voices: Option<Value>,
     error: Option<String>,
     busy: bool,
 }
@@ -104,6 +106,8 @@ pub struct Family {
     voice_key: String,
     /// Someone's face to teach, for the app to start: (id, name, colour).
     enrol: Option<(String, String, Color32)>,
+    /// Someone's voice to teach, the same way.
+    voice_enrol: Option<(String, String, Color32)>,
 }
 
 fn rgb(c: [u8; 3]) -> Color32 {
@@ -129,6 +133,11 @@ impl Family {
         self.enrol.take()
     }
 
+    /// A voice enrolment asked for here, once.
+    pub fn take_voice_enrol(&mut self) -> Option<(String, String, Color32)> {
+        self.voice_enrol.take()
+    }
+
     /// Reads everything again (after a face was taught).
     pub fn refresh(&self, token: Option<String>, ctx: &egui::Context) {
         self.reload(token, ctx);
@@ -151,6 +160,7 @@ impl Family {
             let wake = get_text("/api/wake", token.as_deref()).await;
             let bell = get_text("/api/doorbell", token.as_deref()).await;
             let faces = get_text("/api/faces", token.as_deref()).await;
+            let voices = get_text("/api/voices", token.as_deref()).await;
             let mut s = sh.borrow_mut();
             match home.and_then(|b| serde_json::from_str::<HomeInfo>(&b).map_err(|e| e.to_string()))
             {
@@ -169,6 +179,7 @@ impl Family {
             s.wake = wake.ok().and_then(|b| serde_json::from_str(&b).ok());
             s.doorbell = bell.ok().and_then(|b| serde_json::from_str(&b).ok());
             s.faces = faces.ok().and_then(|b| serde_json::from_str(&b).ok());
+            s.voices = voices.ok().and_then(|b| serde_json::from_str(&b).ok());
             drop(s);
             ctx.request_repaint();
         });
@@ -243,6 +254,7 @@ impl Family {
         let _ = ui.interact(panel, ui.scope_id().with("family-bg"), Sense::click());
         let inner = panel.shrink2(vec2(16.0, 12.0));
         let faces = self.shared.borrow().faces.clone();
+        let voices = self.shared.borrow().voices.clone();
         let (home, devices, places, cal, voice, wake, bell, error, busy) = {
             let s = self.shared.borrow();
             (
@@ -289,8 +301,16 @@ impl Family {
                     };
                     match self.part {
                         Part::Family => {
-                            self.people_ui(ui, &home, faces.as_ref(), &token, &ctx);
+                            self.people_ui(
+                                ui,
+                                &home,
+                                faces.as_ref(),
+                                voices.as_ref(),
+                                &token,
+                                &ctx,
+                            );
                             self.faces_ui(ui, &home, faces.as_ref(), &token, &ctx);
+                            self.voices_ui(ui, voices.as_ref(), &token, &ctx);
                             self.devices_ui(ui, &home, &devices, &token, &ctx);
                         }
                         Part::Calendar => self.calendar_ui(ui, &home, cal.as_ref(), &token, &ctx),
@@ -628,10 +648,12 @@ impl Family {
         ui: &mut egui::Ui,
         home: &HomeInfo,
         faces: Option<&Value>,
+        voices: Option<&Value>,
         token: &Option<String>,
         ctx: &egui::Context,
     ) {
         let face_ready = faces.is_some_and(|f| f["ready"] == true);
+        let voice_ready = voices.is_some_and(|v| v["ready"] == true);
         section(ui, "People");
         note(
             ui,
@@ -679,6 +701,19 @@ impl Family {
                             ("● Face", FACE_GREEN)
                         } else {
                             ("No face", TEXT_3)
+                        };
+                        ui.label(
+                            egui::RichText::new(text)
+                                .font(theme::regular(12.5))
+                                .color(c),
+                        );
+                    }
+                    if let Some(v) = voices.filter(|_| voice_ready) {
+                        let n = v["people"][&person.id]["samples"].as_u64().unwrap_or(0);
+                        let (text, c) = if n > 0 {
+                            ("● Voice", FACE_GREEN)
+                        } else {
+                            ("No voice", TEXT_3)
                         };
                         ui.label(
                             egui::RichText::new(text)
@@ -810,6 +845,44 @@ impl Family {
                         }
                     });
                 }
+                if voice_ready {
+                    let has = voices
+                        .and_then(|v| v["people"][&person.id]["samples"].as_u64())
+                        .unwrap_or(0)
+                        > 0;
+                    ui.horizontal(|ui| {
+                        let label = if has { "Redo voice" } else { "Teach voice" };
+                        if pill(
+                            ui,
+                            label,
+                            &format!("voice-{}", person.name),
+                            Kind::Primary,
+                            true,
+                        )
+                        .clicked()
+                        {
+                            self.voice_enrol = Some((person.id.clone(), person.name.clone(), c));
+                        }
+                        if has
+                            && pill(
+                                ui,
+                                "Forget voice",
+                                &format!("forget-voice-{}", person.name),
+                                Kind::Danger,
+                                true,
+                            )
+                            .clicked()
+                        {
+                            self.save(
+                                "DELETE",
+                                format!("/api/voices/people/{}", person.id),
+                                None,
+                                token.clone(),
+                                ctx,
+                            );
+                        }
+                    });
+                }
                 ui.horizontal(|ui| {
                     if pill(
                         ui,
@@ -887,6 +960,106 @@ impl Family {
                 if !busy {
                     break;
                 }
+            }
+        });
+    }
+
+    /// Reads `/api/voices` every few seconds while the model downloads.
+    fn follow_voices(&self, token: Option<String>, ctx: &egui::Context) {
+        let (sh, ctx) = (self.shared.clone(), ctx.clone());
+        wasm_bindgen_futures::spawn_local(async move {
+            for _ in 0..200 {
+                super::sleep_ms(2_000).await;
+                let Ok(b) = get_text("/api/voices", token.as_deref()).await else {
+                    continue;
+                };
+                let v: Option<Value> = serde_json::from_str(&b).ok();
+                let busy = v
+                    .as_ref()
+                    .is_some_and(|v| v["fetching"].as_str() == Some("downloading"));
+                sh.borrow_mut().voices = v;
+                ctx.request_repaint();
+                if !busy {
+                    break;
+                }
+            }
+        });
+    }
+
+    /// Voice recognition: on or off, and the model.
+    fn voices_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        voices: Option<&Value>,
+        token: &Option<String>,
+        ctx: &egui::Context,
+    ) {
+        section(ui, "Voices");
+        let Some(v) = voices else {
+            note(ui, "This Argus can't recognise voices.", TEXT_3);
+            return;
+        };
+        if v["model"] != true {
+            note(
+                ui,
+                "Argus can learn the family's voices, so on the fridge it knows who's asking \
+                 (\u{201c}remind me…\u{201d} goes on the right person's reminders). It needs a \
+                 small model first (30 MB, from GitHub); it runs on this computer and nothing \
+                 leaves the house.",
+                TEXT_2,
+            );
+            match v["fetching"].as_str() {
+                Some("downloading") => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(egui::RichText::new("Downloading").color(TEXT_2));
+                    });
+                }
+                other => {
+                    if let Some(e) = other {
+                        note(ui, e, ALERT);
+                    }
+                    if pill(ui, "Download model", "voices-fetch", Kind::Primary, true).clicked() {
+                        self.save(
+                            "POST",
+                            "/api/voices/model/fetch".into(),
+                            None,
+                            token.clone(),
+                            ctx,
+                        );
+                        self.follow_voices(token.clone(), ctx);
+                    }
+                }
+            }
+            return;
+        }
+        if let Some(e) = v["error"].as_str() {
+            note(ui, &format!("The voice model didn't load: {e}"), ALERT);
+        }
+        let on = v["enabled"] == true;
+        let taught = v["people"].as_object().map_or(0, |p| p.len());
+        let line = if !on {
+            "Off. Argus doesn't listen for who's talking.".to_string()
+        } else if taught == 0 {
+            "On. Teach each person their voice with Edit above: they read three short \
+             sentences."
+                .to_string()
+        } else {
+            "On. While someone talks to Argus on the fridge, it works out who from their \
+             voice. A voice is never a password: it only helps Argus know who \u{201c}me\u{201d} is."
+                .to_string()
+        };
+        note(ui, &line, TEXT_2);
+        ui.horizontal(|ui| {
+            let label = if on { "Turn off" } else { "Turn on" };
+            if pill(ui, label, "voices-toggle", Kind::Plain, true).clicked() {
+                self.save(
+                    "PUT",
+                    "/api/voices/settings".into(),
+                    Some(json!({ "enabled": !on })),
+                    token.clone(),
+                    ctx,
+                );
             }
         });
     }

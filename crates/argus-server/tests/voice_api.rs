@@ -11,6 +11,7 @@ use argus_server::lists::Lists;
 use argus_server::live::Live;
 use argus_server::reminders::Reminders;
 use argus_server::voice::Voice;
+use argus_server::voices::{Embedder, Voices};
 use axum::http::HeaderMap;
 use serde_json::{Value, json};
 
@@ -92,7 +93,10 @@ impl Server {
 }
 
 async fn server(openai: &str) -> Server {
-    let dir = tempfile::tempdir().unwrap();
+    server_with(openai, tempfile::tempdir().unwrap(), None).await
+}
+
+async fn server_with(openai: &str, dir: tempfile::TempDir, voices: Option<Arc<Voices>>) -> Server {
     let home = Home::open(
         dir.path(),
         vec![],
@@ -125,6 +129,7 @@ async fn server(openai: &str) -> Server {
         doorbell: None,
         wake: None,
         faces: None,
+        voices,
         car_areas: None,
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -279,4 +284,141 @@ async fn talking_to_argus() {
     assert!(out["error"].is_string());
     let out = s.tool(&phone, "open_garage", json!({})).await;
     assert!(out["error"].as_str().unwrap().contains("no tool"));
+}
+
+/// A stand-in voiceprint: a "voice" here is a tone, and its pitch (from
+/// zero crossings over the sound) picks the direction.
+fn tone_prints() -> argus_server::voices::Factory {
+    Box::new(|| {
+        Ok(Box::new(|s: &[f32]| {
+            let crossings = s
+                .windows(2)
+                .filter(|w| (w[0] < 0.0) != (w[1] < 0.0))
+                .count();
+            let sound = s.iter().filter(|x| **x != 0.0).count().max(1);
+            let hz = crossings as f32 / 2.0 / (sound as f32 / 16_000.0);
+            let mut v = vec![0.05f32; 16];
+            v[((hz / 100.0) as usize).min(15)] = 1.0;
+            let n = v.iter().map(|x| x * x).sum::<f32>().sqrt();
+            Ok(v.into_iter().map(|x| x / n).collect())
+        }) as Embedder)
+    })
+}
+
+fn tone(hz: f32, secs: f32) -> Vec<i16> {
+    (0..(secs * 16_000.0) as usize)
+        .map(|i| ((2.0 * std::f32::consts::PI * hz * i as f32 / 16_000.0).sin() * 9_000.0) as i16)
+        .collect()
+}
+
+#[tokio::test]
+async fn the_fridge_knows_who_is_talking() {
+    let (oa, seen) = openai().await;
+    let dir = tempfile::tempdir().unwrap();
+    let voices = Voices::with_factory(dir.path(), tone_prints()).unwrap();
+    std::fs::write(dir.path().join("voices/model.onnx"), b"stand-in").unwrap();
+    let s = server_with(&oa, dir, Some(voices.clone())).await;
+    let (_, p) = s
+        .call("/api/home/people", TOKEN, json!({"name": "Sarah"}))
+        .await;
+    let sarah = p["person"]["id"].as_str().unwrap().to_owned();
+    let (_, d) = s
+        .call("/api/devices", TOKEN, json!({"name": "Fridge"}))
+        .await;
+    let fridge = d["token"].as_str().unwrap().to_owned();
+    let fridge_id = d["device"]["id"].as_str().unwrap().to_owned();
+    s.put(
+        &format!("/api/devices/{fridge_id}"),
+        TOKEN,
+        json!({"kind": "fridge"}),
+    )
+    .await;
+
+    // Sarah reads the three sentences on the fridge.
+    let mut last = Value::Null;
+    for _ in 0..3 {
+        let body: Vec<u8> = tone(220.0, 2.5)
+            .iter()
+            .flat_map(|x| x.to_le_bytes())
+            .collect();
+        last = s
+            .client
+            .post(format!("{}/api/voices/enrol/{sarah}", s.base))
+            .bearer_auth(&fridge)
+            .body(body)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(last["hint"], "ok", "{last}");
+    }
+    assert_eq!(last["done"], true);
+    let (code, _) = s
+        .call(
+            &format!("/api/voices/enrol/{sarah}/save"),
+            &fridge,
+            json!({}),
+        )
+        .await;
+    assert_eq!(code, 200);
+
+    // Before anyone speaks, "me" can't be worked out.
+    s.put(
+        "/api/voice/settings",
+        TOKEN,
+        json!({"api_key": "sk-test-0123456789abcdefghij"}),
+    )
+    .await;
+    let out = s.tool(&fridge, "who_is_talking", json!({})).await;
+    assert_eq!(out["name"], Value::Null);
+    let out = s
+        .tool(
+            &fridge,
+            "add_reminder",
+            json!({"text": "Call Nana", "when": "2099-01-05T17:00", "person": "me"}),
+        )
+        .await;
+    assert!(
+        out["error"].as_str().unwrap().contains("ask their name"),
+        "{out}"
+    );
+
+    // The wake-word stream heard Sarah: now "me" is her.
+    let pcm: Vec<f32> = tone(230.0, 2.0)
+        .iter()
+        .map(|&x| x as f32 / 32768.0)
+        .collect();
+    let h = voices
+        .identify(&fridge_id, pcm, argus_server::now_ms())
+        .await
+        .unwrap();
+    assert_eq!(h.person.as_deref(), Some(sarah.as_str()));
+    let out = s.tool(&fridge, "who_is_talking", json!({})).await;
+    assert_eq!(out["name"], "Sarah");
+    let out = s
+        .tool(
+            &fridge,
+            "add_reminder",
+            json!({"text": "Call Nana", "when": "2099-01-05T17:00", "person": "me"}),
+        )
+        .await;
+    assert_eq!(out["for"], "Sarah", "{out}");
+    // Only on the fridge that heard her.
+    let out = s.tool(TOKEN, "who_is_talking", json!({})).await;
+    assert_eq!(out["name"], Value::Null);
+
+    // The fridge's call is told voices are known.
+    let r = s
+        .client
+        .post(format!("{}/api/voice/call", s.base))
+        .bearer_auth(&fridge)
+        .body("v=0\r\no=offer\r\n")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 200);
+    let body = seen.lock().unwrap().last().unwrap().1.clone();
+    assert!(body.contains("Argus recognises voices"), "{body}");
 }

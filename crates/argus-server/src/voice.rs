@@ -228,6 +228,40 @@ pub struct Speaker {
     pub person: Option<(String, String)>,
     /// "fridge" or "phone"; None for the computer.
     pub device: Option<String>,
+    /// Who Argus recognised by voice on a shared device (the fridge):
+    /// id, name, and whether it's sure (or only "probably").
+    pub heard: Option<(String, String, bool)>,
+    /// Voices have been taught, so the shared device can tell who's who.
+    pub voices: bool,
+}
+
+impl Speaker {
+    /// Who "me" is: the phone's owner, or who the fridge recognised.
+    pub fn me(&self) -> Option<(&str, &str)> {
+        self.person
+            .as_ref()
+            .map(|p| (p.0.as_str(), p.1.as_str()))
+            .or_else(|| self.heard.as_ref().map(|h| (h.0.as_str(), h.1.as_str())))
+    }
+
+    /// What Argus heard as JSON for `who_is_talking`.
+    pub fn json(&self) -> Value {
+        match (&self.person, &self.heard) {
+            (Some((_, n)), _) => json!({"name": n, "how": "it's their phone"}),
+            (None, Some((_, n, sure))) => json!({
+                "name": n,
+                "how": if *sure { "recognised by voice" } else { "probably, by voice; check if it matters" },
+            }),
+            (None, None) if self.voices => json!({
+                "name": null,
+                "how": "Argus didn't recognise the voice; ask their name if it matters",
+            }),
+            (None, None) => json!({
+                "name": null,
+                "how": "nobody has taught Argus their voice yet; ask their name if it matters",
+            }),
+        }
+    }
 }
 
 /// Words for a WMO weather code (as the fridge shows them).
@@ -262,7 +296,7 @@ pub fn tools() -> Value {
     };
     let list = json!({"type": "string", "description": "Which list; leave out for the first list (usually Shopping)."});
     let items = json!({"type": "array", "items": {"type": "string"}});
-    let person = json!({"type": "string", "description": "A family member's name; leave out for everyone or the family."});
+    let person = json!({"type": "string", "description": "A family member's name, or \"me\" for whoever is talking; leave out for everyone or the family."});
     json!([
         f(
             "read_list",
@@ -332,6 +366,12 @@ pub fn tools() -> Value {
             &["title", "start"],
         ),
         f(
+            "who_is_talking",
+            "Who Argus thinks is talking right now (by their phone, or by voice on the fridge).",
+            json!({}),
+            &[]
+        ),
+        f(
             "get_weather",
             "The weather now and the next days at the house.",
             json!({}),
@@ -398,6 +438,14 @@ pub fn instructions(
     };
     let who = match (&speaker.person, speaker.device.as_deref()) {
         (Some((_, name)), _) => format!("You're talking with {name}, on their phone."),
+        (None, Some("fridge")) if speaker.voices => {
+            "You're on the kitchen tablet on the fridge; anyone in the family may be \
+             talking. Argus recognises voices: when someone says \"me\" or \"my\", pass \
+             person \"me\" and Argus fills in who it is; the tool's answer says who it \
+             chose, so say the name back (\"Done, that's on your reminders, Sarah\"). \
+             Use who_is_talking if you need to know. If Argus can't tell, ask their name."
+                .into()
+        }
         (None, Some("fridge")) => {
             "You're on the kitchen tablet on the fridge; anyone in the family may be \
              talking. Ask their name only when it matters (whose reminder or event)."
@@ -465,11 +513,17 @@ pub mod tool {
     use super::*;
     use crate::http::AppState;
 
-    fn person_id(st: &AppState, name: Option<&str>) -> Result<Option<String>> {
+    fn person_id(st: &AppState, speaker: &Speaker, name: Option<&str>) -> Result<Option<String>> {
         let Some(name) = name.map(str::trim).filter(|n| !n.is_empty()) else {
             return Ok(None);
         };
         let lower = name.to_lowercase();
+        if matches!(lower.as_str(), "me" | "i" | "my" | "myself" | "mine") {
+            return speaker
+                .me()
+                .map(|(id, _)| Some(id.to_owned()))
+                .context("Argus can't tell who's talking; ask their name and use it");
+        }
         if matches!(lower.as_str(), "family" | "everyone" | "all" | "us") {
             return Ok(None);
         }
@@ -551,10 +605,11 @@ pub mod tool {
         args: &Value,
         now: i64,
     ) -> Result<Value> {
-        let by = speaker.person.as_ref().map(|p| p.0.clone());
+        let by = speaker.me().map(|p| p.0.to_owned());
         let tz = tz(st);
         let s = |k: &str| args.get(k).and_then(Value::as_str);
         match name {
+            "who_is_talking" => Ok(speaker.json()),
             "read_list" => {
                 let l = pick_list(st, s("list"))?;
                 let open: Vec<&str> = l
@@ -638,7 +693,7 @@ pub mod tool {
                     .context("when should it be? (a local time like 2026-12-21T19:00)")?;
                 anyhow::ensure!(due > now - 60_000, "that time has already passed");
                 let person = match s("person") {
-                    Some(p) => person_id(st, Some(p))?,
+                    Some(p) => person_id(st, speaker, Some(p))?,
                     None => None,
                 };
                 let repeat = s("repeat")
@@ -740,7 +795,7 @@ pub mod tool {
             "add_event" => {
                 let c = st.calendar.as_ref().context("the calendar isn't on")?;
                 let person = match s("person") {
-                    Some(p) => person_id(st, Some(p))?,
+                    Some(p) => person_id(st, speaker, Some(p))?,
                     None => None,
                 };
                 let cals = c.calendars();
@@ -861,6 +916,37 @@ pub mod http {
 
     /// Who's asking: the phone's person, and what kind of device.
     pub fn speaker(st: &AppState, device: Option<axum::Extension<DeviceId>>) -> Speaker {
+        let key = device
+            .as_ref()
+            .map_or_else(|| "main".to_owned(), |d| d.0.0.clone());
+        let mut who = device_speaker(st, device);
+        if who.person.is_none()
+            && let Some(v) = st.voices.as_ref().filter(|v| v.listening())
+        {
+            who.voices = true;
+            who.heard = heard(st, v.heard(&key, now_ms()));
+        }
+        who
+    }
+
+    /// What a device heard, as [`Speaker::heard`].
+    fn heard(st: &AppState, h: Option<crate::voices::Heard>) -> Option<(String, String, bool)> {
+        let h = h?;
+        let name = h.name.clone().or_else(|| {
+            st.home
+                .as_ref()?
+                .person(h.person.as_deref()?)
+                .map(|p| p.name)
+        });
+        let sure = match h.level {
+            crate::voices::Level::Sure => true,
+            crate::voices::Level::Probably => false,
+            crate::voices::Level::Unknown => return None,
+        };
+        Some((h.person?, name?, sure))
+    }
+
+    fn device_speaker(st: &AppState, device: Option<axum::Extension<DeviceId>>) -> Speaker {
         let Some(d) = device.and_then(|d| st.devices.as_ref()?.get(&d.0.0)) else {
             return Speaker::default();
         };
@@ -875,6 +961,7 @@ pub mod http {
         Speaker {
             person,
             device: kind,
+            ..Default::default()
         }
     }
 
@@ -952,7 +1039,19 @@ pub mod http {
         device: Option<axum::Extension<DeviceId>>,
         Json(c): Json<ToolCall>,
     ) -> Response {
-        let who = speaker(&st, device);
+        let key = device
+            .as_ref()
+            .map_or_else(|| "main".to_owned(), |d| d.0.0.clone());
+        let mut who = speaker(&st, device);
+        // The sentence that asked for this may still be being recognised.
+        if who.voices
+            && let Some(v) = &st.voices
+        {
+            let h = v
+                .heard_now(&key, now_ms(), std::time::Duration::from_millis(1500))
+                .await;
+            who.heard = heard(&st, h);
+        }
         let args = match &c.arguments {
             Value::String(s) => serde_json::from_str(s).unwrap_or(json!({})),
             Value::Null => json!({}),
@@ -1034,6 +1133,7 @@ mod tests {
         let who = Speaker {
             person: Some(("p2".into(), "Sarah".into())),
             device: Some("phone".into()),
+            ..Default::default()
         };
         let t = instructions(
             1_797_637_200_000,

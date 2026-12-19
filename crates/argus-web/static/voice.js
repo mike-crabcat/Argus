@@ -348,6 +348,11 @@
     phrase: "",
     error: "",
     heard: 0,
+    // Who Argus recognised by voice in this call ({person, name, level}),
+    // or null.
+    speaker: null,
+    _talking: false,
+    _tell: null,
     _want: false,
     _token: "",
     _ctx: null,
@@ -384,7 +389,9 @@
     if (w._ws) { try { w._ws.onclose = null; w._ws.close(); } catch (_) {} }
     if (w._mic) w._mic.getTracks().forEach((t) => t.stop());
     if (w._ctx) { try { w._ctx.close(); } catch (_) {} }
-    w._ws = w._mic = w._ctx = null;
+    clearInterval(w._tell);
+    w._ws = w._mic = w._ctx = w._tell = null;
+    w.speaker = null;
   }
 
   function wakeLater() {
@@ -448,11 +455,26 @@
       ws.binaryType = "arraybuffer";
       w._ws = ws;
       node.port.onmessage = (e) => { if (ws.readyState === 1) ws.send(e.data); };
-      ws.onopen = () => { w.state = "listening"; w.error = ""; };
+      ws.onopen = () => {
+        w.state = "listening";
+        w.error = "";
+        // Tell Argus when a call starts and ends: while someone is
+        // talking, it works out who (see crates/argus-server/src/voices.rs).
+        w._talking = null;
+        clearInterval(w._tell);
+        w._tell = setInterval(() => {
+          const talking = !["idle", "warm", "warming", "error"].includes(v.state);
+          if (talking === w._talking || ws.readyState !== 1) return;
+          w._talking = talking;
+          if (!talking) w.speaker = null;
+          ws.send(JSON.stringify({ talking }));
+        }, 250);
+      };
       ws.onmessage = (e) => {
         let m = {};
         try { m = JSON.parse(e.data); } catch (_) { return; }
         if (m.wake) onWake();
+        if (m.speaker) w.speaker = m.speaker.person ? m.speaker : null;
         // Settings changed (or it's off): look again soon.
         if (m.off) { w.state = "off"; w._ws = null; wakeClose(); clearTimeout(w._retry); if (w._want) w._retry = setTimeout(wakeConnect, 2000); }
       };

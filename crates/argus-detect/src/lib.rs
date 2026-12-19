@@ -6,6 +6,7 @@ pub mod decode;
 pub mod face;
 pub mod model;
 pub mod pose;
+pub mod speaker;
 pub mod testing;
 pub mod track;
 pub mod wakeword;

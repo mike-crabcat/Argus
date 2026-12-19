@@ -60,6 +60,7 @@ async fn server_with(web_root: Option<std::path::PathBuf>) -> (String, Arc<LiveS
         doorbell: None,
         wake: None,
         faces: None,
+        voices: None,
         car_areas: None,
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

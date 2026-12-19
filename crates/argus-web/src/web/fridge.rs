@@ -60,6 +60,8 @@ pub enum FridgeAction {
     Lists(bool),
     /// Teach Argus this person's face: (id, name, colour).
     Face(String, String, Color32),
+    /// Teach Argus this person's voice: (id, name, colour).
+    Voice(String, String, Color32),
 }
 
 #[derive(Default)]
@@ -96,8 +98,11 @@ pub struct Fridge {
     /// How tall the one-column layout drew last frame.
     content_h: f32,
     token: Option<String>,
-    /// Tapping a person teaches Argus their face (the fridge, or admin).
+    /// Tapping a person teaches Argus their face or voice (the fridge, or
+    /// admin).
     can_teach: bool,
+    /// The person tapped: asking "face or voice?".
+    teach: Option<(String, String, Color32)>,
 }
 
 /// Local wall-clock parts now: (hour, minute, weekday, day, month).
@@ -447,6 +452,123 @@ impl Fridge {
         };
         if self.voice_ui(ui, area, column, !fridge) {
             action = None;
+        }
+        // A person tapped: face or voice?
+        if let Some(FridgeAction::Face(id, name, c)) = action.take() {
+            self.teach = Some((id, name, c));
+        } else if action.is_some() {
+            return action;
+        }
+        // A call (say, from the wake word) comes first.
+        if voice::now().active() {
+            self.teach = None;
+        }
+        if let Some(t) = self.teach.clone() {
+            return self.teach_ui(ui, area, t);
+        }
+        None
+    }
+
+    /// "Teach Argus about Sarah": her face or her voice.
+    fn teach_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        area: Rect,
+        (id, name, c): (String, String, Color32),
+    ) -> Option<FridgeAction> {
+        let k = (area.width() / 1200.0).clamp(0.8, 1.4);
+        let p = ui.painter_at(area);
+        p.rect_filled(area, CornerRadius::ZERO, Color32::from_black_alpha(200));
+        let scrim = ui.interact(area, ui.scope_id().with("teach-scrim"), Sense::click());
+        let cw = (area.width() - 40.0).min(560.0 * k);
+        let about = p.layout(
+            "Their face, so the doorbell knows them, or their voice, so Argus knows who's \
+             asking."
+                .into(),
+            theme::regular(15.0 * k),
+            TEXT_2,
+            cw - 72.0 * k,
+        );
+        let card = Rect::from_center_size(
+            area.center(),
+            vec2(
+                cw,
+                36.0 * k + 44.0 * k + 22.0 * k + about.size().y + 32.0 * k + 64.0 * k + 36.0 * k,
+            ),
+        );
+        p.rect_filled(card, CornerRadius::same(theme::TILE_RADIUS * 2), SURFACE);
+        p.rect_stroke(
+            card,
+            CornerRadius::same(theme::TILE_RADIUS * 2),
+            Stroke::new(1.0, LINE),
+            StrokeKind::Inside,
+        );
+        let _ = ui.interact(card, ui.scope_id().with("teach-card"), Sense::click());
+        let top = card.top() + 36.0 * k;
+        let r = 22.0 * k;
+        let cc = pos2(card.left() + 36.0 * k + r, top + r);
+        p.circle_filled(cc, r, c.linear_multiply(0.22));
+        p.circle_stroke(cc, r, Stroke::new(1.5, c));
+        p.text(
+            cc,
+            Align2::CENTER_CENTER,
+            name.chars()
+                .next()
+                .map(|ch| ch.to_uppercase().to_string())
+                .unwrap_or_default(),
+            theme::semibold(18.0 * k),
+            c,
+        );
+        p.text(
+            pos2(cc.x + r + 16.0 * k, cc.y),
+            Align2::LEFT_CENTER,
+            format!("Teach Argus about {name}"),
+            theme::semibold(24.0 * k),
+            TEXT,
+        );
+        p.galley(
+            pos2(card.left() + 36.0 * k, top + 2.0 * r + 22.0 * k),
+            about,
+            TEXT_2,
+        );
+        let bw = (card.width() - 36.0 * 2.0 * k - 16.0 * k) / 2.0;
+        let by = card.bottom() - 36.0 * k - 64.0 * k;
+        let mut pick = None;
+        for (i, (label, key)) in [("Face", "teach-face"), ("Voice", "teach-voice")]
+            .into_iter()
+            .enumerate()
+        {
+            let b = Rect::from_min_size(
+                pos2(card.left() + 36.0 * k + i as f32 * (bw + 16.0 * k), by),
+                vec2(bw, 64.0 * k),
+            );
+            remember(key, b);
+            let resp = ui.interact(b, ui.scope_id().with(key), Sense::click());
+            p.rect_filled(b, CornerRadius::same(theme::PILL_RADIUS), BG);
+            p.rect_stroke(
+                b,
+                CornerRadius::same(theme::PILL_RADIUS),
+                Stroke::new(1.0, if resp.hovered() { ACCENT } else { LINE }),
+                StrokeKind::Inside,
+            );
+            p.text(
+                b.center(),
+                Align2::CENTER_CENTER,
+                label,
+                theme::semibold(19.0 * k),
+                TEXT,
+            );
+            if resp.clicked() {
+                pick = Some(i);
+            }
+        }
+        let action = match pick {
+            Some(0) => Some(FridgeAction::Face(id, name, c)),
+            Some(_) => Some(FridgeAction::Voice(id, name, c)),
+            None => None,
+        };
+        if action.is_some() || scrim.clicked() {
+            self.teach = None;
         }
         action
     }
