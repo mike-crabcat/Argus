@@ -33,6 +33,7 @@ async fn rewrite(
     now_ms: i64,
 ) -> Option<SearchQuery> {
     let agent = st.agent.as_ref()?.agent.as_ref().ok()?;
+    let tz = st.alerts.as_ref().map_or(chrono_tz::UTC, |a| a.tz);
     let plan = st.plan.as_ref().map(|p| p.get().plan);
     let places: Vec<String> = cameras
         .iter()
@@ -70,9 +71,9 @@ async fn rewrite(
             user: vec![Part::Text {
                 text: format!(
                     "Now: {} ({}).\nCameras:\n{}\n\nQuestion: {question}",
-                    crate::summaries::local_time(now_ms),
+                    crate::summaries::local_time(now_ms, tz),
                     chrono::DateTime::from_timestamp_millis(now_ms)
-                        .map(|t| t.with_timezone(&chrono::Local).to_rfc3339())
+                        .map(|t| t.with_timezone(&tz).to_rfc3339())
                         .unwrap_or_default(),
                     places.join("\n")
                 ),

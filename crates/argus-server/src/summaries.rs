@@ -46,6 +46,8 @@ pub struct Worker {
     /// Cameras' `context` lines from the config.
     pub contexts: HashMap<String, String>,
     pub paused_until: i64,
+    /// The home's timezone (`[alerts] timezone`), for the times in prompts.
+    pub tz: chrono_tz::Tz,
 }
 
 /// What one pass did.
@@ -57,11 +59,13 @@ pub struct Tick {
     pub capped: bool,
 }
 
-/// "Tuesday 18 November 2026, 13:05:12 AWST": local time for the model.
-pub fn local_time(ms: i64) -> String {
+/// "Tuesday 18 November 2026, 13:05:12 (UTC+08:00)": the home's local time
+/// for the model. Uses the configured timezone, not the server's, which is
+/// UTC in a container.
+pub fn local_time(ms: i64, tz: chrono_tz::Tz) -> String {
     chrono::DateTime::from_timestamp_millis(ms)
         .map(|t| {
-            t.with_timezone(&chrono::Local)
+            t.with_timezone(&tz)
                 .format("%A %-d %B %Y, %H:%M:%S (UTC%:z)")
                 .to_string()
         })
@@ -201,8 +205,8 @@ impl Worker {
             };
             let mut text = format!(
                 "Camera: {camera}\nTime: {} to {}\nThe camera's own detection: {}\n{place}\n",
-                local_time(first.start_ms),
-                local_time(group.last().unwrap().end_ms),
+                local_time(first.start_ms, self.tz),
+                local_time(group.last().unwrap().end_ms, self.tz),
                 labels.join(", "),
             );
             if group.len() > 1 {

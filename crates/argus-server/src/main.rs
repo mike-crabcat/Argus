@@ -631,6 +631,7 @@ async fn run(cfg: Config) -> Result<()> {
                     .collect(),
                 contexts: contexts.clone(),
                 paused_until: 0,
+                tz,
             };
             info!(gap_s = ac.summary_gap_seconds, "summarising events");
             background.push(tokio::spawn(worker.run()));

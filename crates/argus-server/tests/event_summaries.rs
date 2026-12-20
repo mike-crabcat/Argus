@@ -108,6 +108,7 @@ impl Setup {
             camera_gap_ms: Default::default(),
             contexts: Default::default(),
             paused_until: 0,
+            tz: chrono_tz::Australia::Perth,
         }
     }
 }
@@ -300,6 +301,11 @@ async fn summaries_merge_rate_limit_and_opt_out() {
         );
         assert!(
             text.contains("outside the building") && text.contains("facing south"),
+            "{text}"
+        );
+        // The home's time, not the server's (UTC in a container).
+        assert!(
+            text.contains("Friday 15 January 2027, 16:") && text.contains("(UTC+08:00)"),
             "{text}"
         );
         let images = door.messages[1]
