@@ -183,6 +183,9 @@ pub struct Voices {
     model: Arc<Mutex<Option<Embedder>>>,
     load_error: Mutex<Option<String>>,
     fetching: Mutex<Option<String>>,
+    /// When the last download failed.
+    failed_ms: Mutex<Option<i64>>,
+    model_url: Mutex<String>,
     enrols: Mutex<HashMap<String, Enrol>>,
     heard: Mutex<HashMap<String, Heard>>,
     /// Devices with speech being worked out right now.
@@ -297,6 +300,8 @@ impl Voices {
             model: Arc::new(Mutex::new(None)),
             load_error: Mutex::new(None),
             fetching: Mutex::new(None),
+            failed_ms: Mutex::new(None),
+            model_url: Mutex::new(MODEL_URL.to_owned()),
             enrols: Mutex::new(HashMap::new()),
             heard: Mutex::new(HashMap::new()),
             pending: Mutex::new(HashMap::new()),
@@ -307,6 +312,11 @@ impl Voices {
                 .user_agent("argus")
                 .build()?,
         }))
+    }
+
+    /// Where to download the model from (tests point it at a local server).
+    pub fn set_model_url(&self, url: &str) {
+        *self.model_url.lock().unwrap() = url.to_owned();
     }
 
     /// The household (for names).
@@ -408,11 +418,17 @@ impl Voices {
     // --- Enrolment ---
 
     /// One spoken sentence (16 kHz s16le) for `person`'s enrolment.
-    pub async fn enrol_clip(&self, person: &str, pcm: Vec<i16>, now_ms: i64) -> Result<EnrolStep> {
+    pub async fn enrol_clip(
+        self: &Arc<Self>,
+        person: &str,
+        pcm: Vec<i16>,
+        now_ms: i64,
+    ) -> Result<EnrolStep> {
         if let Some(h) = self.home.get() {
             anyhow::ensure!(h.person(person).is_some(), "there's nobody like that");
         }
-        anyhow::ensure!(self.ready(), "the voice model isn't downloaded yet");
+        // The first time, the model may still be on its way.
+        self.wait_for_model(Duration::from_secs(120)).await?;
         {
             let mut e = self.enrols.lock().unwrap();
             e.retain(|_, x| now_ms - x.touched_ms < ENROL_IDLE_MS);
@@ -608,6 +624,51 @@ impl Voices {
 
     // --- The model ---
 
+    /// Fetches the model in the background if voices are on and it isn't
+    /// here yet (or a fetch failed more than a minute ago), so nobody has
+    /// to find a download button before teaching their voice.
+    pub fn ensure_model(self: &Arc<Self>) {
+        if self.settings().enabled {
+            self.fetch_if_missing();
+        }
+    }
+
+    /// Starts the download unless the model is here, already coming, or
+    /// failed less than a minute ago.
+    fn fetch_if_missing(self: &Arc<Self>) {
+        if self.ready() {
+            return;
+        }
+        let failed_at = *self.failed_ms.lock().unwrap();
+        let busy = self.fetching.lock().unwrap().as_deref() == Some("downloading");
+        if busy || failed_at.is_some_and(|t| crate::now_ms() - t < 60_000) {
+            return;
+        }
+        let _ = self.fetch_model();
+    }
+
+    /// Waits (up to `wait`) for the model to arrive, starting the download
+    /// if need be.
+    pub async fn wait_for_model(self: &Arc<Self>, wait: Duration) -> Result<()> {
+        let deadline = tokio::time::Instant::now() + wait;
+        loop {
+            if self.ready() {
+                return Ok(());
+            }
+            // Teaching a voice fetches it even while recognition is off.
+            self.fetch_if_missing();
+            let f = self.fetching.lock().unwrap().clone();
+            if let Some(e) = f.filter(|f| f != "downloading") {
+                anyhow::bail!("Argus couldn't download its voice model: {e}");
+            }
+            anyhow::ensure!(
+                tokio::time::Instant::now() < deadline,
+                "Argus is still downloading its voice model; try again in a minute"
+            );
+            tokio::time::sleep(Duration::from_millis(500)).await;
+        }
+    }
+
     /// Downloads the model (in the background).
     pub fn fetch_model(self: &Arc<Self>) -> Result<()> {
         {
@@ -619,7 +680,8 @@ impl Voices {
         }
         let me = self.clone();
         tokio::spawn(async move {
-            match me.download(MODEL_URL).await {
+            let url = me.model_url.lock().unwrap().clone();
+            match me.download(&url).await {
                 Ok(()) => {
                     *me.load_error.lock().unwrap() = None;
                     *me.model.lock().unwrap() = None;
@@ -629,6 +691,7 @@ impl Voices {
                 Err(e) => {
                     warn!("voices: downloading the model: {e:#}");
                     *me.fetching.lock().unwrap() = Some(format!("{e:#}"));
+                    *me.failed_ms.lock().unwrap() = Some(crate::now_ms());
                 }
             }
         });
@@ -796,7 +859,11 @@ pub mod http {
     }
 
     pub async fn status(State(st): State<AppState>) -> Response {
-        reply(voices(&st).map(|v| v.status()))
+        reply(voices(&st).map(|v| {
+            // Anyone opening voices gets the model on its way.
+            v.ensure_model();
+            v.status()
+        }))
     }
 
     pub async fn put_settings(
@@ -996,6 +1063,48 @@ mod tests {
         assert!(v.forget("sarah").unwrap());
         assert!(!v.listening());
         assert!(!dir.path().join("voices/clips/sarah").exists());
+    }
+
+    #[tokio::test]
+    async fn teaching_a_voice_downloads_the_model_first() {
+        // A one-file web server standing in for GitHub.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let mut buf = [0u8; 1024];
+                let _ = sock.read(&mut buf).await;
+                let _ = sock
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 9\r\nConnection: close\r\n\r\nstand-in!")
+                    .await;
+            }
+        });
+        let dir = tempfile::tempdir().unwrap();
+        let v = Voices::with_factory(dir.path(), fake()).unwrap();
+        v.set_model_url(&format!("http://{addr}/model.onnx"));
+        assert!(!v.ready());
+        let s = v
+            .enrol_clip("sarah", say(220.0, 2.5, 0.3, 0.5), 1)
+            .await
+            .unwrap();
+        assert_eq!((s.hint, s.have), ("ok", 1));
+        assert!(v.ready());
+        assert_eq!(
+            std::fs::read(dir.path().join("voices/model.onnx")).unwrap(),
+            b"stand-in!"
+        );
+
+        // A model that can't be fetched says so, rather than blaming the mic.
+        let dir = tempfile::tempdir().unwrap();
+        let v = Voices::with_factory(dir.path(), fake()).unwrap();
+        v.set_model_url("http://127.0.0.1:9/nothing");
+        let e = v
+            .enrol_clip("sarah", say(220.0, 2.5, 0.3, 0.5), 1)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("couldn't download its voice model"), "{e}");
     }
 
     #[test]

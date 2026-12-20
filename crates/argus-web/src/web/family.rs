@@ -686,7 +686,9 @@ impl Family {
         ctx: &egui::Context,
     ) {
         let face_ready = faces.is_some_and(|f| f["ready"] == true);
-        let voice_ready = voices.is_some_and(|v| v["ready"] == true);
+        // Teaching a voice fetches the voice model if need be, so the
+        // buttons don't wait for it.
+        let voice_ready = voices.is_some_and(|v| v["enabled"] == true || v["ready"] == true);
         section(ui, "People");
         note(
             ui,

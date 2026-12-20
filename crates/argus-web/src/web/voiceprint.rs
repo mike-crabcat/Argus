@@ -50,10 +50,12 @@ fn call(name: &str, args: &[JsValue]) {
 /// What `window.argusVoiceprint` says now.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Now {
-    /// "idle", "starting", "ready", "recording", "checking", "saving",
-    /// "saved" or "error".
+    /// "idle", "starting", "preparing", "ready", "recording", "checking",
+    /// "saving", "saved" or "error".
     pub state: String,
     pub error: String,
+    /// "mic" when the microphone failed, "argus" when Argus did.
+    pub error_kind: String,
     /// Argus's last answer: "ok", "too_short", "too_quiet", "too_loud",
     /// "someone_else" (empty before the first sentence).
     pub hint: String,
@@ -72,6 +74,7 @@ pub fn now() -> Now {
     Now {
         state: s(&f, "state"),
         error: s(&f, "error"),
+        error_kind: s(&f, "errorKind"),
         hint: s(&step, "hint"),
         have: field(&step, "have").as_f64().unwrap_or(0.0) as usize,
         sentence: s(&f, "sentence"),
@@ -87,7 +90,12 @@ pub fn words(n: &Now, name: &str) -> (String, String) {
             "Thanks, Argus will know your voice now",
             "On the fridge, say “Hi Argus, remind me…” and it'll know it's you.",
         ),
-        "error" => ("The microphone didn't start".into(), n.error.clone()),
+        "error" if n.error_kind == "mic" => ("The microphone didn't start".into(), n.error.clone()),
+        "error" => ("Something went wrong in Argus".into(), n.error.clone()),
+        "preparing" => s(
+            "Getting ready",
+            "Argus is fetching what it needs to learn voices. This only happens once and takes a minute or so.",
+        ),
         "" | "idle" | "starting" => s(
             "Starting the microphone",
             "Allow the microphone if the browser asks.",
@@ -292,6 +300,16 @@ fn draw(ui: &mut egui::Ui, area: Rect, n: &Now, name: &str, colour: Color32) -> 
     if n.state == "error" {
         return cancel;
     }
+    if n.state == "preparing" {
+        // Nothing to read yet: a spinner while Argus fetches its model.
+        let r = Rect::from_center_size(
+            pos2(area.center().x, y + 40.0 * k),
+            vec2(40.0 * k, 40.0 * k),
+        );
+        ui.put(r, egui::Spinner::new().size(40.0 * k).color(ACCENT));
+        ui.ctx().request_repaint();
+        return cancel;
+    }
 
     // The sentence to read, big, on a card.
     let text = if n.sentence.is_empty() {
@@ -382,5 +400,13 @@ mod tests {
         );
         assert_eq!(words(&at("recording", "ok", 1), "Mia").0, "Listening…");
         assert!(words(&at("saved", "ok", 3), "Mia").1.contains("Hi Argus"));
+        assert_eq!(words(&at("preparing", "", 0), "Mia").0, "Getting ready");
+        // Only a microphone failure blames the microphone.
+        let mut n = at("error", "", 0);
+        n.error = "Argus couldn't download its voice model".into();
+        n.error_kind = "argus".into();
+        assert_eq!(words(&n, "Mia").0, "Something went wrong in Argus");
+        n.error_kind = "mic".into();
+        assert_eq!(words(&n, "Mia").0, "The microphone didn't start");
     }
 }
