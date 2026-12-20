@@ -38,8 +38,9 @@
   }
 
   const f = {
-    // "idle", "starting", "ready" (waiting for them to speak),
-    // "recording", "checking", "saving", "saved" or "error".
+    // "idle", "starting", "preparing" (Argus is fetching its voice
+    // model), "ready" (waiting for them to speak), "recording",
+    // "checking", "saving", "saved" or "error".
     state: "idle",
     // Argus's answer to the last sentence (see EnrolStep on the server).
     step: null,
@@ -48,6 +49,8 @@
     // How loud the microphone is now (0..1, for the meter).
     level: 0,
     error: "",
+    // What went wrong: "mic" (the microphone) or "argus" (the server).
+    errorKind: "",
     _person: "",
     _token: "",
     _mic: null,
@@ -72,8 +75,14 @@
       this.state = "starting";
       this.step = null;
       this.error = "";
+      this.errorKind = "";
+      let st;
       try {
-        const st = await (await fetch("/api/voices", { headers: this._auth() })).json();
+        st = await (await fetch("/api/voices", { headers: this._auth() })).json();
+      } catch (e) {
+        return this._fail("argus", "Argus didn't answer: " + String((e && e.message) || e));
+      }
+      try {
         this.sentence = (st.sentences && st.sentences[0]) || "";
         if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
           throw new Error("This browser can't use the microphone here (it needs https).");
@@ -90,13 +99,37 @@
         ctx.createMediaStreamSource(this._mic).connect(node);
         node.port.onmessage = (e) => this._chunk(new Int16Array(e.data));
       } catch (e) {
-        this.state = "error";
-        this.error = e && e.name === "NotAllowedError"
+        return this._fail("mic", e && e.name === "NotAllowedError"
           ? "Argus wasn't allowed to use the microphone."
-          : String((e && e.message) || e);
-        return;
+          : String((e && e.message) || e));
       }
-      this.state = "ready";
+      // The first time, Argus fetches its voice model (30 MB): wait here
+      // rather than fail on the first sentence. (If voices are switched
+      // off, the first sentence fetches it instead.)
+      const who = this._person;
+      const until = Date.now() + 5 * 60 * 1000;
+      while (st && st.enabled && !st.ready) {
+        this.state = "preparing";
+        if (st.fetching && st.fetching !== "downloading") {
+          return this._fail("argus", "Argus couldn't download its voice model: " + st.fetching);
+        }
+        if (Date.now() > until) {
+          return this._fail("argus", "Argus is still downloading its voice model. Try again in a few minutes.");
+        }
+        await new Promise((r) => setTimeout(r, 2000));
+        if (this._person !== who || this.state !== "preparing") return;
+        try {
+          st = await (await fetch("/api/voices", { headers: this._auth() })).json();
+        } catch (e) { /* try again */ }
+      }
+      if (this.state === "starting" || this.state === "preparing") this.state = "ready";
+    },
+
+    _fail(kind, msg) {
+      this.state = "error";
+      this.errorKind = kind;
+      this.error = msg;
+      this._release();
     },
 
     // Every 80 ms of sound: find where a sentence starts and ends.
@@ -155,9 +188,7 @@
         if (this.step.done) return this.save();
         if (this.state === "checking") this.state = "ready";
       } catch (e) {
-        this.state = "error";
-        this.error = String((e && e.message) || e);
-        this._release();
+        this._fail("argus", String((e && e.message) || e));
       }
     },
 
@@ -169,8 +200,7 @@
         if (!r.ok) throw new Error((await r.text()) || "Argus said " + r.status);
         this.state = "saved";
       } catch (e) {
-        this.state = "error";
-        this.error = String((e && e.message) || e);
+        this._fail("argus", String((e && e.message) || e));
       }
     },
 
@@ -186,7 +216,7 @@
 
     // Stops the microphone; `cancel` also tells Argus to drop what it has.
     stop(cancel) {
-      const was = ["starting", "ready", "recording", "checking"].includes(this.state);
+      const was = ["starting", "preparing", "ready", "recording", "checking"].includes(this.state);
       this._release();
       if (cancel !== false && was && this._person) {
         fetch(this._url(), { method: "DELETE", headers: this._auth() }).catch(() => {});
@@ -194,6 +224,7 @@
       this.state = "idle";
       this.step = null;
       this.error = "";
+      this.errorKind = "";
     },
   };
   window.argusVoiceprint = f;

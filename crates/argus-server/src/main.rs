@@ -513,6 +513,9 @@ async fn run(cfg: Config) -> Result<()> {
         )?);
         faces.set_home(home.clone());
         voices.set_home(home.clone());
+        // The voice model is small (30 MB): fetch it now, not when someone
+        // first tries to teach their voice.
+        voices.ensure_model();
         let lists = Arc::new(argus_server::lists::Lists::open(
             &cfg.storage.root,
             chrono::Utc::now().timestamp_millis(),
