@@ -40,6 +40,7 @@ async fn server(public_url: Option<&str>) -> Server {
         reminders: None,
         voice: None,
         doorbell: None,
+        greeter: None,
         wake: None,
         faces: None,
         voices: None,

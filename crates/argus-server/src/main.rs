@@ -716,6 +716,12 @@ async fn run(cfg: Config) -> Result<()> {
         ));
         // Doorbell presses, straight from the doorbell camera.
         let doorbell = Arc::new(argus_server::doorbell::Doorbell::default());
+        let voice = Arc::new(argus_server::voice::Voice::open(
+            &cfg.storage.root,
+            argus_server::voice::API_URL,
+        )?);
+        // Answering the door through the doorbell's speaker.
+        let greeter = argus_server::greeter::Greeter::open(&cfg.storage.root)?;
         {
             let mut apis = std::collections::HashMap::new();
             for cam in &cfg.cameras {
@@ -723,6 +729,18 @@ async fn run(cfg: Config) -> Result<()> {
                     apis.insert(cam.name.clone(), (ev.base, ev.user, ev.password));
                 }
             }
+            greeter.wire(argus_server::greeter::Wiring {
+                live: live.clone(),
+                voice: voice.clone(),
+                faces: Some(faces.clone()),
+                home: home.clone(),
+                notifier: Some(alerts.notifier.clone()),
+                snapshots: snapshots.clone(),
+                apis: apis.clone(),
+                events_dir: cfg.storage.root.join("events"),
+                tz,
+                api_url: argus_server::voice::API_URL.into(),
+            });
             background.push(doorbell.clone().spawn(
                 home.clone(),
                 apis,
@@ -732,6 +750,7 @@ async fn run(cfg: Config) -> Result<()> {
                     stills: still_starters.clone(),
                     faces: Some(faces.clone()),
                     home: Some(home.clone()),
+                    greeter: Some(greeter.clone()),
                 },
             ));
         }
@@ -765,11 +784,9 @@ async fn run(cfg: Config) -> Result<()> {
             calendar: Some(calendar),
             lists: Some(lists),
             reminders: Some(reminders),
-            voice: Some(Arc::new(argus_server::voice::Voice::open(
-                &cfg.storage.root,
-                argus_server::voice::API_URL,
-            )?)),
+            voice: Some(voice),
             doorbell: Some(doorbell),
+            greeter: Some(greeter),
             faces: Some(faces.clone()),
             voices: Some(voices.clone()),
             zones: Some(zones.clone()),

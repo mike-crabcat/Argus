@@ -58,6 +58,7 @@ async fn server_with(web_root: Option<std::path::PathBuf>) -> (String, Arc<LiveS
         reminders: None,
         voice: None,
         doorbell: None,
+        greeter: None,
         wake: None,
         faces: None,
         voices: None,

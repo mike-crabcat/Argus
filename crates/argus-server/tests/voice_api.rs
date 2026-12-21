@@ -127,6 +127,7 @@ async fn server_with(openai: &str, dir: tempfile::TempDir, voices: Option<Arc<Vo
             Voice::open(dir.path(), &format!("{openai}/v1")).unwrap(),
         )),
         doorbell: None,
+        greeter: None,
         wake: None,
         faces: None,
         voices,

@@ -99,6 +99,7 @@ async fn garage_api() {
         reminders: None,
         voice: None,
         doorbell: None,
+        greeter: None,
         wake: None,
         faces: None,
         voices: None,

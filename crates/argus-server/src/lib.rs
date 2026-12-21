@@ -13,6 +13,7 @@ pub mod doorbell;
 pub mod doortest;
 pub mod faces;
 pub mod garage;
+pub mod greeter;
 pub mod home;
 pub mod http;
 pub mod lists;

@@ -501,6 +501,10 @@ impl Canceller {
         Ok(Canceller { tx, out, delay_us })
     }
 
+    pub(crate) fn tx_clone(&self) -> std::sync::mpsc::Sender<(i64, Vec<f32>)> {
+        self.tx.clone()
+    }
+
     /// Mic samples (16 kHz) that were heard starting at `at_us`.
     pub fn push(&self, at_us: i64, samples: Vec<f32>) {
         let _ = self.tx.send((at_us, samples));
