@@ -78,6 +78,12 @@ struct Shared {
     /// The event showing, and who Argus thinks it is.
     visitor_event: Option<i64>,
     visitor_who: Option<crate::home::EventWho>,
+    /// `/api/greeter`, while someone is at the door.
+    greeter: Option<serde_json::Value>,
+    /// The event whose greeter news was last said out loud.
+    announced: Option<(i64, String)>,
+    /// This is the fridge (only it says the greeter's news out loud).
+    is_fridge: bool,
     /// The calendar, and the events from today to the day after tomorrow.
     cal: Option<CalStatus>,
     events: Vec<Event>,
@@ -168,6 +174,7 @@ impl Fridge {
             };
             g
         };
+        self.follow_greeter(token.clone(), ctx);
         let alive = {
             let sh = self.shared.clone();
             move || sh.borrow().generation == generation
@@ -343,6 +350,54 @@ impl Fridge {
         }
     }
 
+    /// Follows the door greeter: often while someone's at the door.
+    fn follow_greeter(&self, token: Option<String>, ctx: &egui::Context) {
+        let (sh, ctx) = (self.shared.clone(), ctx.clone());
+        let generation = sh.borrow().generation;
+        wasm_bindgen_futures::spawn_local(async move {
+            while sh.borrow().generation == generation {
+                let showing = sh.borrow().visitor.is_some();
+                match get_text("/api/greeter", token.as_deref()).await {
+                    Ok(b) => {
+                        let v: Option<serde_json::Value> = serde_json::from_str(&b).ok();
+                        let mut s = sh.borrow_mut();
+                        let busy = v.as_ref().is_some_and(|v| {
+                            matches!(v["status"]["state"].as_str(), Some("waiting" | "talking"))
+                        });
+                        // The greeter answering pops the door up too.
+                        if busy
+                            && s.visitor.is_none()
+                            && let Some(cam) =
+                                v.as_ref().and_then(|v| v["status"]["camera"].as_str())
+                        {
+                            s.visitor = Some((cam.to_owned(), now_ms()));
+                        }
+                        // Say who it is, once per visitor.
+                        if let Some(v) = &v {
+                            let st = &v["status"];
+                            let told = st["told"] == true
+                                && v["settings"]["announce_fridge"] == true
+                                && s.is_fridge;
+                            let ev = st["event"].as_i64().unwrap_or(0);
+                            let name = st["visitor"]["name"].as_str().unwrap_or("").to_owned();
+                            if told && s.announced.as_ref() != Some(&(ev, name.clone())) {
+                                s.announced = Some((ev, name));
+                                let text = greeter_news(st);
+                                voice::announce(&text);
+                            }
+                        }
+                        s.greeter = v;
+                        drop(s);
+                        ctx.request_repaint();
+                    }
+                    Err(e) if e == UNAUTHORIZED => return,
+                    Err(_) => {}
+                }
+                sleep_ms(if showing { 1_000 } else { 3_000 }).await;
+            }
+        });
+    }
+
     /// Reads the calendar, reminders and lists again now (after a change
     /// in a panel).
     pub fn poke_calendar(&self) {
@@ -423,6 +478,7 @@ impl Fridge {
     ) -> Option<FridgeAction> {
         BUTTONS.with(|b| b.borrow_mut().clear());
         self.can_teach = admin || fridge;
+        self.shared.borrow_mut().is_fridge = fridge;
         let p = ui.painter_at(area);
         p.rect_filled(area, CornerRadius::ZERO, BG);
         let touched = ui.input(|i| i.pointer.any_pressed());
@@ -1484,6 +1540,7 @@ impl Fridge {
                 );
             }
         }
+        self.greeter_card(ui, &p, r, k);
         // Close, top right.
         let g = p.layout_no_wrap("Close".into(), theme::regular(17.0 * k), TEXT);
         let cr = Rect::from_center_size(
@@ -1569,6 +1626,157 @@ impl Fridge {
         }
         None
     }
+}
+
+impl Fridge {
+    /// The greeter's card over the door's video: what Argus has found
+    /// out, the last few things said, and the house's answers.
+    fn greeter_card(&mut self, ui: &mut egui::Ui, p: &egui::Painter, video: Rect, k: f32) {
+        let g = self.shared.borrow().greeter.clone();
+        let Some(g) = g else { return };
+        let st = &g["status"];
+        let state = st["state"].as_str().unwrap_or("");
+        let (st, live) = match state {
+            "waiting" | "talking" => (st.clone(), true),
+            // The call just ended: keep showing what was found.
+            _ if st["last"].is_object()
+                && st["last"]["event"].as_i64().is_some()
+                && st["last"]["event"].as_i64() == self.shared.borrow().visitor_event =>
+            {
+                (st["last"].clone(), false)
+            }
+            _ => return,
+        };
+        let w = (video.width() * 0.9).min(760.0 * k);
+        let mut lines: Vec<(String, Color32, f32)> = Vec::new();
+        let headline = if st["told"] == true {
+            greeter_news(&st)
+        } else if state == "waiting" {
+            "Someone rang. Argus will answer in a moment unless you get it.".into()
+        } else if live {
+            "Argus is talking to them…".into()
+        } else {
+            "Argus talked to them.".into()
+        };
+        lines.push((headline, TEXT, 20.0));
+        let said: Vec<&serde_json::Value> = st["lines"].as_array().into_iter().flatten().collect();
+        for l in said.iter().rev().take(3).rev() {
+            let who = match l["who"].as_str() {
+                Some("visitor") => "Them",
+                Some("house") => "You",
+                _ => "Argus",
+            };
+            let t = format!("{who}: {}", l["text"].as_str().unwrap_or(""));
+            lines.push((t, TEXT_2, 15.0));
+        }
+        if let Some(a) = st["answer"].as_str() {
+            lines.push((format!("Answered: {a}"), ACCENT, 15.0));
+        }
+        // Lay the text out to measure the card.
+        let galleys: Vec<_> = lines
+            .into_iter()
+            .map(|(t, c, size)| p.layout(t, theme::regular(size * k), c, w - 40.0 * k))
+            .collect();
+        let buttons: &[(&str, &str)] = match (state, live) {
+            ("waiting", true) => &[("I'll get it", "got_it")],
+            ("talking", true) => &[
+                ("Coming", "coming"),
+                ("Leave it at the door", "leave_it"),
+                ("Can't come now", "cant_come"),
+                ("Hang up", "end"),
+            ],
+            _ => &[],
+        };
+        let text_h: f32 = galleys.iter().map(|g| g.size().y + 6.0 * k).sum();
+        let bh = if buttons.is_empty() { 0.0 } else { 54.0 * k };
+        let h = text_h + bh + 32.0 * k;
+        let card = Rect::from_min_size(
+            pos2(video.center().x - w / 2.0, video.bottom() - h - 16.0 * k),
+            vec2(w, h),
+        );
+        p.rect_filled(
+            card,
+            CornerRadius::same(theme::TILE_RADIUS),
+            BG.linear_multiply(0.92),
+        );
+        p.rect_stroke(
+            card,
+            CornerRadius::same(theme::TILE_RADIUS),
+            Stroke::new(1.0, LINE),
+            StrokeKind::Inside,
+        );
+        let mut y = card.top() + 16.0 * k;
+        for g in galleys {
+            let gh = g.size().y;
+            p.galley(pos2(card.left() + 20.0 * k, y), g, TEXT);
+            y += gh + 6.0 * k;
+        }
+        let mut x = card.left() + 20.0 * k;
+        let mut pressed = None;
+        for (label, action) in buttons {
+            let g = p.layout_no_wrap((*label).into(), theme::regular(16.0 * k), TEXT);
+            let r =
+                Rect::from_min_size(pos2(x, y + 6.0 * k), vec2(g.size().x + 36.0 * k, 42.0 * k));
+            x = r.right() + 10.0 * k;
+            let key = format!("greeter-{action}");
+            let resp = ui.interact(r, ui.scope_id().with(&key), Sense::click());
+            remember(&key, r);
+            p.rect_filled(r, CornerRadius::same(theme::PILL_RADIUS), SURFACE);
+            p.rect_stroke(
+                r,
+                CornerRadius::same(theme::PILL_RADIUS),
+                Stroke::new(1.0, ACCENT),
+                StrokeKind::Inside,
+            );
+            p.galley(r.center() - g.size() / 2.0, g, TEXT);
+            if resp.clicked() {
+                pressed = Some(*action);
+            }
+        }
+        if let Some(action) = pressed {
+            let token = self.token.clone();
+            let sh = self.shared.clone();
+            let body = serde_json::json!({ "action": action }).to_string();
+            wasm_bindgen_futures::spawn_local(async move {
+                if let Ok(b) =
+                    super::request("POST", "/api/greeter/answer", Some(&body), token.as_deref())
+                        .await
+                {
+                    sh.borrow_mut().greeter = serde_json::from_str(&b).ok();
+                }
+            });
+        }
+    }
+}
+
+/// What the greeter found out, in a sentence: "Dave from Acme Plumbing is
+/// at the door. Says: the boiler. Face not recognised."
+fn greeter_news(st: &serde_json::Value) -> String {
+    let v = &st["visitor"];
+    let name = v["name"].as_str();
+    let from = v["from"].as_str();
+    let who = match (name, from) {
+        (Some(n), Some(f)) => format!("{n} from {f}"),
+        (Some(n), None) => n.to_owned(),
+        (None, Some(f)) => format!("Someone from {f}"),
+        (None, None) => "Someone".into(),
+    };
+    let mut t = format!("{who} is at the door.");
+    if let Some(r) = v["reason"].as_str() {
+        t.push_str(&format!(" Says: {r}."));
+    }
+    if let Some(m) = v["message"].as_str() {
+        t.push_str(&format!(" Message: {m}."));
+    }
+    let f = &st["face"];
+    if let Some(h) = f["household"].as_str() {
+        t.push_str(&format!(" It's {h}."));
+    } else if let Some(m) = f["maybe"].as_str() {
+        t.push_str(&format!(" Looks like {m}, not sure."));
+    } else if f["seen"].as_str().is_some_and(|s| s != "none") {
+        t.push_str(" Face not recognised.");
+    }
+    t
 }
 
 /// The largest size with `aspect` that fits in `room`.

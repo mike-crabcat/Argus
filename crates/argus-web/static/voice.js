@@ -511,5 +511,18 @@
     } catch (_) {}
   };
 
+  // Says who's at the door (the greeter's news), after the ding-dong,
+  // in the browser's own voice.
+  v.announce = function (text) {
+    try {
+      v.ding();
+      const synth = window.speechSynthesis;
+      if (!synth || !text) return;
+      const u = new SpeechSynthesisUtterance(text);
+      u.rate = 1.0;
+      setTimeout(() => synth.speak(u), 1200);
+    } catch (_) {}
+  };
+
   window.argusVoice = v;
 })();

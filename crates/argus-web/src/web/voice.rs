@@ -85,6 +85,11 @@ pub fn ding() {
     call("ding", None);
 }
 
+/// Ding-dong, then says `text` out loud (who's at the door).
+pub fn announce(text: &str) {
+    call("announce", Some(text));
+}
+
 /// Listens for the wake word (if it's on in Settings > Voice), from now on.
 pub fn listen(token: Option<&str>) {
     call("listen", Some(token.unwrap_or_default()));
