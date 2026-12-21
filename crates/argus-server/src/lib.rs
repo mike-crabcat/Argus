@@ -1,6 +1,8 @@
+pub mod adpcm;
 pub mod agent;
 pub mod alerts;
 pub mod alerts_api;
+pub mod baichuan;
 pub mod brief;
 pub mod calendar;
 pub mod config;

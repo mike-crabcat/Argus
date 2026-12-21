@@ -31,6 +31,9 @@ enum Command {
     /// Argus's Zigbee network: see who's on it, or let new devices join.
     #[command(subcommand)]
     Zigbee(ZigbeeCommand),
+    /// The doorbell's speaker, over Reolink's own protocol (port 9000).
+    #[command(subcommand)]
+    Doorbell(DoorbellCommand),
     /// Exit 0 if the server from this config answers /healthz (for Docker's
     /// HEALTHCHECK; the image has no curl).
     Healthcheck,
@@ -56,6 +59,15 @@ enum EventCommand {
     Watch {
         #[arg(long, default_value_t = 10)]
         seconds: u64,
+    },
+}
+
+#[derive(Subcommand)]
+enum DoorbellCommand {
+    /// Log in and ask what audio the speaker takes. Plays nothing.
+    Ability {
+        #[arg(long, default_value = "doorbell")]
+        camera: String,
     },
 }
 
@@ -103,6 +115,46 @@ async fn main() -> Result<()> {
         }
         Command::Event(EventCommand::Watch { seconds }) => watch(&cfg, seconds).await,
         Command::Zigbee(c) => zigbee_cli(&cfg, c).await,
+        Command::Doorbell(c) => doorbell_cli(&cfg, c).await,
+    }
+}
+
+/// The host, user and password of a Reolink camera in the config.
+fn reolink_login(cfg: &Config, camera: &str) -> Result<(String, String, String)> {
+    let cam = cfg
+        .cameras
+        .iter()
+        .find(|c| c.name == camera)
+        .with_context(|| format!("no camera {camera:?} in the config"))?;
+    let ev = cam
+        .reolink_events()?
+        .with_context(|| format!("{camera} isn't a Reolink camera"))?;
+    let host = ev
+        .base
+        .host_str()
+        .context("the camera has no host")?
+        .to_owned();
+    Ok((host, ev.user, ev.password))
+}
+
+async fn doorbell_cli(cfg: &Config, cmd: DoorbellCommand) -> Result<()> {
+    use argus_server::baichuan::Conn;
+    match cmd {
+        DoorbellCommand::Ability { camera } => {
+            let (host, user, password) = reolink_login(cfg, &camera)?;
+            let mut c = Conn::login(&host, &user, &password).await?;
+            println!(
+                "logged in to {camera} ({host}), encryption {:?}",
+                match c.crypto() {
+                    argus_server::baichuan::Crypto::Aes(_) => "AES",
+                    argus_server::baichuan::Crypto::Xor => "XOR",
+                    argus_server::baichuan::Crypto::None => "none",
+                }
+            );
+            let f = c.talk_ability().await?;
+            println!("{f:#?}");
+            Ok(())
+        }
     }
 }
 
