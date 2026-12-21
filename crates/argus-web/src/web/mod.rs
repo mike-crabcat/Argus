@@ -2,7 +2,6 @@
 
 mod alerts;
 mod app;
-mod cars;
 mod face;
 mod family;
 mod fridge;
@@ -22,6 +21,7 @@ mod tile;
 mod voice;
 mod voiceprint;
 mod zigbee;
+mod zones;
 
 use wasm_bindgen::prelude::*;
 use wasm_bindgen_futures::JsFuture;

@@ -129,7 +129,7 @@ pub struct App {
     zigbee: Zigbee,
     /// What the model costs, per day (admin only).
     spend: Spend,
-    cars: super::cars::Cars,
+    zones: super::zones::ZonesPanel,
     /// Opened from a spend notification: show the Spend panel once
     /// signed in.
     open_spend: bool,
@@ -232,7 +232,7 @@ impl App {
             phones_loaded: false,
             zigbee: Zigbee::default(),
             spend: Spend::default(),
-            cars: Default::default(),
+            zones: Default::default(),
             open_spend,
             garage: Garage::default(),
             garage_tile: None,
@@ -544,7 +544,7 @@ impl App {
         self.garage.close();
         self.zigbee.close();
         self.spend.close();
-        self.cars.close();
+        self.zones.close();
         self.family.close();
         self.phones.open = false;
     }
@@ -625,7 +625,9 @@ impl App {
             Setting::Voice => self.family.show(self.token.clone(), ctx, Part::Voice),
             Setting::Phones => self.phones.show(self.token.clone(), ctx),
             Setting::Spend => self.spend.show(self.token.clone(), ctx),
-            Setting::Driveway => self.cars.show(self.camera_names(), self.token.clone(), ctx),
+            Setting::Detection => self
+                .zones
+                .show(self.camera_names(), self.token.clone(), ctx),
             Setting::Stats => self.show_stats = !self.show_stats,
             Setting::SignOut => self.sign_out(rs),
             Setting::Face => {
@@ -668,8 +670,8 @@ impl App {
             })
         } else if self.spend.is_open() {
             Some(Setting::Spend)
-        } else if self.cars.is_open() {
-            Some(Setting::Driveway)
+        } else if self.zones.is_open() {
+            Some(Setting::Detection)
         } else if self.phones.open {
             Some(Setting::Phones)
         } else {
@@ -696,7 +698,7 @@ impl App {
         }
         if admin {
             rows.push(row(Setting::House, String::new(), TEXT_2));
-            rows.push(row(Setting::Driveway, String::new(), TEXT_2));
+            rows.push(row(Setting::Detection, String::new(), TEXT_2));
             rows.push(row(Setting::Family, String::new(), TEXT_2));
             rows.push(row(Setting::Calendar, String::new(), TEXT_2));
             let n = self.phones.count();
@@ -1034,7 +1036,7 @@ impl App {
             },
             "zigbee": self.zigbee.stats(),
             "spend": self.spend.stats(),
-            "cars": self.cars.stats(),
+            "zones": self.zones.stats(),
             "garage": self.garage.stats(),
             "today": self.today,
             "fridge_device": self.fridge_device,
@@ -1930,14 +1932,14 @@ impl eframe::App for App {
                     self.spend.ui(ui, r, token.clone());
                 });
         }
-        if self.cars.is_open() {
-            let r = panel(super::cars::WIDTH);
-            egui::Area::new(egui::Id::unique("argus-cars"))
+        if self.zones.is_open() {
+            let r = panel(super::zones::WIDTH);
+            egui::Area::new(egui::Id::unique("argus-zones"))
                 .order(egui::Order::Foreground)
                 .fixed_pos(r.min)
                 .show(ctx, |ui| {
                     ui.set_min_size(r.size());
-                    self.cars.ui(ui, r, token.clone());
+                    self.zones.ui(ui, r, token.clone());
                 });
         }
         if self.garage.is_open() {

@@ -26,6 +26,7 @@ use tracing::{info, warn};
 
 use crate::live::LiveStream;
 use crate::recorder::StreamEvent;
+use crate::zones::Verdict;
 
 /// How often counters are logged, unless `[detect] log_seconds` says.
 static REPORT_EVERY: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(600);
@@ -290,20 +291,21 @@ struct Spell {
     flushed_us: i64,
     /// The smoothed floor position so far.
     at: Option<argus_plan::Point>,
-    /// A car on a camera with a car area: no event until it arrives.
-    arriving: Option<Arriving>,
+    /// Moving where it doesn't count (yet): no event until it does.
+    waiting: Option<Waiting>,
 }
 
-/// A car being watched for pulling into the camera's car area.
-struct Arriving {
-    /// When its moving spell started (the event's start, if it arrives).
+/// A track that moves where the camera's zones or limits don't let it
+/// count yet (a car passing the driveway, a person on a blocked footpath).
+struct Waiting {
+    /// When its moving spell started (the event's start, if it counts).
     start_ms: i64,
-    /// It has been seen outside the area (so it came from elsewhere, not
-    /// a parked car moving off).
+    /// It has been seen outside any zone that wants it to stop (so in
+    /// one it came from elsewhere, and isn't a parked car moving off).
     outside: bool,
 }
 
-/// How long a car must have stood still in the car area to have arrived.
+/// How long a thing must have stood still in a zone that wants it to stop.
 pub const SETTLE_US: i64 = 3_000_000;
 
 /// How much each new floor position counts against the path so far
@@ -325,10 +327,10 @@ pub struct Tracking {
     /// Placed cameras by name, with their level, as of `plan_version`.
     placed: HashMap<String, (i64, argus_plan::CameraPlacement)>,
     plan_version: Option<u64>,
-    car_areas: Option<Arc<crate::car_areas::CarAreas>>,
-    /// Each camera's car area, as of `areas_version`.
-    areas: HashMap<String, crate::car_areas::Area>,
-    areas_version: Option<u64>,
+    zones: Option<Arc<crate::zones::Zones>>,
+    /// Each camera's rules, as of `rules_version`.
+    rules: HashMap<String, crate::zones::Rules>,
+    rules_version: Option<u64>,
 }
 
 fn ms(us: i64) -> i64 {
@@ -345,28 +347,28 @@ impl Tracking {
             plan,
             placed: HashMap::new(),
             plan_version: None,
-            car_areas: None,
-            areas: HashMap::new(),
-            areas_version: None,
+            zones: None,
+            rules: HashMap::new(),
+            rules_version: None,
         }
     }
 
-    /// Cars on a camera with a car area only become events once they pull
-    /// into it and stop (see [`crate::car_areas`]).
-    pub fn with_car_areas(mut self, areas: Arc<crate::car_areas::CarAreas>) -> Self {
-        self.car_areas = Some(areas);
+    /// Events keep to each camera's kinds, zones and limits (see
+    /// [`crate::zones`]); a camera with a zone has its events made here.
+    pub fn with_zones(mut self, zones: Arc<crate::zones::Zones>) -> Self {
+        self.zones = Some(zones);
         self
     }
 
-    /// Re-reads the car areas when they have changed.
-    fn refresh_areas(&mut self) {
-        let Some(store) = &self.car_areas else { return };
+    /// Re-reads the cameras' rules when they have changed.
+    fn refresh_rules(&mut self) {
+        let Some(store) = &self.zones else { return };
         let v = store.version();
-        if self.areas_version == Some(v) {
+        if self.rules_version == Some(v) {
             return;
         }
-        self.areas_version = Some(v);
-        self.areas = store.all().into_iter().collect();
+        self.rules_version = Some(v);
+        self.rules = store.all().into_iter().collect();
     }
 
     /// Re-reads camera placements when the plan has changed.
@@ -413,7 +415,7 @@ impl Tracking {
             return;
         }
         self.refresh_plan();
-        self.refresh_areas();
+        self.refresh_rules();
         let placed = self
             .placed
             .get(&*f.camera)
@@ -423,11 +425,16 @@ impl Tracking {
         let Some(c) = self.cameras.get_mut(&f.camera) else {
             return;
         };
-        // With a car area Argus makes this camera's events (in place of the
-        // camera's own), and cars wait to arrive in it before they count.
-        let area = self.areas.get(&*f.camera);
-        let mode = if area.is_some() { Mode::Events } else { c.mode };
-        let watch = |t: &argus_detect::track::Track| area.filter(|_| t.label == "vehicle");
+        // With a zone Argus makes this camera's events (in place of the
+        // camera's own); things wait until the rules let them count.
+        let default_rules = crate::zones::Rules::default();
+        let rules = self.rules.get(&*f.camera).unwrap_or(&default_rules);
+        let mode = if rules.zones.is_empty() {
+            c.mode
+        } else {
+            Mode::Events
+        };
+        let judge = |t: &argus_detect::track::Track| judge(rules, t, size);
         // A track's box (and where it stands, if calibrated).
         let make = |t: &argus_detect::track::Track, at: &mut Option<argus_plan::Point>| {
             let mut b = tbox(t);
@@ -456,12 +463,15 @@ impl Tracking {
             let r = match ch {
                 Change::Moving(t) => {
                     let start = ms(t.moving_since_us.unwrap_or(t.last_us));
-                    let arriving = watch(&t).map(|a| Arriving {
-                        start_ms: start,
-                        outside: !in_area(a, &t, size),
-                    });
+                    let waiting = match (mode, judge(&t)) {
+                        (Mode::Events, Verdict::Yes) | (Mode::Shadow, _) => None,
+                        (Mode::Events, v) => Some(Waiting {
+                            start_ms: start,
+                            outside: v == Verdict::No,
+                        }),
+                    };
                     let event_id = match mode {
-                        Mode::Events if arriving.is_some() => None,
+                        Mode::Events if waiting.is_some() => None,
                         Mode::Events => index
                             .add_event(&f.camera, start, ms(t.last_us), "argus", t.label)
                             .ok(),
@@ -495,25 +505,17 @@ impl Tracking {
                                 boxes: vec![first],
                                 flushed_us: t.last_us,
                                 at,
-                                arriving,
+                                waiting,
                             },
                         );
                     })
                 }
                 Change::StillMoving(t) => match c.spells.get_mut(&t.id) {
                     Some(s) => {
-                        if let Some(a) = watch(&t) {
+                        if s.waiting.is_some() {
                             let settled = t.moved_us.is_some_and(|m| f.wall_us - m >= SETTLE_US);
-                            arrive(
-                                &index,
-                                &f.camera,
-                                c.on_event.as_ref(),
-                                s,
-                                &t,
-                                a,
-                                size,
-                                settled,
-                            );
+                            let v = judge(&t);
+                            arrive(&index, &f.camera, c.on_event.as_ref(), s, &t, v, settled);
                         }
                         let b = make(&t, &mut s.at);
                         s.boxes.push(b);
@@ -528,17 +530,9 @@ impl Tracking {
                 },
                 Change::Stopped(t) => match c.spells.remove(&t.id) {
                     Some(mut s) => {
-                        if let Some(a) = watch(&t) {
-                            arrive(
-                                &index,
-                                &f.camera,
-                                c.on_event.as_ref(),
-                                &mut s,
-                                &t,
-                                a,
-                                size,
-                                true,
-                            );
+                        if s.waiting.is_some() {
+                            let v = judge(&t);
+                            arrive(&index, &f.camera, c.on_event.as_ref(), &mut s, &t, v, true);
                         }
                         let end = ms(t.last_us);
                         s.boxes.retain(|b| b.t_ms <= end);
@@ -555,45 +549,52 @@ impl Tracking {
     }
 }
 
-/// Whether the bottom centre of `t`'s box (where a car meets the ground)
-/// is in `area`. `size` is the picture's, in pixels.
-fn in_area(area: &[[f32; 2]], t: &argus_detect::track::Track, size: (f64, f64)) -> bool {
+/// Whether `t` counts by `rules` as it is now: where it meets the ground
+/// (its feet, or the bottom centre of its box), how sure the model is and
+/// how big it is. `size` is the picture's, in pixels.
+fn judge(rules: &crate::zones::Rules, t: &argus_detect::track::Track, size: (f64, f64)) -> Verdict {
     let b = t.bbox;
-    let p = [((b[0] + b[2]) / 2.0) / size.0 as f32, b[3] / size.1 as f32];
-    crate::car_areas::contains(area, p)
+    let foot = t.foot.unwrap_or([(b[0] + b[2]) / 2.0, b[3]]);
+    let at = [foot[0] / size.0 as f32, foot[1] / size.1 as f32];
+    let height = (b[3] - b[1]) / size.1 as f32;
+    rules.judge(t.label, t.best_score, height, at)
 }
 
-/// A car being watched (`s.arriving`) becomes an event once it is in the
-/// car area, `settled` there, having come from outside it.
-#[allow(clippy::too_many_arguments)]
+/// A waiting track (`s.waiting`) becomes an event once the rules say it
+/// counts (`v`): at once, or in a zone that wants it to stop, once it is
+/// `settled` there having come from outside it.
 fn arrive(
     index: &Index,
     camera: &str,
     on_event: Option<&OnEvent>,
     s: &mut Spell,
     t: &argus_detect::track::Track,
-    area: &[[f32; 2]],
-    size: (f64, f64),
+    v: Verdict,
     settled: bool,
 ) {
-    let Some(a) = &mut s.arriving else { return };
-    let inside = in_area(area, t, size);
-    if !inside {
-        a.outside = true;
-        return;
+    let Some(w) = &mut s.waiting else { return };
+    match v {
+        Verdict::Yes => {}
+        Verdict::IfItStops if settled && w.outside => {}
+        Verdict::IfItStops => return,
+        Verdict::No => {
+            w.outside = true;
+            return;
+        }
     }
-    if !(settled && a.outside) {
-        return;
-    }
-    let start = a.start_ms;
-    s.arriving = None;
+    let start = w.start_ms;
+    s.waiting = None;
     let r = index
         .add_event(camera, start, ms(t.last_us), "argus", t.label)
         .and_then(|id| index.set_track_event(s.track_id, id).map(|_| id));
     match r {
         Ok(id) => {
             s.event_id = Some(id);
-            info!(camera, "event started (car pulled in)");
+            info!(
+                camera,
+                label = t.label,
+                "event started (detection, once it counted)"
+            );
             if let Some(cb) = on_event {
                 cb(id);
             }
@@ -1127,19 +1128,31 @@ mod tests {
         }
     }
 
+    /// The driveway: the lower middle of the picture, where cars count
+    /// once they stop. The street runs across at y = 240 px (0.36), above.
+    fn driveway() -> crate::zones::Rules {
+        crate::zones::Rules {
+            zones: vec![crate::zones::Zone {
+                name: "Driveway".into(),
+                mode: crate::zones::Mode::Allow,
+                kinds: ["vehicle".to_string()].into(),
+                must_stop: true,
+                points: vec![[0.3, 0.6], [0.7, 0.6], [0.7, 1.0], [0.3, 1.0]],
+            }],
+            ..Default::default()
+        }
+    }
+
     #[test]
-    fn cars_count_only_when_they_pull_into_the_car_area() {
+    fn cars_count_only_when_they_pull_into_the_driveway_zone() {
         let dir = tempfile::tempdir().unwrap();
-        let areas = Arc::new(crate::car_areas::CarAreas::open(dir.path()).unwrap());
-        // The driveway: the lower middle of the picture. The street runs
-        // across at y = 240 px (0.36), above it.
-        let drive = vec![[0.3, 0.6], [0.7, 0.6], [0.7, 1.0], [0.3, 1.0]];
+        let zones = Arc::new(crate::zones::Zones::open(dir.path()).unwrap());
         for cam in ["pass", "arrive", "leave", "walk", "handover"] {
-            areas.set(cam, drive.clone()).unwrap();
+            zones.set(cam, driveway()).unwrap();
         }
         let index = Arc::new(Mutex::new(Index::open_in_memory().unwrap()));
         let started = Arc::new(Mutex::new(Vec::new()));
-        let mut t = Tracking::new(index.clone(), None).with_car_areas(areas);
+        let mut t = Tracking::new(index.clone(), None).with_zones(zones);
         for cam in ["pass", "arrive", "leave", "walk", "plain"] {
             let s2 = started.clone();
             t.camera(
@@ -1150,7 +1163,7 @@ mod tests {
             );
         }
         t.camera("shadow", Mode::Shadow, Duration::from_secs(5), None);
-        // In shadow mode (the camera's own events), until an area is drawn.
+        // In shadow mode (the camera's own events), until a zone is drawn.
         t.camera("handover", Mode::Shadow, Duration::from_secs(5), None);
         for i in 0..70 {
             // Along the street and out of view.
@@ -1185,10 +1198,10 @@ mod tests {
             assert!(track(cam).event_id.is_none(), "{cam}");
             assert!(i.events(cam, 0, i64::MAX).unwrap().is_empty(), "{cam}");
         }
-        // Without an area every moving car still counts.
+        // Without a zone every moving car still counts.
         assert!(track("plain").event_id.is_some());
         assert!(track("shadow").event_id.is_none());
-        // People don't wait for the car area.
+        // People don't wait for the car zone.
         assert!(track("walk").event_id.is_some());
         // The arriving car: one event once it has stood 3 s in the
         // driveway, from when it started moving to when it stopped.
@@ -1203,9 +1216,90 @@ mod tests {
         assert_eq!(a.end_ms, t0 + 19 * 200, "to when it stopped");
         let started = started.lock().unwrap();
         assert!(started.contains(&ev), "stills were asked for");
-        // A shadow camera with an area makes its own events from then on.
+        // A shadow camera with a zone makes its own events from then on.
         assert!(track("handover").event_id.is_some());
         assert_eq!(started.len(), 3, "arrive, plain and walk: {started:?}");
+    }
+
+    #[test]
+    fn kinds_block_zones_and_limits_decide_what_counts() {
+        use crate::zones::{Limit, Mode as ZoneMode, Rules, Zone};
+        let dir = tempfile::tempdir().unwrap();
+        let zones = Arc::new(crate::zones::Zones::open(dir.path()).unwrap());
+        // A doorbell that ignores cars.
+        let people = Rules {
+            kinds: Some(["person".to_string(), "animal".to_string()].into()),
+            ..Default::default()
+        };
+        zones.set("door", people.clone()).unwrap();
+        // A footpath across the top half where people don't count, until
+        // they come down out of it.
+        let footpath = Rules {
+            zones: vec![Zone {
+                name: "Footpath".into(),
+                mode: ZoneMode::Block,
+                kinds: ["person".to_string()].into(),
+                must_stop: false,
+                points: vec![[0.0, 0.0], [1.0, 0.0], [1.0, 0.55], [0.0, 0.55]],
+            }],
+            ..Default::default()
+        };
+        zones.set("path", footpath.clone()).unwrap();
+        zones.set("path-in", footpath).unwrap();
+        // People shorter than a fifth of the picture are too far off.
+        let far = Rules {
+            limits: [(
+                "person".to_string(),
+                Limit {
+                    min_score: 0.0,
+                    min_height: 0.2,
+                },
+            )]
+            .into(),
+            ..people
+        };
+        zones.set("far", far).unwrap();
+        let index = Arc::new(Mutex::new(Index::open_in_memory().unwrap()));
+        let mut t = Tracking::new(index.clone(), None).with_zones(zones);
+        for cam in ["door", "path", "path-in", "far"] {
+            t.camera(cam, Mode::Events, Duration::from_secs(5), None);
+        }
+        for i in 0..40 {
+            let street = (i < 25).then_some((60.0 + 32.0 * i as f32, 240.0));
+            t.feed(&car("door", i, street));
+            t.feed(&walker("door", i, i < 20));
+            // Along the footpath (feet at 0.47 down) and away.
+            t.feed(&walker("path", i, i < 20));
+            t.feed(&walker("far", i, i < 20));
+            // Along the footpath, then down the front path towards the door.
+            let mut f = walker("path-in", i, i < 30);
+            if i >= 15
+                && let Some(d) = f.detections.first_mut()
+            {
+                let dy = 20.0 * (i - 14) as f32;
+                d.bbox[1] += dy;
+                d.bbox[3] += dy;
+                if let Some(ft) = &mut d.foot {
+                    ft.y += dy;
+                }
+            }
+            t.feed(&f);
+        }
+        let i = index.lock().unwrap();
+        let labels = |cam: &str| -> Vec<String> {
+            i.events(cam, 0, i64::MAX)
+                .unwrap()
+                .into_iter()
+                .map(|e| e.3)
+                .collect()
+        };
+        assert_eq!(labels("door"), ["person"], "the street's car is ignored");
+        assert!(labels("path").is_empty(), "passers-by on the footpath");
+        assert!(labels("far").is_empty(), "too small to count");
+        assert_eq!(labels("path-in"), ["person"], "came off the footpath");
+        // Tracks are kept whatever counts.
+        let tracks = i.tracks(None, 0, i64::MAX).unwrap();
+        assert_eq!(tracks.iter().filter(|t| t.camera == "door").count(), 2);
     }
 }
 
