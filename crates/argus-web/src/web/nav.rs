@@ -140,8 +140,8 @@ pub enum Setting {
     Face,
     /// Teach Argus this phone's person's voice.
     VoicePrint,
-    /// Where cars count, per camera.
-    Driveway,
+    /// What makes events on each camera: kinds, zones, limits.
+    Detection,
 }
 
 impl Setting {
@@ -159,7 +159,7 @@ impl Setting {
             Setting::SignOut => "Sign out",
             Setting::Face => "Your face",
             Setting::VoicePrint => "Your voice",
-            Setting::Driveway => "Driveway",
+            Setting::Detection => "Detection",
         }
     }
 
@@ -177,7 +177,7 @@ impl Setting {
             Setting::SignOut => "sign-out",
             Setting::Face => "set-face",
             Setting::VoicePrint => "set-voiceprint",
-            Setting::Driveway => "set-driveway",
+            Setting::Detection => "set-detection",
         }
     }
 
@@ -195,14 +195,14 @@ impl Setting {
             Setting::SignOut => Icon::Exit,
             Setting::Face => Icon::People,
             Setting::VoicePrint => Icon::Mic,
-            Setting::Driveway => Icon::Camera,
+            Setting::Detection => Icon::Camera,
         }
     }
 
     /// Which section of the sheet it sits in.
     fn group(self) -> &'static str {
         match self {
-            Setting::Garage | Setting::Zigbee | Setting::House | Setting::Driveway => "HOUSE",
+            Setting::Garage | Setting::Zigbee | Setting::House | Setting::Detection => "HOUSE",
             Setting::Family
             | Setting::Calendar
             | Setting::Phones

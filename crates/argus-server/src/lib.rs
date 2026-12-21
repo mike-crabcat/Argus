@@ -3,7 +3,6 @@ pub mod alerts;
 pub mod alerts_api;
 pub mod brief;
 pub mod calendar;
-pub mod car_areas;
 pub mod config;
 pub mod detect;
 pub mod devices;
@@ -35,6 +34,7 @@ pub mod voices;
 pub mod wake;
 pub mod weather;
 pub mod zigbee;
+pub mod zones;
 
 /// Now, Unix ms.
 pub fn now_ms() -> i64 {
