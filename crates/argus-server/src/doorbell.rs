@@ -81,6 +81,8 @@ pub struct Ring {
     pub faces: Option<Arc<crate::faces::Faces>>,
     /// Names for the people faces are matched to.
     pub home: Option<Arc<crate::home::Home>>,
+    /// Answers the door, if set up.
+    pub greeter: Option<Arc<crate::greeter::Greeter>>,
 }
 
 /// How long the doorbell's notification waits for a name.
@@ -109,6 +111,9 @@ impl Ring {
         info!(camera, "the doorbell rang");
         if let Some(f) = self.stills.get(camera) {
             f(id);
+        }
+        if let Some(g) = &self.greeter {
+            g.on_ring(camera, id);
         }
         if let Some(n) = self.notifier.clone() {
             // Wait a moment for a name, without holding up the doorbell.

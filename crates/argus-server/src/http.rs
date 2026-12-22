@@ -49,6 +49,7 @@
 //! * `/api/voice/...`: talking to Argus (see [`crate::voice`]).
 //! * `/api/wake/...`: the "Hi Argus" wake word (see [`crate::wake`]).
 //! * `GET /api/doorbell`: doorbell presses (see [`crate::doorbell`]).
+//! * `/api/greeter/...`: answering the door (see [`crate::greeter`]).
 //! * `/api/zones/...`: what counts as an event on each camera: kinds,
 //!   zones and limits (see [`crate::zones`]).
 //! * `/api/calendar/...`: the family calendar, kept in Google (see
@@ -135,6 +136,8 @@ pub struct AppState {
     pub voice: Option<Arc<crate::voice::Voice>>,
     /// Doorbell presses. None disables `/api/doorbell`.
     pub doorbell: Option<Arc<crate::doorbell::Doorbell>>,
+    /// Answering the door. None disables `/api/greeter`.
+    pub greeter: Option<Arc<crate::greeter::Greeter>>,
     /// The wake word. None disables its routes.
     pub wake: Option<Arc<crate::wake::Wake>>,
     pub faces: Option<Arc<crate::faces::Faces>>,
@@ -361,6 +364,19 @@ pub fn router(state: AppState) -> Router {
             axum::routing::put(crate::reminders::http::edit).delete(crate::reminders::http::remove),
         )
         .route("/api/doorbell", get(crate::doorbell::http::status))
+        .route("/api/greeter", get(crate::greeter::http::status))
+        .route(
+            "/api/greeter/settings",
+            axum::routing::put(crate::greeter::http::put_settings),
+        )
+        .route(
+            "/api/greeter/answer",
+            axum::routing::post(crate::greeter::http::answer),
+        )
+        .route(
+            "/api/greeter/test",
+            axum::routing::post(crate::greeter::http::test),
+        )
         .route("/api/voices", get(crate::voices::http::status))
         .route(
             "/api/voices/settings",

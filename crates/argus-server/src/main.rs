@@ -31,6 +31,9 @@ enum Command {
     /// Argus's Zigbee network: see who's on it, or let new devices join.
     #[command(subcommand)]
     Zigbee(ZigbeeCommand),
+    /// The doorbell's speaker, over Reolink's own protocol (port 9000).
+    #[command(subcommand)]
+    Doorbell(DoorbellCommand),
     /// Exit 0 if the server from this config answers /healthz (for Docker's
     /// HEALTHCHECK; the image has no curl).
     Healthcheck,
@@ -56,6 +59,42 @@ enum EventCommand {
     Watch {
         #[arg(long, default_value_t = 10)]
         seconds: u64,
+    },
+}
+
+#[derive(Subcommand)]
+enum DoorbellCommand {
+    /// Log in and ask what audio the speaker takes. Plays nothing.
+    Ability {
+        #[arg(long, default_value = "doorbell")]
+        camera: String,
+    },
+    /// Record the doorbell's mic for a while and print its level. Plays
+    /// nothing.
+    Listen {
+        #[arg(long, default_value = "doorbell")]
+        camera: String,
+        #[arg(long, default_value_t = 4)]
+        seconds: u64,
+        /// Save the recording here (WAV).
+        #[arg(long)]
+        out: Option<PathBuf>,
+    },
+    /// Play a sound out of the doorbell while recording its mic, and say
+    /// how the mic behaved. MAKES A SOUND AT THE DOOR.
+    TalkTest {
+        #[arg(long, default_value = "doorbell")]
+        camera: String,
+        /// Say this (OpenAI speech, with the key from Set up) instead of
+        /// the beeps and sweep.
+        #[arg(long)]
+        say: Option<String>,
+        /// Set the speaker's volume (0-100) for the test, then put it back.
+        #[arg(long)]
+        volume: Option<u32>,
+        /// Where the recordings go (default ~/argus-captures/DATE/talk-test-TIME).
+        #[arg(long)]
+        out: Option<PathBuf>,
     },
 }
 
@@ -103,6 +142,151 @@ async fn main() -> Result<()> {
         }
         Command::Event(EventCommand::Watch { seconds }) => watch(&cfg, seconds).await,
         Command::Zigbee(c) => zigbee_cli(&cfg, c).await,
+        Command::Doorbell(c) => doorbell_cli(&cfg, c).await,
+    }
+}
+
+/// The host, user and password of a Reolink camera in the config.
+fn reolink_login(cfg: &Config, camera: &str) -> Result<(String, String, String)> {
+    let cam = cfg
+        .cameras
+        .iter()
+        .find(|c| c.name == camera)
+        .with_context(|| format!("no camera {camera:?} in the config"))?;
+    let ev = cam
+        .reolink_events()?
+        .with_context(|| format!("{camera} isn't a Reolink camera"))?;
+    let host = ev
+        .base
+        .host_str()
+        .context("the camera has no host")?
+        .to_owned();
+    Ok((host, ev.user, ev.password))
+}
+
+async fn doorbell_cli(cfg: &Config, cmd: DoorbellCommand) -> Result<()> {
+    use argus_server::baichuan::Conn;
+    match cmd {
+        DoorbellCommand::Ability { camera } => {
+            let (host, user, password) = reolink_login(cfg, &camera)?;
+            let mut c = Conn::login(&host, &user, &password).await?;
+            println!(
+                "logged in to {camera} ({host}), encryption {:?}",
+                match c.crypto() {
+                    argus_server::baichuan::Crypto::Aes(_) => "AES",
+                    argus_server::baichuan::Crypto::Xor => "XOR",
+                    argus_server::baichuan::Crypto::None => "none",
+                }
+            );
+            let f = c.talk_ability().await?;
+            println!("{f:#?}");
+            Ok(())
+        }
+        DoorbellCommand::Listen {
+            camera,
+            seconds,
+            out,
+        } => {
+            let cam = cfg
+                .cameras
+                .iter()
+                .find(|c| c.name == camera)
+                .with_context(|| format!("no camera {camera:?}"))?;
+            let url = cam
+                .streams
+                .get("sub")
+                .or_else(|| cam.streams.get("main"))
+                .context("the camera has no stream")?
+                .clone();
+            let mut rx = argus_server::doortest::listen(url);
+            let end = tokio::time::Instant::now() + Duration::from_secs(seconds);
+            let mut all = Vec::new();
+            while let Ok(Some((_, s))) = tokio::time::timeout_at(end, rx.recv()).await {
+                all.extend(s);
+            }
+            println!(
+                "{:.1} s of audio at 16 kHz, level {:.1} dB",
+                all.len() as f32 / 16_000.0,
+                argus_server::dooraudio::db(&all)
+            );
+            if let Some(p) = out {
+                argus_server::doortest::write_wav(&p, 16_000, &all)?;
+            }
+            Ok(())
+        }
+        DoorbellCommand::TalkTest {
+            camera,
+            say,
+            volume,
+            out,
+        } => {
+            let (host, user, password) = reolink_login(cfg, &camera)?;
+            let cam = cfg
+                .cameras
+                .iter()
+                .find(|c| c.name == camera)
+                .expect("found above");
+            let stream_url = cam
+                .streams
+                .get("sub")
+                .or_else(|| cam.streams.get("main"))
+                .context("the camera has no stream")?
+                .clone();
+            let sound = match &say {
+                Some(text) => {
+                    let v = argus_server::voice::Voice::open(
+                        &cfg.storage.root,
+                        argus_server::voice::API_URL,
+                    )?;
+                    let s = v.settings();
+                    let key = s.api_key.context("no OpenAI key in Set up")?;
+                    argus_server::doortest::speech(
+                        argus_server::voice::API_URL,
+                        &key,
+                        &s.voice,
+                        text,
+                    )
+                    .await?
+                }
+                None => argus_server::doortest::test_sound(),
+            };
+            let out = out.unwrap_or_else(|| {
+                let now = chrono::Local::now();
+                PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| ".".into()))
+                    .join("argus-captures")
+                    .join(now.format("%Y-%m-%d").to_string())
+                    .join(format!("talk-test-{}", now.format("%H%M%S")))
+            });
+            let ev = cam.reolink_events()?.context("not a Reolink camera")?;
+            let mut api = argus_server::reolink::Client::new(&ev.base, &ev.user, &ev.password)?;
+            let before = match volume {
+                Some(v) => {
+                    let b = api.volume().await?;
+                    api.set_volume(v).await?;
+                    println!("speaker volume {b} -> {v} for the test");
+                    Some(b)
+                }
+                None => None,
+            };
+            let r = argus_server::doortest::run(argus_server::doortest::TalkTest {
+                host: &host,
+                user: &user,
+                password: &password,
+                stream_url,
+                sound,
+                out: &out,
+            })
+            .await;
+            if let Some(b) = before {
+                api.set_volume(b).await?;
+                println!("speaker volume back to {b}");
+            }
+            let report = r?;
+            std::fs::write(out.join("report.txt"), &report)?;
+            print!("{report}");
+            println!("recordings in {}", out.display());
+            Ok(())
+        }
     }
 }
 
@@ -532,6 +716,12 @@ async fn run(cfg: Config) -> Result<()> {
         ));
         // Doorbell presses, straight from the doorbell camera.
         let doorbell = Arc::new(argus_server::doorbell::Doorbell::default());
+        let voice = Arc::new(argus_server::voice::Voice::open(
+            &cfg.storage.root,
+            argus_server::voice::API_URL,
+        )?);
+        // Answering the door through the doorbell's speaker.
+        let greeter = argus_server::greeter::Greeter::open(&cfg.storage.root)?;
         {
             let mut apis = std::collections::HashMap::new();
             for cam in &cfg.cameras {
@@ -539,6 +729,18 @@ async fn run(cfg: Config) -> Result<()> {
                     apis.insert(cam.name.clone(), (ev.base, ev.user, ev.password));
                 }
             }
+            greeter.wire(argus_server::greeter::Wiring {
+                live: live.clone(),
+                voice: voice.clone(),
+                faces: Some(faces.clone()),
+                home: home.clone(),
+                notifier: Some(alerts.notifier.clone()),
+                snapshots: snapshots.clone(),
+                apis: apis.clone(),
+                events_dir: cfg.storage.root.join("events"),
+                tz,
+                api_url: argus_server::voice::API_URL.into(),
+            });
             background.push(doorbell.clone().spawn(
                 home.clone(),
                 apis,
@@ -548,6 +750,7 @@ async fn run(cfg: Config) -> Result<()> {
                     stills: still_starters.clone(),
                     faces: Some(faces.clone()),
                     home: Some(home.clone()),
+                    greeter: Some(greeter.clone()),
                 },
             ));
         }
@@ -581,11 +784,9 @@ async fn run(cfg: Config) -> Result<()> {
             calendar: Some(calendar),
             lists: Some(lists),
             reminders: Some(reminders),
-            voice: Some(Arc::new(argus_server::voice::Voice::open(
-                &cfg.storage.root,
-                argus_server::voice::API_URL,
-            )?)),
+            voice: Some(voice),
             doorbell: Some(doorbell),
+            greeter: Some(greeter),
             faces: Some(faces.clone()),
             voices: Some(voices.clone()),
             zones: Some(zones.clone()),

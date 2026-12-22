@@ -38,6 +38,7 @@ async fn server(agent: Option<AgentHandle>) -> (String, String, tempfile::TempDi
         reminders: None,
         voice: None,
         doorbell: None,
+        greeter: None,
         wake: None,
         faces: None,
         voices: None,

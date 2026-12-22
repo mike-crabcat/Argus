@@ -110,6 +110,7 @@ async fn server_with(
         reminders: None,
         voice: None,
         doorbell: None,
+        greeter: None,
         wake: Some(Arc::new(Wake::open(dir.path(), &releases().await).unwrap())),
         faces: None,
         voices,

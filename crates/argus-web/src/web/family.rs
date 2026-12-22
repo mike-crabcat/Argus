@@ -95,6 +95,8 @@ struct Shared {
     wake: Option<Value>,
     /// `/api/doorbell`: camera, supported, last_ring_ms, error.
     doorbell: Option<Value>,
+    /// `/api/greeter`: settings, status, voices, models.
+    greeter: Option<Value>,
     /// `/api/faces`: on/off, cameras, models, who has a face.
     faces: Option<Value>,
     /// `/api/voices`: on/off, model, who has a voice.
@@ -148,6 +150,8 @@ pub struct Family {
     enrol: Option<(String, String, Color32)>,
     /// Someone's voice to teach, the same way.
     voice_enrol: Option<(String, String, Color32)>,
+    /// The greeter's words and quiet hours, as typed: (greeting, from, to).
+    greeter_text: Option<(String, String, String)>,
 }
 
 fn rgb(c: [u8; 3]) -> Color32 {
@@ -199,6 +203,7 @@ impl Family {
             let voice = get_text("/api/voice", token.as_deref()).await;
             let wake = get_text("/api/wake", token.as_deref()).await;
             let bell = get_text("/api/doorbell", token.as_deref()).await;
+            let greeter = get_text("/api/greeter", token.as_deref()).await;
             let faces = get_text("/api/faces", token.as_deref()).await;
             let voices = get_text("/api/voices", token.as_deref()).await;
             let mut s = sh.borrow_mut();
@@ -218,6 +223,7 @@ impl Family {
             s.voice = voice.ok().and_then(|b| serde_json::from_str(&b).ok());
             s.wake = wake.ok().and_then(|b| serde_json::from_str(&b).ok());
             s.doorbell = bell.ok().and_then(|b| serde_json::from_str(&b).ok());
+            s.greeter = greeter.ok().and_then(|b| serde_json::from_str(&b).ok());
             s.faces = faces.ok().and_then(|b| serde_json::from_str(&b).ok());
             s.voices = voices.ok().and_then(|b| serde_json::from_str(&b).ok());
             drop(s);
@@ -364,6 +370,10 @@ impl Family {
                             self.place_ui(ui, &home, &places, &token, &ctx);
                             self.night_ui(ui, &home, &token, &ctx);
                             self.doorbell_ui(ui, &home, bell.as_ref(), &token, &ctx);
+                            let greeter = self.shared.borrow().greeter.clone();
+                            if home.settings.doorbell.is_some() {
+                                self.greeter_ui(ui, greeter.as_ref(), &token, &ctx);
+                            }
                         }
                     }
                 });
@@ -1676,6 +1686,371 @@ impl Family {
                 }
             }
         });
+        ui.add_space(16.0);
+    }
+}
+
+impl Family {
+    /// Answering the door: Set up > House > Door greeter.
+    fn greeter_ui(
+        &mut self,
+        ui: &mut egui::Ui,
+        g: Option<&Value>,
+        token: &Option<String>,
+        ctx: &egui::Context,
+    ) {
+        section(ui, "Door greeter");
+        let Some(g) = g else {
+            note(ui, "Not available.", TEXT_3);
+            return;
+        };
+        let s = &g["settings"];
+        note(
+            ui,
+            "When someone rings and nobody from the house answers first, Argus talks to \
+             them through the doorbell: it asks who they are and to look at the camera, \
+             then tells the fridge and phones, and passes on your answer. Visitors are \
+             never remembered; what was said stays with the ring and goes when it goes.",
+            TEXT_2,
+        );
+        if g["voice_ready"] != true {
+            note(ui, "Needs an OpenAI key: add one in Set up > Voice.", ALERT);
+        }
+        let mut change: Option<Value> = None;
+        let b = |k: &str| s[k] == true;
+        let n = |k: &str| s[k].as_u64().unwrap_or(0);
+
+        // A switch with a label after it.
+        let row = |ui: &mut egui::Ui, key: &str, label: &str, change: &mut Option<Value>| {
+            let on = s[key] == true;
+            ui.horizontal(|ui| {
+                if switch(ui, on, &format!("greeter-{key}")).clicked() {
+                    *change = Some(json!({ key: !on }));
+                }
+                ui.add_space(4.0);
+                ui.label(
+                    egui::RichText::new(label)
+                        .font(theme::regular(13.0))
+                        .color(TEXT_2),
+                );
+            });
+        };
+        // A row of choices for a number (or null).
+        let choices = |ui: &mut egui::Ui,
+                       title: &str,
+                       key: &str,
+                       opts: &[(&str, Value)],
+                       change: &mut Option<Value>| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(
+                    egui::RichText::new(title)
+                        .font(theme::regular(13.0))
+                        .color(TEXT_2),
+                );
+                for (label, v) in opts {
+                    let here = &s[key] == v;
+                    if pill(
+                        ui,
+                        label,
+                        &format!("greeter-{key}-{label}"),
+                        if here { Kind::Primary } else { Kind::Plain },
+                        true,
+                    )
+                    .clicked()
+                        && !here
+                    {
+                        *change = Some(json!({ key: v }));
+                    }
+                }
+            });
+        };
+
+        row(ui, "enabled", "Answer the door", &mut change);
+        if b("enabled") {
+            let st = &g["status"];
+            let line = match st["state"].as_str().unwrap_or("") {
+                "waiting" => "Someone rang: waiting a moment for the house.".to_string(),
+                "talking" => "Talking to someone at the door now.".to_string(),
+                _ => match st["last"]["visitor"]["name"].as_str() {
+                    Some(n) => format!("Last answered: {n}."),
+                    None if st["last"].is_object() => {
+                        "Last answered someone who didn't say.".into()
+                    }
+                    None => "Ready.".into(),
+                },
+            };
+            note(ui, &line, TEXT_3);
+            if let Some(e) = st["last"]["error"].as_str() {
+                note(ui, &format!("Last time: {e}"), ALERT);
+            }
+        }
+
+        // What it says, and when.
+        let text = self.greeter_text.get_or_insert_with(|| {
+            let hm = |m: u64| format!("{:02}:{:02}", m / 60, m % 60);
+            (
+                s["greeting"].as_str().unwrap_or_default().to_owned(),
+                hm(n("quiet_from")),
+                hm(n("quiet_to")),
+            )
+        });
+        ui.label(
+            egui::RichText::new("Greeting")
+                .font(theme::regular(13.0))
+                .color(TEXT_2),
+        );
+        let gr = ui.add(
+            egui::TextEdit::multiline(&mut text.0)
+                .desired_rows(2)
+                .desired_width(f32::INFINITY),
+        );
+        if gr.lost_focus() && !text.0.trim().is_empty() && s["greeting"] != text.0.as_str() {
+            change = Some(json!({ "greeting": text.0.trim() }));
+        }
+        let mut quiet_change = false;
+        let quiet = b("quiet");
+        ui.horizontal(|ui| {
+            if switch(ui, quiet, "greeter-quiet").clicked() {
+                change = Some(json!({ "quiet": !quiet }));
+            }
+            ui.label(egui::RichText::new("Quiet from").color(TEXT_2));
+            let a = ui.add(egui::TextEdit::singleline(&mut text.1).desired_width(56.0));
+            ui.label(egui::RichText::new("to").color(TEXT_2));
+            let c = ui.add(egui::TextEdit::singleline(&mut text.2).desired_width(56.0));
+            quiet_change = a.lost_focus() || c.lost_focus();
+        });
+        match (parse_hm(&text.1), parse_hm(&text.2)) {
+            (Some(f), Some(t)) => {
+                if quiet_change
+                    && (u64::from(f) != n("quiet_from") || u64::from(t) != n("quiet_to"))
+                {
+                    change = Some(json!({ "quiet_from": f, "quiet_to": t }));
+                }
+            }
+            _ => note(ui, "Times are like 22:00.", ALERT),
+        }
+        choices(
+            ui,
+            "Wait for the house",
+            "wait_s",
+            &[
+                ("None", json!(0)),
+                ("5 s", json!(5)),
+                ("8 s", json!(8)),
+                ("15 s", json!(15)),
+                ("30 s", json!(30)),
+            ],
+            &mut change,
+        );
+        row(
+            ui,
+            "skip_household",
+            "Stay quiet when it's someone from the house",
+            &mut change,
+        );
+        choices(
+            ui,
+            "Ask for a face",
+            "face_asks",
+            &[
+                ("Never", json!(0)),
+                ("Once", json!(1)),
+                ("Twice", json!(2)),
+                ("3 times", json!(3)),
+            ],
+            &mut change,
+        );
+        choices(
+            ui,
+            "Longest call",
+            "max_call_s",
+            &[
+                ("1 min", json!(60)),
+                ("2 min", json!(120)),
+                ("3 min", json!(180)),
+                ("5 min", json!(300)),
+            ],
+            &mut change,
+        );
+        choices(
+            ui,
+            "Doorbell volume",
+            "volume",
+            &[
+                ("Leave", Value::Null),
+                ("50", json!(50)),
+                ("70", json!(70)),
+                ("85", json!(85)),
+                ("100", json!(100)),
+            ],
+            &mut change,
+        );
+        // Voice and model.
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new("Voice")
+                    .font(theme::regular(13.0))
+                    .color(TEXT_2),
+            );
+            let cur = s["voice"].as_str().map(str::to_owned);
+            egui::ComboBox::from_id_salt("greeter-voice")
+                .selected_text(cur.as_deref().map_or("Same as Talk".into(), title_case))
+                .width(120.0)
+                .show_ui(ui, |ui| {
+                    if ui.selectable_label(cur.is_none(), "Same as Talk").clicked() {
+                        change = Some(json!({ "voice": null }));
+                    }
+                    for v in g["voices"].as_array().into_iter().flatten() {
+                        let v = v.as_str().unwrap_or_default();
+                        if ui
+                            .selectable_label(cur.as_deref() == Some(v), title_case(v))
+                            .clicked()
+                        {
+                            change = Some(json!({ "voice": v }));
+                        }
+                    }
+                });
+            let cur = s["model"].as_str().map(str::to_owned);
+            egui::ComboBox::from_id_salt("greeter-model")
+                .selected_text(cur.as_deref().map_or("Same as Talk".into(), model_label))
+                .width(150.0)
+                .show_ui(ui, |ui| {
+                    if ui.selectable_label(cur.is_none(), "Same as Talk").clicked() {
+                        change = Some(json!({ "model": null }));
+                    }
+                    for m in g["models"].as_array().into_iter().flatten() {
+                        let m = m.as_str().unwrap_or_default();
+                        if ui
+                            .selectable_label(cur.as_deref() == Some(m), model_label(m))
+                            .clicked()
+                        {
+                            change = Some(json!({ "model": m }));
+                        }
+                    }
+                });
+        });
+        row(
+            ui,
+            "announce_fridge",
+            "Show who it is on the fridge",
+            &mut change,
+        );
+        row(ui, "announce_phones", "Tell phones who it is", &mut change);
+        row(
+            ui,
+            "keep_transcript",
+            "Keep what was said with the ring",
+            &mut change,
+        );
+
+        // Talking and listening at once.
+        ui.add_space(6.0);
+        ui.label(
+            egui::RichText::new("Talking and listening")
+                .font(theme::semibold(13.0))
+                .color(TEXT),
+        );
+        row(
+            ui,
+            "talk_over",
+            "Visitors can talk over Argus (it stops)",
+            &mut change,
+        );
+        if !b("talk_over") {
+            note(
+                ui,
+                "Off: Argus doesn't listen while it talks, so visitors wait for it to finish.",
+                TEXT_3,
+            );
+        }
+        row(
+            ui,
+            "echo_cancel",
+            "Take Argus's own voice out of the doorbell's mic",
+            &mut change,
+        );
+        row(
+            ui,
+            "noise_suppression",
+            "Turn down street noise",
+            &mut change,
+        );
+        if b("talk_over") {
+            choices(
+                ui,
+                "Stops",
+                "sensitivity",
+                &[
+                    ("Only when sure", json!("low")),
+                    ("Normally", json!("medium")),
+                    ("Easily", json!("high")),
+                ],
+                &mut change,
+            );
+            choices(
+                ui,
+                "after talking over it for",
+                "interrupt_ms",
+                &[
+                    ("0.2 s", json!(200)),
+                    ("0.4 s", json!(400)),
+                    ("0.7 s", json!(700)),
+                    ("1 s", json!(1000)),
+                ],
+                &mut change,
+            );
+            row(
+                ui,
+                "ignore_own_words",
+                "Ignore its own voice if it hears it back",
+                &mut change,
+            );
+        }
+        choices(
+            ui,
+            "Echo delay",
+            "echo_delay_ms",
+            &[
+                ("Measure", Value::Null),
+                ("300 ms", json!(300)),
+                ("600 ms", json!(600)),
+                ("900 ms", json!(900)),
+                ("1.2 s", json!(1200)),
+            ],
+            &mut change,
+        );
+        let last = &g["status"]["last"];
+        if let Some(d) = last["echo_delay_ms"].as_i64() {
+            note(
+                ui,
+                &format!(
+                    "Last call: echo came back after {d} ms; talked over {} times; {} echoes ignored.",
+                    last["interruptions"].as_u64().unwrap_or(0),
+                    last["echoes_dropped"].as_u64().unwrap_or(0)
+                ),
+                TEXT_3,
+            );
+        }
+        note(
+            ui,
+            "If Argus cuts itself off, choose Only when sure; if visitors can't stop it, Easily.",
+            TEXT_3,
+        );
+        ui.horizontal(|ui| {
+            if pill(ui, "Test greeting", "greeter-test", Kind::Plain, true).clicked() {
+                self.save("POST", "/api/greeter/test".into(), None, token.clone(), ctx);
+            }
+            note(ui, "Plays the greeting out of the doorbell.", TEXT_3);
+        });
+        if let Some(c) = change {
+            self.save(
+                "PUT",
+                "/api/greeter/settings".into(),
+                Some(c),
+                token.clone(),
+                ctx,
+            );
+        }
         ui.add_space(16.0);
     }
 }

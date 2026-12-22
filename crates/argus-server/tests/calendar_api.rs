@@ -181,6 +181,7 @@ async fn server(google_base: &str) -> Server {
         reminders: None,
         voice: None,
         doorbell: None,
+        greeter: None,
         wake: None,
         faces: None,
         voices: None,

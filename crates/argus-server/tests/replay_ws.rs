@@ -94,6 +94,7 @@ async fn server_with(
         reminders: None,
         voice: None,
         doorbell: None,
+        greeter: None,
         wake: None,
         faces: None,
         voices: None,

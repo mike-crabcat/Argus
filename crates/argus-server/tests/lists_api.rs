@@ -74,6 +74,7 @@ async fn server() -> Server {
         )),
         voice: None,
         doorbell: None,
+        greeter: None,
         wake: None,
         faces: None,
         voices: None,

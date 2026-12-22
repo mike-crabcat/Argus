@@ -452,6 +452,7 @@ async fn api(agent: Option<Arc<AgentHandle>>) -> (Api, Vec<i64>) {
         reminders: None,
         voice: None,
         doorbell: None,
+        greeter: None,
         wake: None,
         faces: None,
         voices: None,

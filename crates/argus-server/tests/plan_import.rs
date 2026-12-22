@@ -85,6 +85,7 @@ async fn server(cap: Option<f64>) -> Server {
         reminders: None,
         voice: None,
         doorbell: None,
+        greeter: None,
         wake: None,
         faces: None,
         voices: None,

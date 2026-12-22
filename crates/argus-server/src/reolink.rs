@@ -1,5 +1,6 @@
 //! Minimal Reolink HTTP API client: log in, then read the camera's own
-//! motion and AI detection state. Read-only; it never changes settings.
+//! motion and AI detection state. The only setting it ever changes is the
+//! speaker's volume, and only when Set up (or the talk test) asks.
 //!
 //! Protocol: `POST /api.cgi?cmd=Login` with the credentials in the JSON body
 //! returns a token (lease ~1 h); later calls pass `?token=...` and may batch
@@ -127,6 +128,44 @@ impl Client {
             Err(e) => return Err(e),
         };
         Ok(parse_visitor(&reply))
+    }
+
+    /// The speaker's volume (0-100).
+    pub async fn volume(&mut self) -> Result<u32> {
+        let body = json!([{"cmd": "GetAudioCfg", "action": 0, "param": {"channel": 0}}]);
+        let reply = self.authed_again("GetAudioCfg", &body).await?;
+        reply
+            .first()
+            .and_then(|r| r["value"]["AudioCfg"]["volume"].as_u64())
+            .map(|v| v as u32)
+            .ok_or_else(|| anyhow!("GetAudioCfg has no volume"))
+    }
+
+    /// Sets the speaker's volume (0-100), leaving the rest as it is.
+    pub async fn set_volume(&mut self, volume: u32) -> Result<()> {
+        let body = json!([{"cmd": "GetAudioCfg", "action": 0, "param": {"channel": 0}}]);
+        let reply = self.authed_again("GetAudioCfg", &body).await?;
+        let mut cfg = reply
+            .first()
+            .map(|r| r["value"]["AudioCfg"].clone())
+            .filter(Value::is_object)
+            .ok_or_else(|| anyhow!("GetAudioCfg has no AudioCfg"))?;
+        cfg["volume"] = json!(volume.min(100));
+        cfg["channel"] = json!(0);
+        let body = json!([{"cmd": "SetAudioCfg", "param": {"AudioCfg": cfg}}]);
+        self.authed_again("SetAudioCfg", &body).await?;
+        Ok(())
+    }
+
+    /// A call, logging in once more if the token has gone.
+    async fn authed_again(&mut self, cmd: &str, body: &Value) -> Result<Vec<Value>> {
+        match self.call_authed(cmd, body).await {
+            Err(e) if is_login_first(&e) => {
+                self.token = None;
+                self.call_authed(cmd, body).await
+            }
+            r => r,
+        }
     }
 
     async fn visitor_once(&mut self, body: &Value) -> Result<Vec<Value>> {
