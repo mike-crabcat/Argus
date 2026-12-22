@@ -187,20 +187,37 @@ impl Decoder {
             }
         };
         self.synced = true;
-        let (Some(yuv), true) = (yuv, picture) else {
-            return Ok(None);
-        };
-        use openh264::formats::YUVSource;
-        let (w, h) = yuv.dimensions();
-        let mut rgb = vec![0; w * h * 3];
-        yuv.write_rgb8(&mut rgb);
-        Ok(Some(Picture {
-            width: w as u32,
-            height: h as u32,
-            rgb,
-            wall_us: f.wall_us,
-        }))
+        Ok(yuv
+            .filter(|_| picture)
+            .map(|yuv| to_picture(&yuv, f.wall_us)))
     }
+}
+
+fn to_picture(yuv: &openh264::decoder::DecodedYUV<'_>, wall_us: i64) -> Picture {
+    use openh264::formats::YUVSource;
+    let (w, h) = yuv.dimensions();
+    let mut rgb = vec![0; w * h * 3];
+    yuv.write_rgb8(&mut rgb);
+    Picture {
+        width: w as u32,
+        height: h as u32,
+        rgb,
+        wall_us,
+    }
+}
+
+/// Decodes one keyframe on its own. In anything but the baseline profile
+/// (so on real cameras) the decoder holds the first picture back until
+/// more frames come, in case they need reordering; here none will, so it
+/// is asked for what it holds.
+pub fn decode_keyframe(cfg: &VideoConfig, f: &Frame) -> Result<Option<Picture>, DecodeError> {
+    let mut d = Decoder::new()?;
+    d.configure(cfg)?;
+    if let Some(p) = d.decode(f, true)? {
+        return Ok(Some(p));
+    }
+    let held = d.dec.flush_remaining()?;
+    Ok(held.last().map(|yuv| to_picture(yuv, f.wall_us)))
 }
 
 /// Picks frames at a steady rate by their wall-clock time, e.g. 5 a second
@@ -254,6 +271,32 @@ mod tests {
             }
         }
         s.map(|v| v / 100)
+    }
+
+    #[test]
+    fn decodes_a_keyframe_on_its_own() {
+        let (cfg, frames) = encode(1, 1);
+        let p = decode_keyframe(&cfg, &frames[0]).unwrap().unwrap();
+        // Cameras send Main or High profile, where the decoder holds the
+        // picture back. (The SPS of a baseline stream reads the same as
+        // Main profile's: only the profile byte differs.)
+        let mut avcc = AvcC::find(&cfg.sample_entry).unwrap();
+        avcc.sps[0][1] = 77;
+        avcc.sps[0][2] = 0;
+        let (sps, pps) = (&avcc.sps[0], &avcc.pps[0]);
+        let mut rec = vec![1, sps[1], sps[2], sps[3], 0xFF, 0xE1];
+        rec.extend_from_slice(&(sps.len() as u16).to_be_bytes());
+        rec.extend_from_slice(sps);
+        rec.push(1);
+        rec.extend_from_slice(&(pps.len() as u16).to_be_bytes());
+        rec.extend_from_slice(pps);
+        let main = VideoConfig::from_avcc(&rec, W as u16, H as u16).unwrap();
+        let mut d = Decoder::new().unwrap();
+        d.configure(&main).unwrap();
+        assert!(d.decode(&frames[0], true).unwrap().is_none(), "held back");
+        let q = decode_keyframe(&main, &frames[0]).unwrap().unwrap();
+        assert_eq!((q.width, q.height), (W as u32, H as u32));
+        assert_eq!(p.rgb, q.rgb);
     }
 
     #[test]

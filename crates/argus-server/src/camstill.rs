@@ -5,7 +5,7 @@
 //! API. Nothing is decoded until someone asks.
 
 use anyhow::{Context, Result};
-use argus_detect::decode::Decoder;
+use argus_detect::decode::decode_keyframe;
 use argus_media::{Frame, VideoConfig};
 use bytes::Bytes;
 
@@ -39,11 +39,7 @@ pub async fn latest(stream: &LiveStream) -> Result<Option<CamStill>> {
 }
 
 fn make(cfg: &VideoConfig, frame: &Frame) -> Result<CamStill> {
-    let mut d = Decoder::new()?;
-    d.configure(cfg)?;
-    let p = d
-        .decode(frame, true)?
-        .context("no picture in the keyframe")?;
+    let p = decode_keyframe(cfg, frame)?.context("no picture in the keyframe")?;
     let img = image::RgbImage::from_raw(p.width, p.height, p.rgb).context("picture size")?;
     let img = image::DynamicImage::ImageRgb8(img);
     let img = if p.width.max(p.height) > EDGE {
