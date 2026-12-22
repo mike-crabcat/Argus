@@ -15,4 +15,7 @@ rm -rf web/dist
   target/wasm32-unknown-unknown/release/argus_web.wasm
 cp crates/argus-web/index.html web/dist/
 cp -r crates/argus-web/static/. web/dist/
+# Gzipped copies, which the server sends instead (13 MB becomes 3.4 MB).
+find web/dist -type f \( -name '*.wasm' -o -name '*.js' -o -name '*.html' \) \
+  -exec gzip -9 -k -n {} +
 ls -l web/dist

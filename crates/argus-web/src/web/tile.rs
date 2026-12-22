@@ -18,11 +18,12 @@ use web_sys::{
 };
 
 use super::{now_ms, now_us, ws_url};
+use crate::DecodeGate;
 use crate::stats::{Rate, Smoothed};
 
-/// More frames than this waiting in the decoder means it can't keep up:
-/// skip to the next keyframe rather than fall behind.
-const MAX_DECODE_QUEUE: u32 = 3;
+/// Frame headers kept for the decoder's output: more than an opening burst
+/// (the server's viewer queue is 90 frames).
+const MAX_PENDING: usize = 256;
 /// How often to re-sync clocks with the server.
 const PING_MS: f64 = 2000.0;
 
@@ -31,7 +32,7 @@ struct Shared {
     ctx: egui::Context,
     decoder: Option<VideoDecoder>,
     configured: bool,
-    waiting_key: bool,
+    gate: DecodeGate,
     /// Headers of frames in the decoder, by timestamp, to match outputs.
     pending: VecDeque<(i64, FrameHeader)>,
     /// The newest decoded frame, not yet uploaded.
@@ -94,6 +95,8 @@ pub struct View {
     pub dropped: u64,
     pub codec: Option<String>,
     pub live: bool,
+    /// When the picture last changed (page ms; 0: no picture yet).
+    pub last_frame_ms: f64,
 }
 
 impl Tile {
@@ -102,7 +105,7 @@ impl Tile {
             ctx: ctx.clone(),
             decoder: None,
             configured: false,
-            waiting_key: true,
+            gate: DecodeGate::default(),
             pending: VecDeque::new(),
             latest: None,
             clock: ClockSync::default(),
@@ -265,6 +268,7 @@ impl Tile {
             dropped: sh.dropped,
             codec: sh.codec.clone(),
             live: now - sh.last_frame_ms < 2000.0 && sh.last_frame_ms > 0.0,
+            last_frame_ms: sh.last_frame_ms,
         }
     }
 
@@ -274,6 +278,18 @@ impl Tile {
 
     pub fn received_fps(&self) -> f64 {
         self.shared.borrow_mut().received.per_sec(now_ms())
+    }
+
+    pub fn has_picture(&self) -> bool {
+        self.texture.is_some()
+    }
+
+    /// Takes the picture on screen, with when it was drawn (page ms), to
+    /// show elsewhere. Call before [`Self::update`] in a frame: a copy
+    /// queued by it isn't done until the frame is painted.
+    pub(crate) fn take_picture(&mut self) -> Option<(Texture, f64)> {
+        let at = self.shared.borrow().last_frame_ms;
+        self.texture.take().map(|t| (t, at))
     }
 
     /// Frees the GPU texture registration. Call before dropping.
@@ -427,14 +443,14 @@ fn on_text(s: &Rc<RefCell<Shared>>, text: &str) {
             match configure(&dec, &codec, width, height, &description) {
                 Ok(()) => {
                     sh.configured = true;
-                    sh.waiting_key = true;
+                    sh.gate.wait_for_keyframe();
                     sh.codec = Some(codec);
                     sh.status = Status::Live;
                 }
                 Err(e) => sh.status = Status::Error(e),
             }
         }
-        ServerText::Discontinuity => sh.waiting_key = true,
+        ServerText::Discontinuity => sh.gate.wait_for_keyframe(),
         ServerText::Replay { .. } | ServerText::Stream { .. } => {} // replay socket only
         ServerText::Pong {
             client_us,
@@ -463,12 +479,13 @@ fn on_binary(s: &Rc<RefCell<Shared>>, buf: &ArrayBuffer) {
         return;
     }
     // Never let the decoder fall behind: drop to the next keyframe.
-    if !header.keyframe && (sh.waiting_key || dec.decode_queue_size() > MAX_DECODE_QUEUE) {
-        sh.waiting_key = true;
+    if !sh
+        .gate
+        .admit(header.keyframe, header.replay, dec.decode_queue_size())
+    {
         sh.dropped += 1;
         return;
     }
-    sh.waiting_key = false;
     let data = Uint8Array::new_with_byte_offset(buf, argus_proto::HEADER_LEN as u32);
     let kind = if header.keyframe {
         EncodedVideoChunkType::Key
@@ -483,7 +500,7 @@ fn on_binary(s: &Rc<RefCell<Shared>>, buf: &ArrayBuffer) {
         return;
     };
     sh.pending.push_back((header.pts_us(), header));
-    if sh.pending.len() > 64 {
+    if sh.pending.len() > MAX_PENDING {
         sh.pending.pop_front();
     }
     if let Err(e) = dec.decode(&chunk) {

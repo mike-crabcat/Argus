@@ -93,6 +93,70 @@ pub fn ago(now_ms: f64, then_ms: f64) -> String {
     }
 }
 
+/// The label on a picture that isn't live: "Still · 4 s ago".
+pub fn still_label(age_ms: f64) -> String {
+    let s = (age_ms / 1000.0).max(1.0);
+    if s < 90.0 {
+        format!("Still · {} s ago", s.round())
+    } else {
+        format!("Still · {}", ago(age_ms, 0.0))
+    }
+}
+
+/// More frames than this waiting in the decoder means it can't keep up:
+/// skip to the next keyframe rather than fall behind.
+const MAX_DECODE_QUEUE: u32 = 3;
+
+/// Decides which frames of a live stream go to the decoder.
+///
+/// A viewer joins with a burst: every frame since the last keyframe, at
+/// once. The decoder needs a moment to get through it, and skipping then
+/// would freeze the picture until the next keyframe (up to 2 s), so the
+/// queue may grow until the decoder has caught up, or until the next
+/// keyframe if it can't. After that a long queue means it is too slow.
+#[derive(Debug)]
+pub struct DecodeGate {
+    waiting_key: bool,
+    catching_up: bool,
+}
+
+impl Default for DecodeGate {
+    fn default() -> Self {
+        Self {
+            waiting_key: true,
+            catching_up: false,
+        }
+    }
+}
+
+impl DecodeGate {
+    /// Frames were lost, or the decoder was set up again.
+    pub fn wait_for_keyframe(&mut self) {
+        self.waiting_key = true;
+    }
+
+    /// Whether to decode the next frame; `replay` marks the opening burst,
+    /// `queued` is how many frames the decoder has waiting.
+    pub fn admit(&mut self, keyframe: bool, replay: bool, queued: u32) -> bool {
+        if keyframe {
+            self.waiting_key = false;
+            self.catching_up = replay;
+            return true;
+        }
+        if self.waiting_key {
+            return false;
+        }
+        if queued <= MAX_DECODE_QUEUE {
+            // Between frames of the burst the queue may well be short.
+            self.catching_up &= replay;
+        } else if !self.catching_up {
+            self.waiting_key = true;
+            return false;
+        }
+        true
+    }
+}
+
 /// A device as `/api/devices` lists it.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
 pub struct Device {
@@ -267,6 +331,44 @@ impl Camera {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stills_say_how_old_they_are() {
+        assert_eq!(still_label(0.0), "Still · 1 s ago");
+        assert_eq!(still_label(42_400.0), "Still · 42 s ago");
+        assert_eq!(still_label(5.0 * 60_000.0), "Still · 5 min ago");
+        assert_eq!(still_label(2.0 * 3_600_000.0), "Still · 2 h ago");
+    }
+
+    #[test]
+    fn the_opening_burst_is_decoded_whole() {
+        let mut g = DecodeGate::default();
+        assert!(!g.admit(false, false, 0), "nothing before a keyframe");
+        assert!(g.admit(true, true, 0));
+        for q in 1..40 {
+            assert!(g.admit(false, true, q));
+        }
+        // Live frames arrive while the decoder works through the burst.
+        assert!(g.admit(false, false, 30));
+        assert!(g.admit(false, false, 2)); // caught up
+        // From here on a long queue means a slow decoder.
+        assert!(!g.admit(false, false, 4));
+        assert!(!g.admit(false, false, 0), "waits for the keyframe");
+        assert!(g.admit(true, false, 0));
+        assert!(g.admit(false, false, 1));
+    }
+
+    #[test]
+    fn a_decoder_that_never_catches_up_skips_after_a_keyframe() {
+        let mut g = DecodeGate::default();
+        assert!(g.admit(true, true, 0));
+        assert!(g.admit(false, true, 20));
+        assert!(g.admit(false, false, 40));
+        assert!(g.admit(true, false, 41));
+        assert!(!g.admit(false, false, 42));
+        g.wait_for_keyframe();
+        assert!(!g.admit(false, true, 0));
+    }
 
     #[test]
     fn strips_only_the_token_parameter() {
