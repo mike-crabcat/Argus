@@ -1547,6 +1547,20 @@ mod tests {
     }
 
     #[test]
+    fn off_by_default() {
+        // A fresh install, or an upgrade with no greeter.json yet.
+        let d = tempfile::tempdir().unwrap();
+        let g = Greeter::open(d.path()).unwrap();
+        assert!(!g.settings().enabled);
+        assert_eq!(g.status().state, "off");
+        // A settings file that predates the switch stays off too.
+        std::fs::write(d.path().join("greeter.json"), br#"{"wait_s": 5}"#).unwrap();
+        let g = Greeter::open(d.path()).unwrap();
+        assert!(!g.settings().enabled);
+        assert_eq!(g.status().state, "off");
+    }
+
+    #[test]
     fn edits_check_and_persist() {
         let d = tempfile::tempdir().unwrap();
         let g = Greeter::open(d.path()).unwrap();
