@@ -400,7 +400,9 @@ fn new_texture(rs: &RenderState, size: (u32, u32), reuse: Option<egui::TextureId
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
-        format: wgpu::TextureFormat::Rgba8UnormSrgb,
+        // Not the Srgb format: egui's shader works on gamma values, so
+        // having the sampler convert them to linear draws video too dark.
+        format: wgpu::TextureFormat::Rgba8Unorm,
         // copy_external_image_to_texture needs RENDER_ATTACHMENT too.
         usage: wgpu::TextureUsages::TEXTURE_BINDING
             | wgpu::TextureUsages::COPY_DST
@@ -481,7 +483,7 @@ fn on_binary(s: &Rc<RefCell<Shared>>, buf: &ArrayBuffer) {
     // Never let the decoder fall behind: drop to the next keyframe.
     if !sh
         .gate
-        .admit(header.keyframe, header.replay, dec.decode_queue_size())
+        .admit(header.keyframe, dec.decode_queue_size(), now_ms())
     {
         sh.dropped += 1;
         return;

@@ -103,28 +103,33 @@ pub fn still_label(age_ms: f64) -> String {
     }
 }
 
-/// More frames than this waiting in the decoder means it can't keep up:
-/// skip to the next keyframe rather than fall behind.
-const MAX_DECODE_QUEUE: u32 = 3;
+/// More frames than this waiting in the decoder means it is behind.
+const DECODE_BEHIND: u32 = 3;
+/// How long the decoder may stay behind before frames are skipped, ms.
+const DECODE_GRACE_MS: f64 = 2_000.0;
+/// More frames waiting than this are skipped at once: more than the
+/// server's opening burst (its viewer queue is 90 frames).
+const DECODE_QUEUE_MAX: u32 = 120;
 
 /// Decides which frames of a live stream go to the decoder.
 ///
-/// A viewer joins with a burst: every frame since the last keyframe, at
-/// once. The decoder needs a moment to get through it, and skipping then
-/// would freeze the picture until the next keyframe (up to 2 s), so the
-/// queue may grow until the decoder has caught up, or until the next
-/// keyframe if it can't. After that a long queue means it is too slow.
+/// Skipping frames freezes the picture until the next keyframe, up to 2 s,
+/// so it is for decoders that can't keep up, not for a moment's queue:
+/// a viewer joins with a burst (every frame since the last keyframe), and
+/// slow links deliver frames in clumps. A decoder that is fast enough
+/// works through those in much less than the grace time.
 #[derive(Debug)]
 pub struct DecodeGate {
     waiting_key: bool,
-    catching_up: bool,
+    /// When the decoder fell behind, if it is.
+    behind_since: Option<f64>,
 }
 
 impl Default for DecodeGate {
     fn default() -> Self {
         Self {
             waiting_key: true,
-            catching_up: false,
+            behind_since: None,
         }
     }
 }
@@ -133,24 +138,23 @@ impl DecodeGate {
     /// Frames were lost, or the decoder was set up again.
     pub fn wait_for_keyframe(&mut self) {
         self.waiting_key = true;
+        self.behind_since = None;
     }
 
-    /// Whether to decode the next frame; `replay` marks the opening burst,
-    /// `queued` is how many frames the decoder has waiting.
-    pub fn admit(&mut self, keyframe: bool, replay: bool, queued: u32) -> bool {
-        if keyframe {
-            self.waiting_key = false;
-            self.catching_up = replay;
-            return true;
-        }
-        if self.waiting_key {
+    /// Whether to decode the next frame, with `queued` frames waiting in
+    /// the decoder at `now_ms`.
+    pub fn admit(&mut self, keyframe: bool, queued: u32, now_ms: f64) -> bool {
+        if self.waiting_key && !keyframe {
             return false;
         }
-        if queued <= MAX_DECODE_QUEUE {
-            // Between frames of the burst the queue may well be short.
-            self.catching_up &= replay;
-        } else if !self.catching_up {
-            self.waiting_key = true;
+        self.waiting_key = false;
+        if queued <= DECODE_BEHIND {
+            self.behind_since = None;
+            return true;
+        }
+        let since = *self.behind_since.get_or_insert(now_ms);
+        if !keyframe && (now_ms - since > DECODE_GRACE_MS || queued > DECODE_QUEUE_MAX) {
+            self.wait_for_keyframe();
             return false;
         }
         true
@@ -341,33 +345,40 @@ mod tests {
     }
 
     #[test]
-    fn the_opening_burst_is_decoded_whole() {
+    fn bursts_and_clumps_are_decoded_whole() {
         let mut g = DecodeGate::default();
-        assert!(!g.admit(false, false, 0), "nothing before a keyframe");
-        assert!(g.admit(true, true, 0));
-        for q in 1..40 {
-            assert!(g.admit(false, true, q));
+        assert!(!g.admit(false, 0, 0.0), "nothing before a keyframe");
+        // The opening burst, all at once.
+        for q in 0..60 {
+            assert!(g.admit(q == 0, q, 10.0));
         }
-        // Live frames arrive while the decoder works through the burst.
-        assert!(g.admit(false, false, 30));
-        assert!(g.admit(false, false, 2)); // caught up
-        // From here on a long queue means a slow decoder.
-        assert!(!g.admit(false, false, 4));
-        assert!(!g.admit(false, false, 0), "waits for the keyframe");
-        assert!(g.admit(true, false, 0));
-        assert!(g.admit(false, false, 1));
+        // Live frames, and the next keyframe, while it is worked through.
+        assert!(g.admit(false, 30, 500.0));
+        assert!(g.admit(true, 20, 900.0));
+        assert!(g.admit(false, 10, 1_200.0));
+        assert!(g.admit(false, 2, 1_500.0)); // caught up
+        // Clumps from a slow link, for as long as they each drain.
+        for i in 0..20 {
+            let t = 2_000.0 + f64::from(i) * 700.0;
+            assert!(g.admit(false, 0, t));
+            assert!(g.admit(false, 20, t + 1.0));
+        }
     }
 
     #[test]
-    fn a_decoder_that_never_catches_up_skips_after_a_keyframe() {
+    fn a_decoder_that_cannot_keep_up_skips_to_a_keyframe() {
         let mut g = DecodeGate::default();
-        assert!(g.admit(true, true, 0));
-        assert!(g.admit(false, true, 20));
-        assert!(g.admit(false, false, 40));
-        assert!(g.admit(true, false, 41));
-        assert!(!g.admit(false, false, 42));
+        assert!(g.admit(true, 0, 0.0));
+        assert!(g.admit(false, 4, 100.0));
+        assert!(g.admit(true, 9, 1_000.0));
+        assert!(g.admit(false, 9, 2_000.0));
+        assert!(!g.admit(false, 9, 2_200.0));
+        assert!(!g.admit(false, 0, 2_300.0), "waits for the keyframe");
+        assert!(g.admit(true, 5, 3_000.0));
+        assert!(g.admit(false, 5, 3_050.0), "and starts afresh");
+        assert!(!g.admit(false, 121, 3_100.0), "far too many at once");
         g.wait_for_keyframe();
-        assert!(!g.admit(false, true, 0));
+        assert!(!g.admit(false, 0, 3_200.0));
     }
 
     #[test]

@@ -117,10 +117,10 @@ config message (codec string + `avcC`, `optimizeForLatency`, hardware
 acceleration "no-preference" so the browser uses its GPU decoder when it has
 one), and uploads each decoded `VideoFrame` with
 `copy_external_image_to_texture`; egui draws the texture. Only the newest
-frame is kept: older decoded frames are closed unshown, and if the decoder
-queue grows past 3 frames the tile skips to the next keyframe (except while
-it works through the opening burst: skipping then would freeze the picture
-until the next keyframe). A frame is
+frame is kept: older decoded frames are closed unshown, and if the
+decoder has been more than 3 frames behind for 2 s the tile skips to the next
+keyframe (skipping sooner would freeze the picture on every opening burst,
+and on every clump of frames from a slow link). A frame is
 closed after the queue submit that copies it. Double-click a tile for its
 main stream full window (Escape or double-click to return). The page passes
 `?token=` from its own URL to the API.
