@@ -122,6 +122,7 @@ pub fn event_json(e: &EventRow, stills: &StillStore) -> Value {
         "confidence": e.summary.as_ref().map(|s| s.confidence),
         "stills": stills.list(e.id).into_iter().map(|n| StillStore::key(e.id, n)).collect::<Vec<_>>(),
         "who": crate::faces::who_json(stills.root(), e.id),
+        "greeter": crate::greeter::saved_call(stills.root(), e.id),
     })
 }
 
@@ -176,6 +177,12 @@ fn visit_json(visit: &[EventRow], stills: &StillStore) -> Value {
         && let Some(v) = events.iter().find(|v| !v["who"].is_null())
     {
         out["who"] = v["who"].clone();
+    }
+    // The door answered: show what was said, whichever event it was on.
+    if out["greeter"].is_null()
+        && let Some(v) = events.iter().find(|v| !v["greeter"].is_null())
+    {
+        out["greeter"] = v["greeter"].clone();
     }
     let mut labels: Vec<&str> = Vec::new();
     for e in visit {

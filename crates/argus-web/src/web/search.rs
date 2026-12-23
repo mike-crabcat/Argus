@@ -42,6 +42,69 @@ pub struct Hit {
     pub labels: Vec<String>,
     #[serde(default)]
     pub events: Vec<Hit>,
+    /// The door greeter's call, when it answered this ring.
+    #[serde(default)]
+    pub greeter: Option<Greeting>,
+}
+
+/// What the door greeter heard and said (`events/{id}/greeter.json`).
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+pub struct Greeting {
+    #[serde(default)]
+    pub visitor: Option<GreetVisitor>,
+    #[serde(default)]
+    pub lines: Vec<GreetLine>,
+}
+
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+pub struct GreetVisitor {
+    pub name: Option<String>,
+    pub from: Option<String>,
+    pub reason: Option<String>,
+    pub message: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, serde::Deserialize)]
+pub struct GreetLine {
+    pub who: String,
+    pub text: String,
+}
+
+impl Greeting {
+    /// "Answered: Mike (Acme), saying hello", for the visit's row.
+    pub fn headline(&self) -> String {
+        let v = self.visitor.clone().unwrap_or_default();
+        let who = match (&v.name, &v.from) {
+            (Some(n), Some(f)) => format!("{n} ({f})"),
+            (Some(n), None) => n.clone(),
+            (None, Some(f)) => format!("someone from {f}"),
+            (None, None) => "didn't say who they were".into(),
+        };
+        let mut out = format!("Answered: {who}");
+        if let Some(r) = &v.reason {
+            out.push_str(&format!(", {r}"));
+        }
+        if let Some(m) = &v.message {
+            out.push_str(&format!(". Message: {m}"));
+        }
+        out
+    }
+
+    /// The conversation, a line each: "Argus: ...", "Visitor: ...".
+    pub fn transcript(&self) -> Vec<String> {
+        self.lines
+            .iter()
+            .map(|l| {
+                let who = match l.who.as_str() {
+                    "argus" => "Argus",
+                    "visitor" => "Visitor",
+                    "house" => "House",
+                    w => w,
+                };
+                format!("{who}: {}", l.text)
+            })
+            .collect()
+    }
 }
 
 /// How far apart a camera's events can be and still share a row, seconds
@@ -384,21 +447,35 @@ impl Search {
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     for h in &results {
-                        let text = h
+                        let mut text = h
                             .summary
                             .clone()
                             .unwrap_or_else(|| format!("{} detected (no summary)", h.label()));
-                        let visit = h.events.len() > 1;
+                        if let Some(g) = &h.greeter {
+                            text = match &h.summary {
+                                Some(s) => format!("{}\n{s}", g.headline()),
+                                None => g.headline(),
+                            };
+                        }
+                        let talk = h
+                            .greeter
+                            .as_ref()
+                            .map(Greeting::transcript)
+                            .unwrap_or_default();
+                        // A visit opens to its events; a greeting to what was said.
+                        let visit = h.events.len() > 1 || !talk.is_empty();
                         // A visit is known by its first event: later ones
                         // may still join it.
                         let key = h.events.first().map_or(h.id, |e| e.id);
                         let open = visit && self.opened.contains(&key);
                         let more = visit.then(|| {
-                            let n = h.events.len();
-                            format!(
-                                "{n} events · tap to {}",
-                                if open { "close" } else { "open" }
-                            )
+                            let n = h.events.len().max(1);
+                            let what = match (talk.is_empty(), n) {
+                                (true, n) => format!("{n} events"),
+                                (false, 1) => "Conversation".to_owned(),
+                                (false, n) => format!("Conversation, {n} events"),
+                            };
+                            format!("{what} · tap to {}", if open { "close" } else { "open" })
                         });
                         let resp = self.row(ui, h, text, more, 0.0, &token);
                         if resp.clicked() {
@@ -411,9 +488,18 @@ impl Search {
                         if !open {
                             continue;
                         }
+                        if !talk.is_empty() {
+                            self.conversation(ui, &talk);
+                        }
                         // Summaries cover several events: say each once.
                         let mut said = h.summary.clone();
-                        for e in &h.events {
+                        let single = [h.clone()];
+                        let events: &[Hit] = if h.events.is_empty() {
+                            &single
+                        } else {
+                            &h.events
+                        };
+                        for e in events {
                             let text = match &e.summary {
                                 Some(s) if said.as_ref() != Some(s) => {
                                     said = Some(s.clone());
@@ -429,6 +515,27 @@ impl Search {
                 });
         });
         action
+    }
+
+    /// What the door greeter and the visitor said, under an opened visit.
+    fn conversation(&self, ui: &mut egui::Ui, lines: &[String]) {
+        let indent = 32.0;
+        let w = (ui.available_width() - indent - 12.0).max(40.0);
+        for l in lines {
+            let col = if l.starts_with("Visitor:") {
+                TEXT
+            } else {
+                TEXT_2
+            };
+            let g = ui
+                .painter()
+                .layout_job(wrapped(l.clone(), theme::regular(13.0), col, w, 6));
+            let (r, _) = ui
+                .allocate_exact_size(vec2(ui.available_width(), g.size().y + 6.0), Sense::hover());
+            ui.painter()
+                .galley(pos2(r.left() + indent, r.top() + 3.0), g, col);
+        }
+        ui.add_space(6.0);
     }
 
     /// One row: a still, "camera · time · kind" and `text`, then `more` in
@@ -450,7 +557,11 @@ impl Search {
         let shrink = if indent > 0.0 { 0.75 } else { 1.0 };
         let thumb_size = vec2(tw, th) * shrink;
         let text_w = (width - indent - thumb_size.x - 26.0).max(40.0);
-        let col = if h.summary.is_some() { TEXT } else { TEXT_3 };
+        let col = if h.summary.is_some() || h.greeter.is_some() {
+            TEXT
+        } else {
+            TEXT_3
+        };
         let g = ui.painter().layout_job(wrapped(
             text,
             theme::regular(13.0),
