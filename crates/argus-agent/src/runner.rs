@@ -43,6 +43,11 @@ pub struct RunSpec<'a> {
 pub struct Limits {
     /// Another model of the same provider, if not the configured one.
     pub model: Option<String>,
+    /// The most one answer may be, thinking included. OpenRouter holds
+    /// credit for the longest possible answer before each call, which with a
+    /// dear model and no limit comes to dollars, and refuses the call when
+    /// there isn't that much left.
+    pub max_tokens: Option<u32>,
     /// Model calls allowed, if not the configured `max_steps`.
     pub max_steps: Option<usize>,
     /// How long to wait for one answer, if not the configured
@@ -159,7 +164,7 @@ impl Agent {
                     messages: messages.clone(),
                     tools: tool_specs.clone(),
                     json_schema: None,
-                    max_tokens: None,
+                    max_tokens: spec.limits.max_tokens,
                     temperature: Some(0.2),
                     timeout: spec.limits.timeout,
                     model: model.clone(),

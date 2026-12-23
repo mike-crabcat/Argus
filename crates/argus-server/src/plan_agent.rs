@@ -216,6 +216,7 @@ async fn draft(
             tools: vec![tool],
             limits: Limits {
                 model: plan_model(st),
+                max_tokens: Some(20_000),
                 ..Default::default()
             },
         })

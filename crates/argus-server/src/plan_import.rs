@@ -893,6 +893,10 @@ pub async fn import(
     (StatusCode::ACCEPTED, Json(json!({"job": id}))).into_response()
 }
 
+/// Tokens one answer may take, thinking included. Traces took up to 30,000
+/// in testing.
+const LONGEST: u32 = 40_000;
+
 /// Has the model draw `req.level` from the first of `images`.
 async fn draw(
     st: &AppState,
@@ -1093,6 +1097,7 @@ async fn draw(
             tools,
             limits: Limits {
                 model: plan_model(st),
+                max_tokens: Some(LONGEST),
                 max_steps: Some(STEPS),
                 timeout: Some(PATIENCE),
                 think_hard: true,

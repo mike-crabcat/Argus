@@ -395,6 +395,7 @@ async fn floor_plans_can_use_another_model() {
     let mock = s.mock.as_ref().unwrap();
     let models = || -> Vec<Option<String>> {
         let reqs = mock.requests.lock().unwrap();
+        assert!(reqs.iter().all(|r| r.max_tokens.is_some()));
         reqs.iter().map(|r| r.model.clone()).collect()
     };
     assert_eq!(models(), vec![Some("a/big-1.0".to_owned()); 5]);
