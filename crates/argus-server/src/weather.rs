@@ -197,17 +197,46 @@ struct RawPlace {
     longitude: f64,
     #[serde(default)]
     admin1: Option<String>,
+    /// The council or county.
+    #[serde(default)]
+    admin2: Option<String>,
     #[serde(default)]
     country: Option<String>,
+    /// GeoNames' kind of place: "PPL…" for towns and suburbs, "MT" for a
+    /// mountain.
+    #[serde(default)]
+    feature_code: Option<String>,
 }
 
+impl RawPlace {
+    /// Somewhere people live, not a hill, park or airfield of the same name
+    /// (nor a town that is gone).
+    fn is_town(&self) -> bool {
+        self.feature_code.as_deref().is_none_or(|c| {
+            c.starts_with("PPL") && !matches!(c, "PPLH" | "PPLQ" | "PPLW" | "PPLCH")
+        })
+    }
+}
+
+/// The towns and suburbs in the geocoder's reply. Ones that would read the
+/// same ("Mount Lawley, Western Australia, Australia") get their council
+/// too, so the right one can be picked.
 pub fn parse_places(body: &[u8]) -> Result<Vec<Place>> {
     let raw: RawPlaces = serde_json::from_slice(body).context("reading places")?;
-    Ok(raw
-        .results
-        .into_iter()
+    let towns: Vec<RawPlace> = raw.results.into_iter().filter(RawPlace::is_town).collect();
+    let twin: Vec<bool> = towns
+        .iter()
         .map(|p| {
-            let region = [p.admin1, p.country]
+            let same =
+                |q: &&RawPlace| q.name == p.name && q.admin1 == p.admin1 && q.country == p.country;
+            towns.iter().filter(same).count() > 1
+        })
+        .collect();
+    Ok(towns
+        .into_iter()
+        .zip(twin)
+        .map(|(p, twin)| {
+            let region = [p.admin2.filter(|_| twin), p.admin1, p.country]
                 .into_iter()
                 .flatten()
                 .filter(|s| !s.is_empty())
@@ -292,7 +321,8 @@ impl Client {
         let mut url = url::Url::parse(&self.geocode_url)?;
         url.query_pairs_mut()
             .append_pair("name", q.trim())
-            .append_pair("count", "6")
+            // Room for the ones that aren't towns.
+            .append_pair("count", "15")
             .append_pair("language", "en")
             .append_pair("format", "json");
         let body = self.get(url).await.context("looking up the place")?;
@@ -355,6 +385,44 @@ mod tests {
         assert_eq!(p[0].region.as_deref(), Some("Western Australia, Australia"));
         assert_eq!(p[1].region.as_deref(), Some("United Kingdom"));
         assert!(parse_places(b"{}").unwrap().is_empty());
+    }
+
+    #[test]
+    fn places_are_towns_not_hills() {
+        // What Open-Meteo says for "Mount Lawley": a hill in the Kimberley
+        // first, then the Perth suburb.
+        let body = r#"{"results":[
+          {"name":"Mount Lawley","latitude":-15.72385,"longitude":127.4285,"feature_code":"MT",
+           "country":"Australia","admin1":"Western Australia","admin2":"Wyndham-East Kimberley"},
+          {"name":"Mount Lawley","latitude":-31.93439,"longitude":115.8716,"feature_code":"PPLX",
+           "country":"Australia","admin1":"Western Australia","admin2":"Vincent"}
+        ]}"#;
+        let p = parse_places(body.as_bytes()).unwrap();
+        assert_eq!(p.len(), 1);
+        assert_eq!(p[0].latitude, -31.93439);
+        assert_eq!(p[0].region.as_deref(), Some("Western Australia, Australia"));
+    }
+
+    #[test]
+    fn towns_that_read_the_same_say_their_council() {
+        let body = r#"{"results":[
+          {"name":"Highgate","latitude":18.27,"longitude":-76.89,"feature_code":"PPL",
+           "country":"Jamaica","admin1":"Surrey","admin2":"Port Maria"},
+          {"name":"Highgate","latitude":18.09,"longitude":-76.95,"feature_code":"PPL",
+           "country":"Jamaica","admin1":"Surrey","admin2":"Sligoville"},
+          {"name":"Highgate","latitude":-31.94,"longitude":115.87,"feature_code":"PPLX",
+           "country":"Australia","admin1":"Western Australia","admin2":"Vincent"}
+        ]}"#;
+        let p = parse_places(body.as_bytes()).unwrap();
+        let regions: Vec<_> = p.iter().filter_map(|p| p.region.as_deref()).collect();
+        assert_eq!(
+            regions,
+            [
+                "Port Maria, Surrey, Jamaica",
+                "Sligoville, Surrey, Jamaica",
+                "Western Australia, Australia"
+            ]
+        );
     }
 
     #[test]
