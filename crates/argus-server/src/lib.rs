@@ -22,6 +22,8 @@ pub mod live;
 pub mod mqtt;
 pub mod plan;
 pub mod plan_agent;
+pub mod plan_image;
+pub mod plan_import;
 pub mod push;
 pub mod recorder;
 pub mod reminders;

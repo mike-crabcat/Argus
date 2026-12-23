@@ -20,7 +20,7 @@ aes-gcm = "0.10"
 base64 = "0.22"
 chrono-tz = "0.10"
 hkdf = "0.12"
-image = { version = "0.25", default-features = false, features = ["jpeg"] }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
 p256 = { version = "0.13", features = ["ecdh", "ecdsa"] }
 ring = "0.17"
 argus-ingest.workspace = true

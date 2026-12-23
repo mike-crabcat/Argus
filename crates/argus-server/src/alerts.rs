@@ -313,6 +313,7 @@ pub async fn compile(
                 text: format!("Cameras:\n{places}\n\nThe rule: {text}"),
             }],
             tools: vec![tool],
+            limits: Default::default(),
         })
         .await?;
     let v = out
@@ -508,6 +509,7 @@ impl Engine {
                     .into(),
                 user,
                 tools: vec![tool],
+                limits: Default::default(),
             })
             .await?;
         let v = out.result.unwrap_or_default();

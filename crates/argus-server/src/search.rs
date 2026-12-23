@@ -85,6 +85,7 @@ async fn rewrite(
                 ),
             }],
             tools: vec![tool],
+            limits: Default::default(),
         })
         .await
         .ok()?;

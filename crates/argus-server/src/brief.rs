@@ -190,6 +190,7 @@ pub async fn write(
                     .into(),
             user: vec![Part::Text { text }],
             tools: vec![tool],
+            limits: Default::default(),
         })
         .await?;
     let v = out

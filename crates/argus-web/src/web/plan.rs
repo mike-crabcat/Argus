@@ -127,6 +127,56 @@ pub enum Tool {
     Scale,
 }
 
+/// What the agent needs to draw a level again: its trace, and what the
+/// user has to say about it.
+struct Redraw {
+    level: Id,
+    asset: String,
+    trace: serde_json::Value,
+    /// Its questions, likely answers, and the user's.
+    questions: Vec<(String, Vec<String>, String)>,
+    /// Anything else to change.
+    note: String,
+}
+
+impl Redraw {
+    /// From an import's answer; None for other drafts.
+    fn from(v: &serde_json::Value, level: Id) -> Option<Self> {
+        let text = |v: &serde_json::Value| v.as_str().unwrap_or("").to_owned();
+        let list = |v: &serde_json::Value| v.as_array().cloned().unwrap_or_default();
+        v["trace"].is_object().then(|| Redraw {
+            level,
+            asset: text(&v["asset"]),
+            trace: v["trace"].clone(),
+            questions: list(&v["questions"])
+                .iter()
+                .map(|q| {
+                    let options = list(&q["options"]).iter().map(text).collect();
+                    (text(&q["question"]), options, String::new())
+                })
+                .collect(),
+            note: String::new(),
+        })
+    }
+
+    /// The request, if there is anything new to go by.
+    fn body(&self) -> Option<serde_json::Value> {
+        let answers: Vec<_> = self
+            .questions
+            .iter()
+            .filter(|q| !q.2.trim().is_empty())
+            .map(|q| serde_json::json!({"question": q.0, "answer": q.2.trim()}))
+            .collect();
+        let note = self.note.trim();
+        (!answers.is_empty() || !note.is_empty()).then(|| {
+            serde_json::json!({
+                "asset": self.asset, "level": self.level.0, "trace": self.trace,
+                "answers": answers, "notes": note,
+            })
+        })
+    }
+}
+
 impl Tool {
     const BAR: [(Tool, &'static str, egui::Key); 9] = [
         (Tool::Select, "Select", egui::Key::V),
@@ -248,6 +298,8 @@ pub struct PlanView {
     ask_text: String,
     /// The draft under review: (summary, warnings, cost in USD).
     draft_info: Option<(String, Vec<String>, f64)>,
+    /// For having the agent draw the draft again.
+    redraw: Option<Redraw>,
     /// A camera being calibrated.
     calib: Option<calib::Calib>,
     /// Tracks with plan positions, for paths on the map.
@@ -331,6 +383,7 @@ impl PlanView {
             agent_busy: None,
             ask_text: String::new(),
             draft_info: None,
+            redraw: None,
             calib: None,
             tracks: Vec::new(),
             tracks_ms: f64::NEG_INFINITY,
@@ -3073,7 +3126,7 @@ impl PlanView {
         body: serde_json::Value,
     ) {
         wasm_bindgen_futures::spawn_local(async move {
-            let r = send(
+            let mut r = send(
                 "POST",
                 path,
                 Some(&wasm_bindgen::JsValue::from_str(&body.to_string())),
@@ -3081,6 +3134,43 @@ impl PlanView {
                 token.as_deref(),
             )
             .await;
+            // A drawing takes minutes: follow it until it is done.
+            let job = match &r {
+                Ok((202, b)) => serde_json::from_str::<serde_json::Value>(b)
+                    .ok()
+                    .and_then(|v| v["job"].as_u64()),
+                _ => None,
+            };
+            if let Some(job) = job {
+                let mut seen = String::new();
+                let mut lost = 0;
+                loop {
+                    let url = format!(
+                        "/api/plan/import/{job}?seen={}",
+                        js_sys::encode_uri_component(&seen)
+                    );
+                    r = send("GET", &url, None, None, token.as_deref()).await;
+                    match &r {
+                        Ok((200, b)) => {
+                            lost = 0;
+                            let v: serde_json::Value = serde_json::from_str(b).unwrap_or_default();
+                            let Some(doing) = v["doing"].as_str() else {
+                                break;
+                            };
+                            seen = doing.to_owned();
+                            let busy = Msg::AgentBusy(Some(seen.clone()));
+                            inbox.borrow_mut().push(busy);
+                            ctx.request_repaint();
+                        }
+                        // The connection dropped; the drawing goes on.
+                        Err(_) if lost < 20 => {
+                            lost += 1;
+                            super::sleep_ms(3000).await;
+                        }
+                        _ => break,
+                    }
+                }
+            }
             let msg = match r {
                 Ok((200, b)) => match serde_json::from_str(&b) {
                     Ok(v) => Msg::Draft(v),
@@ -3201,7 +3291,12 @@ impl PlanView {
                 return;
             }
         };
+        let level = self.level_id();
         let Some(d) = &mut self.doc else { return };
+        // Drawn again: the new one takes the old one's place.
+        d.discard_draft();
+        self.draft_info = None;
+        self.redraw = None;
         match d.begin_draft(cmds) {
             Ok(()) => {
                 let warnings = v["warnings"]
@@ -3217,6 +3312,7 @@ impl PlanView {
                     warnings,
                     v["run"]["cost_usd"].as_f64().unwrap_or(0.0),
                 ));
+                self.redraw = Redraw::from(&v, level);
                 self.ask_text.clear();
                 self.sel.clear();
                 self.view = None;
@@ -3235,12 +3331,13 @@ impl PlanView {
             return;
         };
         let p = ui.painter().clone();
+        let width = (canvas.width() - 32.0).min(760.0);
+        let g = p.layout(summary, theme::regular(12.5), TEXT_2, width - 230.0);
+        // Below the summary, however many lines that takes.
+        let below = 30.0 + g.size().y.max(16.0) + 12.0;
         let r = Rect::from_min_size(
             pos2(canvas.left() + 16.0, canvas.top() + 12.0),
-            vec2(
-                (canvas.width() - 32.0).min(760.0),
-                64.0 + 18.0 * warnings.len().min(3) as f32,
-            ),
+            vec2(width, below + 6.0 + 18.0 * warnings.len().min(3) as f32),
         );
         p.rect_filled(r, CornerRadius::same(theme::TILE_RADIUS), SURFACE);
         p.rect_stroke(
@@ -3257,11 +3354,10 @@ impl PlanView {
             theme::semibold(13.5),
             ACCENT,
         );
-        let g = p.layout(summary, theme::regular(12.5), TEXT_2, r.width() - 230.0);
         p.galley(r.min + vec2(16.0, 30.0), g, TEXT_2);
         for (i, w) in warnings.iter().take(3).enumerate() {
             p.text(
-                r.min + vec2(16.0, 58.0 + 18.0 * i as f32),
+                r.min + vec2(16.0, below + 18.0 * i as f32),
                 Align2::LEFT_CENTER,
                 format!("⚠ {w}"),
                 theme::regular(12.0),
@@ -3284,6 +3380,7 @@ impl PlanView {
                 d.accept_draft();
             }
             self.draft_info = None;
+            self.redraw = None;
             self.last_edit_ms = now_ms();
             self.note("Accepted. Ctrl+Z undoes it as one step.");
         }
@@ -3292,6 +3389,7 @@ impl PlanView {
                 d.discard_draft();
             }
             self.draft_info = None;
+            self.redraw = None;
             self.sel.clear();
             self.view = None;
             self.note("Draft discarded.");
@@ -3320,6 +3418,10 @@ impl PlanView {
                 ui.spinner();
                 hint(ui, b);
             });
+            hint(
+                ui,
+                "Drawing a plan takes a few minutes. Keep this page open.",
+            );
             return;
         }
         if self.draft_info.is_some() {
@@ -3327,6 +3429,7 @@ impl PlanView {
                 ui,
                 "Review the draft: change anything first if you like, then Accept or Discard (top left).",
             );
+            self.redraw_props(ui);
             return;
         }
         if self.doc.as_ref().is_some_and(|d| d.dirty()) {
@@ -3375,6 +3478,56 @@ impl PlanView {
                 ),
             );
         }
+    }
+
+    /// The agent's questions about its drawing, and what else to change.
+    fn redraw_props(&mut self, ui: &mut egui::Ui) {
+        let Some(r) = &mut self.redraw else { return };
+        let field = |ui: &mut egui::Ui, text: &mut String, hint: &str| {
+            ui.add(
+                egui::TextEdit::multiline(text)
+                    .hint_text(hint)
+                    .desired_rows(1)
+                    .desired_width(ui.available_width()),
+            );
+        };
+        for (question, options, answer) in &mut r.questions {
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new(question.as_str())
+                    .font(theme::regular(13.0))
+                    .color(TEXT),
+            );
+            for o in options.iter() {
+                if ui.radio(answer == o, o.as_str()).clicked() {
+                    *answer = o.clone();
+                }
+            }
+            field(ui, answer, "Your answer");
+        }
+        ui.add_space(8.0);
+        field(
+            ui,
+            &mut r.note,
+            "Anything to fix? e.g. \"the pantry door is on the kitchen side\"",
+        );
+        let body = r.body();
+        if let Some(body) = body
+            && btn(ui, "Draw it again").clicked()
+        {
+            self.agent_busy = Some("The agent is drawing it again…".into());
+            Self::agent_request(
+                self.inbox.clone(),
+                self.token.clone(),
+                ui.ctx().clone(),
+                "/api/plan/import",
+                body,
+            );
+        }
+        hint(
+            ui,
+            "Drawing it again replaces this draft and any changes you made to it. It takes a few minutes.",
+        );
     }
 
     fn level_props(&mut self, ui: &mut egui::Ui) {

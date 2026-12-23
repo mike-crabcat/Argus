@@ -69,6 +69,11 @@ impl OpenAiCompat {
             // (Z.AI's GLM) refuse more than two decimals.
             body["temperature"] = (((t as f64) * 100.0).round() / 100.0).into();
         }
+        // Only OpenRouter takes this for every model; others refuse
+        // settings they don't know.
+        if req.think_hard && self.url.contains("openrouter.ai/") {
+            body["reasoning"] = json!({ "effort": "medium" });
+        }
         body
     }
 }
@@ -192,6 +197,9 @@ impl ModelProvider for OpenAiCompat {
                 .post(&self.url)
                 .header("Content-Type", "application/json")
                 .body(self.body(req).to_string());
+            if let Some(t) = req.timeout {
+                r = r.timeout(t);
+            }
             if let Some(k) = &self.key {
                 r = r.bearer_auth(k);
             }

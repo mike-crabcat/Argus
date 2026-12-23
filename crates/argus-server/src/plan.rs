@@ -25,6 +25,8 @@ pub struct PlanStore {
     path: PathBuf,
     assets: PathBuf,
     current: Mutex<Versioned>,
+    /// Drawings the agent is making.
+    pub jobs: crate::plan_import::Jobs,
 }
 
 /// Why a change was refused.
@@ -60,6 +62,7 @@ impl PlanStore {
             path,
             assets: root.join("plan-assets"),
             current: Mutex::new(current),
+            jobs: Default::default(),
         })
     }
 
@@ -144,6 +147,22 @@ impl PlanStore {
             std::fs::rename(&tmp, &path).map_err(|e| e.to_string())?;
         }
         Ok((id, w, h))
+    }
+
+    /// The uploaded images' ids, newest first.
+    pub fn assets(&self) -> Vec<String> {
+        let mut found: Vec<(std::time::SystemTime, String)> = std::fs::read_dir(&self.assets)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| {
+                let name = e.file_name().into_string().ok()?;
+                let when = e.metadata().ok()?.modified().ok()?;
+                (name.ends_with(".png") || name.ends_with(".jpg")).then_some((when, name))
+            })
+            .collect();
+        found.sort_by(|a, b| b.cmp(a));
+        found.into_iter().map(|f| f.1).collect()
     }
 
     /// An asset's bytes and content type.

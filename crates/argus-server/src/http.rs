@@ -33,7 +33,8 @@
 //! * `GET /api/plan`, `PUT /api/plan`, `POST /api/plan/commands`,
 //!   `POST /api/plan/assets`, `GET /api/plan/assets/{id}`: the floor plan
 //!   (see [`crate::plan`] and docs/plan-commands.md).
-//! * `POST /api/plan/import` (`{asset, level}`), `POST /api/plan/ask`
+//! * `POST /api/plan/import` (`{asset, level}`) with `GET
+//!   /api/plan/import/{job}` to follow it, `POST /api/plan/ask`
 //!   (`{text, level}`): the agent drafts plan commands (main token only;
 //!   nothing is saved until the editor sends them).
 //! * `/api/push/...`, `/api/alerts/...`, `/api/brief`: notifications,
@@ -274,8 +275,9 @@ pub fn router(state: AppState) -> Router {
         )
         .route(
             "/api/plan/import",
-            axum::routing::post(crate::plan_agent::import),
+            axum::routing::post(crate::plan_import::import),
         )
+        .route("/api/plan/import/{job}", get(crate::plan_import::progress))
         .route("/api/plan/ask", axum::routing::post(crate::plan_agent::ask))
         .route("/api/sensors", get(crate::sensors::http::list))
         .route(

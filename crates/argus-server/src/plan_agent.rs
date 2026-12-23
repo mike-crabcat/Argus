@@ -1,16 +1,17 @@
-//! The agent drafting plan changes: from an uploaded sketch or photo
-//! (`POST /api/plan/import`) or from a sentence (`POST /api/plan/ask`).
+//! The agent drafting plan changes from a sentence (`POST
+//! /api/plan/ask`). Drawing a level from an image is
+//! [`crate::plan_import`].
 //!
-//! The model gets the image or the current level, the plan conventions and
-//! one tool whose arguments are a command batch (the plan-commands schema).
+//! The model gets the current level, the plan conventions and one tool whose arguments are a command batch (the plan-commands schema).
 //! Argus applies the batch to a draft copy of the plan; if a command is
 //! refused, the error goes back to the model to fix, within the step
-//! limit. Nothing is saved here: the editor shows the batch as a draft and
+//! limit; if the result looks wrong (a room no longer enclosed, say), it
+//! hears that once too. Nothing is saved here: the editor shows the batch as a draft and
 //! the user accepts it (through `/api/plan/commands`) or discards it.
 
 use argus_agent::runner::{RunSpec, Tool, ToolOutcome};
 use argus_agent::{AgentError, Part, ToolSpec};
-use argus_plan::{Background, Command, Id, Plan, pt};
+use argus_plan::{Command, Id, Plan};
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Json, Response};
@@ -32,16 +33,6 @@ Rooms are a name and a point inside them. Give every new wall an explicit \
 \"id\" so openings can refer to it.";
 
 #[derive(Deserialize)]
-pub struct ImportRequest {
-    /// An uploaded image (`POST /api/plan/assets`).
-    pub asset: String,
-    pub level: Id,
-    /// Anything the user wants to add ("the top is north").
-    #[serde(default)]
-    pub notes: String,
-}
-
-#[derive(Deserialize)]
 pub struct AskRequest {
     pub text: String,
     pub level: Id,
@@ -49,7 +40,7 @@ pub struct AskRequest {
 
 /// The tool's parameters: a summary and a command batch, with the plan
 /// command schema inlined.
-fn submit_schema(with_scale: bool) -> Value {
+fn submit_schema() -> Value {
     let mut cmd = argus_plan::command_schema();
     let defs = cmd
         .as_object_mut()
@@ -59,19 +50,11 @@ fn submit_schema(with_scale: bool) -> Value {
         o.remove("$schema");
         o.remove("title");
     }
-    let mut props = json!({
+    let props = json!({
         "summary": {"type": "string", "description": "One or two sentences on what you drew or changed."},
         "commands": {"type": "array", "items": cmd},
     });
-    let mut required = vec!["summary", "commands"];
-    if with_scale {
-        props["scale_mm_per_px"] = json!({
-            "type": "number",
-            "description": "Millimetres per image pixel, estimated from dimensions written on the image (or typical sizes such as an 820 mm door)."
-        });
-        required.push("scale_mm_per_px");
-    }
-    json!({"type": "object", "properties": props, "required": required, "$defs": defs})
+    json!({"type": "object", "properties": props, "required": ["summary", "commands"], "$defs": defs})
 }
 
 /// Applies `cmds` to a copy of `plan`; the reason for the first refusal.
@@ -115,7 +98,7 @@ fn level_summary(plan: &Plan, level: Id) -> String {
     )
 }
 
-fn admin(role: Role) -> Result<(), Box<Response>> {
+pub(crate) fn admin(role: Role) -> Result<(), Box<Response>> {
     if role == Role::Admin {
         Ok(())
     } else {
@@ -129,7 +112,7 @@ fn admin(role: Role) -> Result<(), Box<Response>> {
     }
 }
 
-fn agent_of(st: &AppState) -> Result<&argus_agent::runner::Agent, Box<Response>> {
+pub(crate) fn agent_of(st: &AppState) -> Result<&argus_agent::runner::Agent, Box<Response>> {
     let unavailable = |msg: String| {
         Box::new(
             (
@@ -148,13 +131,16 @@ fn agent_of(st: &AppState) -> Result<&argus_agent::runner::Agent, Box<Response>>
     }
 }
 
-fn agent_error(e: AgentError) -> Response {
-    let code = match e {
+pub(crate) fn error_status(e: &AgentError) -> StatusCode {
+    match e {
         AgentError::CapReached { .. } => StatusCode::PAYMENT_REQUIRED,
         AgentError::NotConfigured => StatusCode::SERVICE_UNAVAILABLE,
         _ => StatusCode::BAD_GATEWAY,
-    };
-    (code, Json(json!({"error": e.to_string()}))).into_response()
+    }
+}
+
+fn agent_error(e: AgentError) -> Response {
+    (error_status(&e), Json(json!({"error": e.to_string()}))).into_response()
 }
 
 /// Runs the model with one submit tool; returns the accepted batch.
@@ -165,56 +151,48 @@ async fn draft(
     user: Vec<Part>,
     base: Plan,
     level: Id,
-    background: Option<(String, u32)>,
 ) -> Response {
     let agent = match agent_of(st) {
         Ok(a) => a,
         Err(r) => return *r,
     };
-    let with_scale = background.is_some();
+    // What was already odd isn't this change's doing.
+    let odd = move |p: &Plan| -> Vec<String> {
+        argus_plan::validate::validate(p)
+            .into_iter()
+            .filter(|i| i.level == level)
+            .map(|i| i.message)
+            .collect()
+    };
+    let before = odd(&base);
+    let mut warned = false;
     let tool = Tool {
         spec: ToolSpec {
             name: "submit_commands".into(),
             description: "Submit the plan commands. They are checked by applying them to a draft copy of the plan; if one is refused you get the reason and should submit the whole corrected batch again.".into(),
-            parameters: submit_schema(with_scale),
+            parameters: submit_schema(),
         },
         run: Box::new(move |args: &Value| {
-            let mut cmds = match parse_commands(args) {
+            let cmds = match parse_commands(args) {
                 Ok(c) => c,
                 Err(e) => return ToolOutcome::Reply(format!("{e} Fix it and submit the whole batch again.")),
             };
-            if let Some((asset, height)) = &background {
-                let s = args["scale_mm_per_px"].as_f64().unwrap_or(0.0);
-                if !(s > 0.0 && s.is_finite()) {
-                    return ToolOutcome::Reply("scale_mm_per_px must be a positive number.".into());
-                }
-                // The image under the level: its top-left at (0, height * s),
-                // so image pixel (px, py) is plan point (px*s, (height-py)*s).
-                cmds.insert(
-                    0,
-                    Command::SetBackground {
-                        level,
-                        background: Some(Background {
-                            asset: asset.clone(),
-                            mm_per_px: s,
-                            offset: pt(0.0, *height as f64 * s),
-                            rotation: 0.0,
-                            opacity: 0.5,
-                        }),
-                    },
-                );
-            }
             match check_batch(&base, &cmds) {
                 Ok(done) => {
-                    let warnings: Vec<String> = argus_plan::validate::validate(&done)
-                        .into_iter()
-                        .filter(|i| i.level == level)
-                        .map(|i| i.message)
-                        .collect();
+                    let mut warnings = odd(&done);
+                    warnings.retain(|w| !before.contains(w));
+                    if !warnings.is_empty() && !warned {
+                        warned = true;
+                        return ToolOutcome::Reply(format!(
+                            "The batch applies, but leaves this wrong: {}. Submit the whole \
+                             batch again with that fixed, or unchanged if it is as the user \
+                             wants.",
+                            warnings.join("; ")
+                        ));
+                    }
                     ToolOutcome::Finish(json!({
                         "commands": cmds,
                         "summary": args["summary"].as_str().unwrap_or(""),
-                        "scale_mm_per_px": args["scale_mm_per_px"],
                         "warnings": warnings,
                     }))
                 }
@@ -231,6 +209,7 @@ async fn draft(
             system,
             user,
             tools: vec![tool],
+            limits: Default::default(),
         })
         .await;
     match out {
@@ -250,74 +229,6 @@ async fn draft(
         },
         Err(e) => agent_error(e),
     }
-}
-
-/// `POST /api/plan/import`: draft a level from an uploaded image.
-pub async fn import(
-    State(st): State<AppState>,
-    axum::Extension(role): axum::Extension<Role>,
-    Json(req): Json<ImportRequest>,
-) -> Response {
-    if let Err(r) = admin(role) {
-        return *r;
-    }
-    let Some(store) = st.plan.clone() else {
-        return StatusCode::NOT_FOUND.into_response();
-    };
-    let Some((bytes, media_type)) = store.asset(&req.asset) else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": "no such image; upload it first"})),
-        )
-            .into_response();
-    };
-    let Some((_, (w, h))) = crate::plan::image_info(&bytes) else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": "not a PNG or JPEG"})),
-        )
-            .into_response();
-    };
-    let base = store.get().plan;
-    if base.level(req.level).is_none() {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(json!({"error": "no such level"})),
-        )
-            .into_response();
-    }
-    let system = format!(
-        "You turn floor plan sketches, photos and exported plans into Argus plan commands. \
-         Read the walls, doors, windows and room names from the image and submit them with \
-         submit_commands. {CONVENTIONS} The image is {w} x {h} pixels. Estimate the scale \
-         (scale_mm_per_px) from dimensions written on it, or from typical sizes. Place \
-         everything so image pixel (px, py) becomes plan point (px * scale, (H - py) * scale) \
-         with H = {h}: the image's bottom-left corner is the plan origin. Order: outside \
-         walls, their doors and windows, inside walls, their openings, then rooms. Use level \
-         id {}. New ids must be at least {}.",
-        req.level.0, base.next_id
-    );
-    let mut text = level_summary(&base, req.level);
-    if !req.notes.trim().is_empty() {
-        text.push_str(&format!("\nNotes from the user: {}", req.notes.trim()));
-    }
-    let user = vec![
-        Part::Text { text },
-        Part::Image {
-            media_type: media_type.into(),
-            data: bytes,
-        },
-    ];
-    draft(
-        &st,
-        "plan-import",
-        system,
-        user,
-        base,
-        req.level,
-        Some((req.asset, h)),
-    )
-    .await
 }
 
 /// `POST /api/plan/ask`: draft a change described in words.
@@ -392,81 +303,5 @@ pub async fn ask(
     text.push_str(&format!("\n\nThe change: {}", req.text.trim()));
     let mut user = vec![Part::Text { text }];
     user.extend(image);
-    draft(&st, "plan-ask", system, user, base, req.level, None).await
-}
-
-/// For tests: the schema the model gets.
-pub fn tool_schema() -> Value {
-    submit_schema(true)
-}
-
-/// A scripted conversation for the mock provider (tests and demos only):
-/// an import whose first batch has a mistake (an opening too wide for its
-/// wall), the corrected batch (the demo house), then an answer to "the
-/// garage is 6.2 m deep". For a fresh plan whose level `level` is empty.
-#[doc(hidden)]
-pub mod demo {
-    use argus_plan::{Command, Id, Plan, fixture, pt};
-    use serde_json::{Value, json};
-
-    const FIRST_ID: u64 = 1000;
-
-    fn submit(cmds: &[Command], summary: &str, scale: Option<f64>, tokens: (u64, u64)) -> Value {
-        let mut args = json!({"summary": summary, "commands": cmds});
-        if let Some(s) = scale {
-            args["scale_mm_per_px"] = s.into();
-        }
-        json!({
-            "tool_calls": [{"name": "submit_commands", "arguments": args}],
-            "usage": {"input_tokens": tokens.0, "output_tokens": tokens.1},
-        })
-    }
-
-    pub fn mock_script(level: Id) -> Value {
-        let house = fixture::demo_house_commands(level, FIRST_ID);
-        // First try: one window far too wide for its wall.
-        let mut wrong = house.clone();
-        let at = wrong
-            .iter()
-            .position(|c| matches!(c, Command::AddOpening { .. }))
-            .unwrap();
-        if let Command::AddOpening { width, .. } = &mut wrong[at] {
-            *width = 30_000.0;
-        }
-        // The garage's back wall nodes, as the import leaves them.
-        let mut p = Plan::default();
-        p.levels[0].id = level;
-        p.next_id = p.next_id.max(level.0 + 1);
-        p.apply_all(&house).unwrap();
-        let l = p.level(level).unwrap();
-        let moves: Vec<Command> = [10_000.0, 11_500.0, 13_000.0, 16_000.0]
-            .iter()
-            .filter_map(|&x| l.node_near(pt(x, 6500.0), 1.0))
-            .map(|n| Command::MoveNode {
-                level,
-                node: n.id,
-                to: pt(n.at.x, 6200.0),
-            })
-            .collect();
-        json!([
-            submit(
-                &wrong,
-                "A single-storey house, 16 x 11 m, with a double garage.",
-                Some(20.0),
-                (5200, 4100)
-            ),
-            submit(
-                &house,
-                "A single-storey house, 16 x 11 m, with a double garage; the front window fixed.",
-                Some(20.0),
-                (9800, 4100)
-            ),
-            submit(
-                &moves,
-                "Moved the garage's back wall in so it is 6.2 m deep.",
-                None,
-                (2600, 300)
-            ),
-        ])
-    }
+    draft(&st, "plan-ask", system, user, base, req.level).await
 }
