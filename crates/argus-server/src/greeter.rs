@@ -63,6 +63,8 @@ use crate::recorder::StreamEvent;
 
 /// OpenAI's Realtime audio rate.
 const MODEL_RATE: u32 = 24_000;
+/// A call with nothing from either side for this long hangs up.
+const IDLE_US: i64 = 30_000_000;
 
 // ---------------------------------------------------------------- settings
 
@@ -669,7 +671,6 @@ impl Greeter {
         let max = tokio::time::sleep(Duration::from_secs(s.max_call_s as u64));
         tokio::pin!(max);
         let mut tick = tokio::time::interval(Duration::from_millis(250));
-        let mut quiet_since = now_us();
         // A short tail after Argus stops before the mic counts again
         // (half duplex only).
         let mut deaf_until = 0i64;
@@ -721,7 +722,7 @@ impl Greeter {
                             }
                             call.barged = true;
                             self.set(|st| st.interruptions += 1);
-                            debug!(played_ms, "greeter: the visitor talked over Argus");
+                            info!(played_ms, "greeter: the visitor talked over Argus");
                         }
                     } else if talking || now_us() < deaf_until {
                         // Half duplex: Argus doesn't listen while it talks.
@@ -745,10 +746,12 @@ impl Greeter {
                         }
                         Err(e) => break Err(e),
                     }
-                    if ev["type"] == "input_audio_buffer.speech_started" {
-                        quiet_since = i64::MAX;
-                    } else if ev["type"] == "input_audio_buffer.speech_stopped" {
-                        quiet_since = now_us();
+                    if matches!(ev["type"].as_str(), Some(
+                        "input_audio_buffer.speech_started" | "input_audio_buffer.speech_stopped"
+                        | "conversation.item.input_audio_transcription.completed"
+                        | "response.created" | "response.done"))
+                    {
+                        call.last_activity = now_us();
                     }
                 }
                 _ = tick.tick() => {
@@ -763,12 +766,13 @@ impl Greeter {
                     if test && !call.responding && !speaker.busy() && call.spoke {
                         break Ok(());
                     }
-                    // Nobody's said anything for a while and Argus is done.
-                    let idle = !call.responding && !speaker.busy() && quiet_since != i64::MAX;
-                    if idle {
-                        quiet_since = quiet_since.max(speaker.state().sent_until_us);
-                        if now_us() - quiet_since > 30_000_000 {
-                            info!("greeter: nobody's talking any more");
+                    // Nothing from either side for a while: hang up. (Not
+                    // waiting on flags: a reply that never finished, or
+                    // speech that never stopped, mustn't keep the call open.)
+                    if !speaker.busy() {
+                        let since = call.last_activity.max(speaker.state().sent_until_us);
+                        if now_us() - since > IDLE_US {
+                            info!(responding = call.responding, "greeter: nobody's talking any more");
                             break Ok(());
                         }
                     }
@@ -834,8 +838,11 @@ impl Greeter {
                 if call.current_item.as_deref() != Some(item.as_str()) {
                     let st = speaker.state();
                     call.current_item = Some(item);
-                    call.item_start = st.sent + st.queued as u64;
+                    call.item_start = st.audio_sent + st.queued as u64;
+                    call.item_audio = 0;
                 }
+                call.item_audio += pcm.len() as u64;
+                call.last_activity = now_us();
                 speaker.say(x);
                 call.spoke = true;
             }
@@ -873,6 +880,12 @@ impl Greeter {
                     }
                     call.respond(&mut out);
                 }
+                if goodbye(t) {
+                    // Argus answers this, then hangs up, whether or not
+                    // the model remembers end_call.
+                    info!("greeter: the visitor said goodbye");
+                    call.ending = true;
+                }
                 self.line("visitor", t);
             }
             "response.function_call_arguments.done" => {
@@ -881,6 +894,7 @@ impl Greeter {
                 let args: Value = serde_json::from_str(ev["arguments"].as_str().unwrap_or("{}"))
                     .unwrap_or_default();
                 let result = self.tool(name, &args, call, s, w, id).await;
+                info!(tool = name, "greeter: {}", result);
                 out.push(json!({"type": "conversation.item.create", "item": {
                     "type": "function_call_output", "call_id": call_id,
                     "output": result.to_string(),
@@ -1186,6 +1200,12 @@ struct CallState {
     /// The reply item being played, and where it started in the speaker.
     current_item: Option<String>,
     item_start: u64,
+    /// How much audio OpenAI has sent for the current item, in its own
+    /// samples (24 kHz): a truncate can't go past it.
+    item_audio: u64,
+    /// When either side last did anything (us): the call ends after a
+    /// while without.
+    last_activity: i64,
     /// Items cut off: their late audio is dropped.
     muted: Vec<String>,
     /// The visitor's speech started while Argus was talking, and whether
@@ -1208,6 +1228,8 @@ impl CallState {
             spoke: false,
             current_item: None,
             item_start: 0,
+            item_audio: 0,
+            last_activity: now_us(),
             muted: Vec::new(),
             overlapped: false,
             barged: false,
@@ -1250,12 +1272,52 @@ impl CallState {
             .join(" ")
     }
 
-    /// How much of the current item the visitor has heard (ms).
+    /// How much of the current item the visitor has heard (ms). Never
+    /// more than OpenAI sent: the speaker fills gaps with silence, and
+    /// OpenAI refuses a truncate past the end of its audio.
     fn played_ms(&self, st: &dooraudio::SpeakerState) -> u64 {
         let lead = (st.sent_until_us - now_us()).max(0) as u64 * RATE as u64 / 1_000_000;
-        let heard = st.sent.saturating_sub(lead).saturating_sub(self.item_start);
-        heard * 1000 / RATE as u64
+        let heard = st
+            .audio_sent
+            .saturating_sub(lead)
+            .saturating_sub(self.item_start);
+        let sent_ms = (self.item_audio * 1000 / MODEL_RATE as u64).saturating_sub(20);
+        (heard * 1000 / RATE as u64).min(sent_ms)
     }
+}
+
+/// Whether `heard` is the visitor saying goodbye: short, and mostly a
+/// farewell (transcription sometimes writes "bye" in another script).
+pub fn goodbye(heard: &str) -> bool {
+    let t = heard.trim().to_lowercase();
+    let t = t.trim_matches(|c: char| !c.is_alphanumeric());
+    if t.is_empty() || t.split_whitespace().count() > 5 {
+        return false;
+    }
+    const BYES: &[&str] = &[
+        "bye",
+        "goodbye",
+        "good bye",
+        "bye bye",
+        "see you",
+        "see ya",
+        "cheers",
+        "ok bye",
+        "okay bye",
+        "thanks bye",
+        "thank you bye",
+        "拜",
+        "拜拜",
+        "再见",
+        "バイバイ",
+    ];
+    let t: String = t
+        .chars()
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .collect();
+    let t = t.split_whitespace().collect::<Vec<_>>().join(" ");
+    BYES.iter()
+        .any(|b| t == *b || t.ends_with(&format!(" {b}")))
 }
 
 /// Whether `heard` is mostly words Argus said recently.
@@ -1651,16 +1713,43 @@ mod tests {
     }
 
     #[test]
+    fn hears_goodbye() {
+        for t in [
+            "Bye.",
+            "Okay, bye!",
+            "Thanks, bye",
+            "拜。",
+            "see you",
+            "Alright then, goodbye",
+        ] {
+            assert!(goodbye(t), "{t}");
+        }
+        for t in [
+            "I'm here to say hello.",
+            "Hi, I'm Mike.",
+            "",
+            "bye the way I have a parcel for you here",
+        ] {
+            assert!(!goodbye(t), "{t}");
+        }
+    }
+
+    #[test]
     fn played_ms_counts_what_was_heard() {
         let mut c = CallState::new(&Settings::default());
         c.item_start = 16_000; // the item started 1 s into the stream
+        c.item_audio = MODEL_RATE as u64 * 3; // OpenAI sent 3 s
         let st = dooraudio::SpeakerState {
             queued: 0,
             sent: 48_000,
+            audio_sent: 48_000,
             sent_until_us: now_us(), // nothing buffered
             error: None,
         };
         let ms = c.played_ms(&st);
         assert!((1990..=2000).contains(&ms), "{ms}");
+        // Silence the speaker filled in doesn't count past OpenAI's audio.
+        c.item_audio = MODEL_RATE as u64 * 3 / 2;
+        assert_eq!(c.played_ms(&st), 1480);
     }
 }

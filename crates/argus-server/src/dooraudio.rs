@@ -35,6 +35,59 @@ pub const RATE: u32 = 16_000;
 pub const FRAME: usize = (RATE / 100) as usize;
 /// How far ahead of real time the speaker is fed.
 pub const LEAD: Duration = Duration::from_millis(160);
+/// Mid-reply, how low the doorbell's buffer may run while Argus waits for
+/// more audio before it sends what it has.
+const FLOOR_US: i64 = 30_000;
+/// How long a reply's audio may sit waiting to fill a block, or to build
+/// up at the start of a reply.
+const HOLD_US: i64 = 150_000;
+/// Blocks to have in hand before a reply starts playing, so OpenAI's
+/// uneven delivery doesn't leave holes in the speech.
+const PREBUFFER_BLOCKS: usize = 3;
+
+/// What the speaker sends next, when a block is due.
+#[derive(Debug, PartialEq, Eq)]
+enum Next {
+    /// A whole block of audio.
+    Audio,
+    /// What's queued (less than a block), padded with silence: the end of
+    /// a reply.
+    Padded,
+    /// A block of silence: idle, or building up the start of a reply.
+    Silence,
+    /// Nothing yet: more of the reply is probably on its way, and the
+    /// doorbell has enough to play meanwhile.
+    Wait,
+}
+
+/// `queued`: samples in hand; `speaking`: the last block was audio;
+/// `ahead_us`: how much the doorbell still has to play; `since_us`: how
+/// long since audio last arrived.
+fn next(queued: usize, per_block: usize, speaking: bool, ahead_us: i64, since_us: i64) -> Next {
+    let can_wait = ahead_us > FLOOR_US && since_us < HOLD_US;
+    if speaking {
+        if queued >= per_block {
+            Next::Audio
+        } else if can_wait {
+            Next::Wait
+        } else if queued > 0 {
+            Next::Padded
+        } else {
+            Next::Silence
+        }
+    } else if queued == 0 {
+        Next::Silence
+    } else if queued >= per_block * PREBUFFER_BLOCKS || since_us >= HOLD_US {
+        if queued >= per_block {
+            Next::Audio
+        } else {
+            Next::Padded
+        }
+    } else {
+        // Starting a reply: keep the doorbell fed with silence meanwhile.
+        Next::Silence
+    }
+}
 
 pub fn now_us() -> i64 {
     chrono::Utc::now().timestamp_micros()
@@ -261,6 +314,9 @@ pub struct SpeakerState {
     pub queued: usize,
     /// Samples handed to the doorbell since the start.
     pub sent: u64,
+    /// Of those, samples of real audio (not the silence that keeps the
+    /// doorbell fed between and inside replies).
+    pub audio_sent: u64,
     /// When the last of those ends, wall µs.
     pub sent_until_us: i64,
     pub error: Option<String>,
@@ -351,14 +407,22 @@ async fn run_speaker(
     let mut enc = adpcm::Encoder::default();
     let mut queue: VecDeque<f32> = VecDeque::new();
     let mut open = true;
+    let mut speaking = false;
+    let mut audio_at = now_us();
     // When the audio sent so far finishes playing.
     let mut until = now_us();
     loop {
         // Take whatever has arrived.
         loop {
             match rx.try_recv() {
-                Ok(SpeakerCmd::Audio(s)) => queue.extend(s),
-                Ok(SpeakerCmd::Stop) => queue.clear(),
+                Ok(SpeakerCmd::Audio(s)) => {
+                    queue.extend(s);
+                    audio_at = now_us();
+                }
+                Ok(SpeakerCmd::Stop) => {
+                    queue.clear();
+                    speaking = false;
+                }
                 Err(mpsc::error::TryRecvError::Empty) => break,
                 Err(mpsc::error::TryRecvError::Disconnected) => {
                     open = false;
@@ -376,32 +440,62 @@ async fn run_speaker(
         if until < now {
             until = now; // fell behind (or was idle): start from now
         }
+        let mut wait_us = (until - now - LEAD.as_micros() as i64).max(1000);
         if until - now < LEAD.as_micros() as i64 {
-            let n = per_block.min(queue.len());
-            let mut block: Vec<f32> = queue.drain(..n).collect();
-            block.resize(per_block, 0.0);
-            let pcm: Vec<i16> = block.iter().map(|s| to_i16(*s)).collect();
-            let bytes = enc.block(&pcm, format.block_bytes());
-            conn.talk_send(&[bytes]).await?;
-            played.lock().unwrap().push(until, &block);
-            until += block_us;
-            state.send_modify(|s| {
-                s.sent += per_block as u64;
-                s.sent_until_us = until;
-                s.queued = queue.len();
-            });
-            continue;
+            let what = if open {
+                next(
+                    queue.len(),
+                    per_block,
+                    speaking,
+                    until - now,
+                    now - audio_at,
+                )
+            } else if queue.is_empty() {
+                Next::Silence
+            } else {
+                Next::Padded // closing: play out what's left
+            };
+            let n = match what {
+                Next::Audio => per_block,
+                Next::Padded => queue.len().min(per_block),
+                Next::Silence => 0,
+                Next::Wait => usize::MAX,
+            };
+            if n != usize::MAX {
+                speaking = n > 0;
+                let mut block: Vec<f32> = queue.drain(..n).collect();
+                block.resize(per_block, 0.0);
+                let pcm: Vec<i16> = block.iter().map(|s| to_i16(*s)).collect();
+                let bytes = enc.block(&pcm, format.block_bytes());
+                conn.talk_send(&[bytes]).await?;
+                played.lock().unwrap().push(until, &block);
+                until += block_us;
+                state.send_modify(|s| {
+                    s.sent += per_block as u64;
+                    s.audio_sent += n as u64;
+                    s.sent_until_us = until;
+                    s.queued = queue.len();
+                });
+                continue;
+            }
+            // Waiting for more of the reply: look again shortly.
+            wait_us = 5_000;
         }
         state.send_modify(|s| s.queued = queue.len());
         // Sleep until the next block is due, or new audio arrives.
-        let wait = (until - now - LEAD.as_micros() as i64).max(1000) as u64;
         tokio::select! {
             cmd = rx.recv() => match cmd {
-                Some(SpeakerCmd::Audio(s)) => queue.extend(s),
-                Some(SpeakerCmd::Stop) => queue.clear(),
+                Some(SpeakerCmd::Audio(s)) => {
+                    queue.extend(s);
+                    audio_at = now_us();
+                }
+                Some(SpeakerCmd::Stop) => {
+                    queue.clear();
+                    speaking = false;
+                }
                 None => open = false,
             },
-            _ = tokio::time::sleep(Duration::from_micros(wait)) => {}
+            _ = tokio::time::sleep(Duration::from_micros(wait_us as u64)) => {}
         }
     }
 }
@@ -677,6 +771,27 @@ impl Gate {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn speaker_keeps_speech_whole() {
+        use super::{Next, next};
+        let b = 1025;
+        // Idle: silence.
+        assert_eq!(next(0, b, false, 100_000, 1_000_000), Next::Silence);
+        // A reply starting: build up a few blocks first, with silence meanwhile.
+        assert_eq!(next(b, b, false, 100_000, 10_000), Next::Silence);
+        assert_eq!(next(3 * b, b, false, 100_000, 10_000), Next::Audio);
+        // A short reply that never fills up still plays.
+        assert_eq!(next(500, b, false, 100_000, 200_000), Next::Padded);
+        // Mid-reply, short of a block: wait while the doorbell has some left.
+        assert_eq!(next(500, b, true, 100_000, 20_000), Next::Wait);
+        assert_eq!(next(0, b, true, 100_000, 20_000), Next::Wait);
+        // ...but not past the floor, or once the reply has stopped coming.
+        assert_eq!(next(500, b, true, 20_000, 20_000), Next::Padded);
+        assert_eq!(next(500, b, true, 100_000, 200_000), Next::Padded);
+        assert_eq!(next(0, b, true, 100_000, 200_000), Next::Silence);
+        assert_eq!(next(2 * b, b, true, 100_000, 20_000), Next::Audio);
+    }
+
     use super::*;
 
     fn tone(n: usize, f: f32, amp: f32) -> Vec<f32> {
