@@ -154,7 +154,8 @@ cap. `GET /api/agent/status` shows the model and this month's spending.
 ### Event stills, summaries and search
 
 When a Reolink camera reports a detection, Argus takes three snapshots
-(at the start, +2 s and +5 s) with the camera's Snap API and keeps them in
+(at the start, +2 s and +5 s) with the camera's Snap API (or, while that
+fails, from the newest keyframe of its video) and keeps them in
 `events/` in the storage root, until the event's recording leaves local
 disk. With an `[agent]` configured, a background worker sends each
 finished event's stills to the model, with the camera's place on the floor

@@ -39,21 +39,28 @@ pub async fn latest(stream: &LiveStream) -> Result<Option<CamStill>> {
 }
 
 fn make(cfg: &VideoConfig, frame: &Frame) -> Result<CamStill> {
+    Ok(CamStill {
+        jpeg: jpeg(cfg, frame, Some(EDGE), QUALITY)?.into(),
+        wall_us: frame.wall_us,
+    })
+}
+
+/// A keyframe as a JPEG, shrunk to fit `edge` pixels on its longer side if
+/// given. Decodes: call it off the async threads.
+pub fn jpeg(cfg: &VideoConfig, frame: &Frame, edge: Option<u32>, quality: u8) -> Result<Vec<u8>> {
     let p = decode_keyframe(cfg, frame)?.context("no picture in the keyframe")?;
     let img = image::RgbImage::from_raw(p.width, p.height, p.rgb).context("picture size")?;
     let img = image::DynamicImage::ImageRgb8(img);
-    let img = if p.width.max(p.height) > EDGE {
-        img.resize(EDGE, EDGE, image::imageops::FilterType::Triangle)
-    } else {
-        img
+    let img = match edge {
+        Some(e) if p.width.max(p.height) > e => {
+            img.resize(e, e, image::imageops::FilterType::Triangle)
+        }
+        _ => img,
     };
-    let mut jpeg = Vec::new();
-    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut jpeg, QUALITY)
+    let mut out = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality)
         .encode_image(&img.to_rgb8())?;
-    Ok(CamStill {
-        jpeg: jpeg.into(),
-        wall_us: frame.wall_us,
-    })
+    Ok(out)
 }
 
 pub mod http {

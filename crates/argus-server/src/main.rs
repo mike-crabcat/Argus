@@ -469,8 +469,8 @@ async fn run(cfg: Config) -> Result<()> {
     // What counts as an event on each camera (kinds, zones, limits), set
     // in the app.
     let zones = Arc::new(argus_server::zones::Zones::open(&cfg.storage.root)?);
-    // Stills when an event starts, from the camera's Snap API on a session
-    // of its own: for the camera's events and for Argus's.
+    // Stills when an event starts, from the camera's Snap API (or its video,
+    // while that fails) on a session of its own: for the camera's events and for Argus's.
     let mut still_starters: std::collections::HashMap<String, argus_server::detect::OnEvent> =
         Default::default();
     let rt = tokio::runtime::Handle::current();
@@ -482,8 +482,12 @@ async fn run(cfg: Config) -> Result<()> {
             continue;
         }
         let snaps: Arc<dyn argus_server::stills::StillSource> =
-            Arc::new(argus_server::stills::ReolinkSnaps::new(
-                reolink::Client::new(&ev.base, &ev.user, &ev.password)?,
+            Arc::new(argus_server::stills::VideoBacked::new(
+                &cam.name,
+                Arc::new(argus_server::stills::ReolinkSnaps::new(
+                    reolink::Client::new(&ev.base, &ev.user, &ev.password)?,
+                )),
+                live.clone(),
             ));
         let store = argus_server::stills::StillStore::new(&cfg.storage.root);
         let name = cam.name.clone();
@@ -510,8 +514,12 @@ async fn run(cfg: Config) -> Result<()> {
         if let Some(ev) = cam.reolink_events()? {
             snapshots.insert(
                 cam.name.clone(),
-                Arc::new(argus_server::stills::ReolinkSnaps::new(
-                    reolink::Client::new(&ev.base, &ev.user, &ev.password)?,
+                Arc::new(argus_server::stills::VideoBacked::new(
+                    &cam.name,
+                    Arc::new(argus_server::stills::ReolinkSnaps::new(
+                        reolink::Client::new(&ev.base, &ev.user, &ev.password)?,
+                    )),
+                    live.clone(),
                 )),
             );
         }
