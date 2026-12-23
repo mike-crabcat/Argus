@@ -1,5 +1,6 @@
 //! Event search: a query box and a results panel with each event's still,
-//! summary, camera and time. Clicking a result replays it. With a model set
+//! summary, camera and time. A camera's events close together are one row,
+//! a visit, which opens to show each of them; clicking an event replays it. With a model set
 //! up, "Ask" lets it read the question (times, places) first.
 
 use std::cell::RefCell;
@@ -32,9 +33,47 @@ pub struct Hit {
     /// Who the person is, when Argus recognised a face.
     #[serde(default)]
     pub who: Option<crate::home::EventWho>,
+    /// When it ended (a visit: when its last event did).
+    #[serde(default)]
+    pub end_ms: i64,
+    /// A visit's kinds, and its events, oldest first. Empty for a plain
+    /// event.
+    #[serde(default)]
+    pub labels: Vec<String>,
+    #[serde(default)]
+    pub events: Vec<Hit>,
+}
+
+/// How far apart a camera's events can be and still share a row, seconds
+/// (0: a row each), with what the list calls it.
+const GAPS: [(u32, &str); 6] = [
+    (0, "Off"),
+    (30, "30 s"),
+    (60, "1 min"),
+    (120, "2 min"),
+    (300, "5 min"),
+    (600, "10 min"),
+];
+const DEFAULT_GAP: u32 = 60;
+/// Where this device keeps its choice.
+const GAP_KEY: &str = "argus-visit-gap";
+
+fn stored_gap() -> u32 {
+    super::local_storage()
+        .and_then(|s| s.get_item(GAP_KEY).ok().flatten())
+        .and_then(|v| v.parse().ok())
+        .filter(|g| GAPS.iter().any(|(s, _)| s == g))
+        .unwrap_or(DEFAULT_GAP)
 }
 
 impl Hit {
+    fn replay(&self) -> SearchAction {
+        SearchAction::Replay {
+            camera: self.camera.clone(),
+            t_ms: self.start_ms as f64,
+        }
+    }
+
     /// "person", or the name Argus recognised ("Sarah", "Sarah?").
     pub fn label(&self) -> String {
         let named = self.who.as_ref().and_then(|w| {
@@ -42,7 +81,13 @@ impl Hit {
             let n = w.name.as_deref()?;
             Some(if sure { n.to_owned() } else { format!("{n}?") })
         });
-        named.unwrap_or_else(|| self.label.clone())
+        named.unwrap_or_else(|| {
+            if self.labels.is_empty() {
+                self.label.clone()
+            } else {
+                self.labels.join(", ")
+            }
+        })
     }
 }
 
@@ -61,15 +106,34 @@ pub enum SearchAction {
     Replay { camera: String, t_ms: f64 },
 }
 
-#[derive(Default)]
 pub struct Search {
     pub open: bool,
+    /// Seconds between events that share a row (see [`GAPS`]).
+    gap: u32,
+    /// Visits opened to show their events, by their first event's id.
+    opened: HashSet<i64>,
     pub query: String,
     pub smart: bool,
     shared: Rc<RefCell<Shared>>,
     loading: HashSet<String>,
     focus: bool,
     asked_agent: bool,
+}
+
+impl Default for Search {
+    fn default() -> Self {
+        Search {
+            open: false,
+            gap: stored_gap(),
+            opened: HashSet::new(),
+            query: String::new(),
+            smart: false,
+            shared: Default::default(),
+            loading: HashSet::new(),
+            focus: false,
+            asked_agent: false,
+        }
+    }
 }
 
 /// ("13:05", "Tue 18 Nov") in local time.
@@ -110,6 +174,8 @@ impl Search {
             "error": s.error,
             "reading": s.reading,
             "results": s.results.len(),
+            "gap": self.gap,
+            "events": s.results.iter().map(|h| h.events.len().max(1)).sum::<usize>(),
             "thumbs": s.thumbs.len(),
             "first": s.results.first().map(|h| serde_json::json!({
                 "id": h.id, "camera": h.camera, "summary": h.summary, "stills": h.stills.len(),
@@ -128,7 +194,8 @@ impl Search {
         }
         let smart = self.smart && self.shared.borrow().agent == Some(true);
         let path = format!(
-            "/api/events/search?limit=60&q={}{}",
+            "/api/events/search?limit=60&group={}&q={}{}",
+            self.gap,
             js_sys::encode_uri_component(&q),
             if smart { "&smart=1" } else { "" }
         );
@@ -252,9 +319,18 @@ impl Search {
                     "Let the agent read the question (times, places)",
                 );
             }
-            let (busy, error, reading, n) = {
+            let (busy, error, reading, n, events) = {
                 let s = self.shared.borrow();
-                (s.busy, s.error.clone(), s.reading.clone(), s.results.len())
+                (
+                    s.busy,
+                    s.error.clone(),
+                    s.reading.clone(),
+                    s.results.len(),
+                    s.results
+                        .iter()
+                        .map(|h| h.events.len().max(1))
+                        .sum::<usize>(),
+                )
             };
             if busy {
                 ui.horizontal(|ui| {
@@ -264,7 +340,12 @@ impl Search {
             } else if let Some(e) = error {
                 ui.label(egui::RichText::new(e).color(ALERT));
             } else {
-                let mut line = format!("{n} event{}", if n == 1 { "" } else { "s" });
+                let plural = |n: usize| if n == 1 { "" } else { "s" };
+                let mut line = if events > n {
+                    format!("{n} visit{} · {events} events", plural(n))
+                } else {
+                    format!("{n} event{}", plural(n))
+                };
                 if let Some(r) = reading {
                     line = format!("{line} · {r}");
                 }
@@ -274,111 +355,189 @@ impl Search {
                         .color(TEXT_3),
                 );
             }
+            let mut gap = self.gap;
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("Join events within")
+                        .font(theme::regular(12.0))
+                        .color(TEXT_2),
+                );
+                let name = |g: u32| GAPS.iter().find(|(s, _)| *s == g).map_or("", |(_, n)| n);
+                egui::ComboBox::from_id_salt("visit-gap")
+                    .selected_text(name(gap))
+                    .width(80.0)
+                    .show_ui(ui, |ui| {
+                        for (g, label) in GAPS {
+                            ui.selectable_value(&mut gap, g, label);
+                        }
+                    });
+            });
+            if gap != self.gap {
+                self.gap = gap;
+                if let Some(s) = super::local_storage() {
+                    let _ = s.set_item(GAP_KEY, &gap.to_string());
+                }
+                self.run(token.clone(), &ctx);
+            }
             let results = self.shared.borrow().results.clone();
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     for h in &results {
-                        // Phones get a smaller still; each row is as tall
-                        // as its summary (up to a few lines), so rows never
-                        // draw over each other on a narrow screen.
-                        let width = ui.available_width();
-                        let (tw, th) = crate::layout::search_thumb(width);
-                        let thumb_size = vec2(tw, th);
-                        let text_w = (width - thumb_size.x - 26.0).max(40.0);
                         let text = h
                             .summary
                             .clone()
-                            .unwrap_or_else(|| format!("{} detected (no summary)", h.label));
-                        let col = if h.summary.is_some() { TEXT } else { TEXT_3 };
-                        let g = ui.painter().layout_job(wrapped(
-                            text,
-                            theme::regular(13.0),
-                            col,
-                            text_w,
-                            SUMMARY_ROWS,
-                        ));
-                        let row_h = crate::layout::search_row_height(thumb_size.y, g.size().y);
-                        let (row, resp) =
-                            ui.allocate_exact_size(vec2(width, row_h), Sense::click());
-                        ROWS.with(|r| {
-                            r.borrow_mut()
-                                .push((h.id, [row.min.x, row.min.y, row.width(), row.height()]))
+                            .unwrap_or_else(|| format!("{} detected (no summary)", h.label()));
+                        let visit = h.events.len() > 1;
+                        // A visit is known by its first event: later ones
+                        // may still join it.
+                        let key = h.events.first().map_or(h.id, |e| e.id);
+                        let open = visit && self.opened.contains(&key);
+                        let more = visit.then(|| {
+                            let n = h.events.len();
+                            format!(
+                                "{n} events · tap to {}",
+                                if open { "close" } else { "open" }
+                            )
                         });
-                        let p = ui.painter();
-                        if resp.hovered() {
-                            p.rect_filled(row, CornerRadius::same(8), SURFACE);
-                            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                        }
-                        let thumb = Rect::from_min_size(row.min + vec2(6.0, 6.0), thumb_size);
-                        p.rect_filled(thumb, CornerRadius::same(6), SURFACE);
-                        if let Some(key) = h.stills.first() {
-                            if let Some(t) = self.thumb(key, token.clone(), &ctx) {
-                                let [tw, th] = t.size();
-                                let (fx, fy, fw, fh) = crate::layout::fit(
-                                    thumb.width(),
-                                    thumb.height(),
-                                    tw as f32 / th as f32,
-                                );
-                                let r = Rect::from_min_size(thumb.min + vec2(fx, fy), vec2(fw, fh));
-                                egui::Image::new((t.id(), r.size()))
-                                    .corner_radius(CornerRadius::same(6))
-                                    .paint_at(ui, r);
-                            }
-                        } else {
-                            p.text(
-                                thumb.center(),
-                                Align2::CENTER_CENTER,
-                                "no still",
-                                theme::regular(11.0),
-                                TEXT_3,
-                            );
-                        }
-                        let x = thumb.right() + 12.0;
-                        let (t, d) = when(h.start_ms);
-                        // Today's events don't need the date.
-                        let head = if d == when(js_sys::Date::now() as i64).1 {
-                            format!("{} · {t} · {}", h.camera, h.label())
-                        } else {
-                            format!("{} · {d} {t} · {}", h.camera, h.label())
-                        };
-                        let head =
-                            p.layout_job(wrapped(head, theme::mono(11.0), TEXT_2, text_w, 1));
-                        p.galley(
-                            pos2(x, row.top() + 14.0 - head.size().y / 2.0),
-                            head,
-                            TEXT_2,
-                        );
-                        if h.notable == Some(true) {
-                            // On the thumbnail's corner, clear of the text.
-                            let tag =
-                                Rect::from_min_size(thumb.min + vec2(4.0, 4.0), vec2(56.0, 17.0));
-                            p.rect_filled(tag, CornerRadius::same(8), BG.gamma_multiply(0.85));
-                            p.rect_stroke(
-                                tag,
-                                CornerRadius::same(8),
-                                Stroke::new(1.0, ALERT),
-                                StrokeKind::Inside,
-                            );
-                            p.text(
-                                tag.center(),
-                                Align2::CENTER_CENTER,
-                                "notable",
-                                theme::regular(10.5),
-                                ALERT,
-                            );
-                        }
-                        p.galley(pos2(x, row.top() + 26.0), g, col);
+                        let resp = self.row(ui, h, text, more, 0.0, &token);
                         if resp.clicked() {
-                            action = Some(SearchAction::Replay {
-                                camera: h.camera.clone(),
-                                t_ms: h.start_ms as f64,
-                            });
+                            if !visit {
+                                action = Some(h.replay());
+                            } else if !self.opened.remove(&key) {
+                                self.opened.insert(key);
+                            }
+                        }
+                        if !open {
+                            continue;
+                        }
+                        // Summaries cover several events: say each once.
+                        let mut said = h.summary.clone();
+                        for e in &h.events {
+                            let text = match &e.summary {
+                                Some(s) if said.as_ref() != Some(s) => {
+                                    said = Some(s.clone());
+                                    s.clone()
+                                }
+                                _ => String::new(),
+                            };
+                            if self.row(ui, e, text, None, 20.0, &token).clicked() {
+                                action = Some(e.replay());
+                            }
                         }
                     }
                 });
         });
         action
+    }
+
+    /// One row: a still, "camera · time · kind" and `text`, then `more` in
+    /// a quieter line, all `indent` points in.
+    fn row(
+        &mut self,
+        ui: &mut egui::Ui,
+        h: &Hit,
+        text: String,
+        more: Option<String>,
+        indent: f32,
+        token: &Option<String>,
+    ) -> egui::Response {
+        // Phones get a smaller still; each row is as tall as its summary
+        // (up to a few lines), so rows never draw over each other on a
+        // narrow screen.
+        let width = ui.available_width();
+        let (tw, th) = crate::layout::search_thumb(width);
+        let shrink = if indent > 0.0 { 0.75 } else { 1.0 };
+        let thumb_size = vec2(tw, th) * shrink;
+        let text_w = (width - indent - thumb_size.x - 26.0).max(40.0);
+        let col = if h.summary.is_some() { TEXT } else { TEXT_3 };
+        let g = ui.painter().layout_job(wrapped(
+            text,
+            theme::regular(13.0),
+            col,
+            text_w,
+            SUMMARY_ROWS,
+        ));
+        let more = more.map(|m| {
+            ui.painter()
+                .layout_job(wrapped(m, theme::regular(12.0), TEXT_2, text_w, 1))
+        });
+        let more_h = more.as_ref().map_or(0.0, |m| m.size().y + 4.0);
+        let row_h = crate::layout::search_row_height(thumb_size.y, g.size().y + more_h);
+        let (row, resp) = ui.allocate_exact_size(vec2(width, row_h), Sense::click());
+        ROWS.with(|r| {
+            r.borrow_mut()
+                .push((h.id, [row.min.x, row.min.y, row.width(), row.height()]))
+        });
+        let row = Rect::from_min_max(row.min + vec2(indent, 0.0), row.max);
+        let p = ui.painter();
+        if resp.hovered() {
+            p.rect_filled(row, CornerRadius::same(8), SURFACE);
+            ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+        }
+        let thumb = Rect::from_min_size(row.min + vec2(6.0, 6.0), thumb_size);
+        p.rect_filled(thumb, CornerRadius::same(6), SURFACE);
+        if let Some(key) = h.stills.first() {
+            if let Some(t) = self.thumb(key, token.clone(), ui.ctx()) {
+                let [tw, th] = t.size();
+                let (fx, fy, fw, fh) =
+                    crate::layout::fit(thumb.width(), thumb.height(), tw as f32 / th as f32);
+                let r = Rect::from_min_size(thumb.min + vec2(fx, fy), vec2(fw, fh));
+                egui::Image::new((t.id(), r.size()))
+                    .corner_radius(CornerRadius::same(6))
+                    .paint_at(ui, r);
+            }
+        } else {
+            p.text(
+                thumb.center(),
+                Align2::CENTER_CENTER,
+                "no still",
+                theme::regular(11.0),
+                TEXT_3,
+            );
+        }
+        let x = thumb.right() + 12.0;
+        let (mut t, d) = when(h.start_ms);
+        let ended = when(h.end_ms).0;
+        if h.events.len() > 1 && ended != t {
+            t = format!("{t}–{ended}");
+        }
+        // Today's events don't need the date.
+        let head = if d == when(js_sys::Date::now() as i64).1 {
+            format!("{} · {t} · {}", h.camera, h.label())
+        } else {
+            format!("{} · {d} {t} · {}", h.camera, h.label())
+        };
+        let head = p.layout_job(wrapped(head, theme::mono(11.0), TEXT_2, text_w, 1));
+        p.galley(
+            pos2(x, row.top() + 14.0 - head.size().y / 2.0),
+            head,
+            TEXT_2,
+        );
+        if h.notable == Some(true) && indent == 0.0 {
+            // On the thumbnail's corner, clear of the text.
+            let tag = Rect::from_min_size(thumb.min + vec2(4.0, 4.0), vec2(56.0, 17.0));
+            p.rect_filled(tag, CornerRadius::same(8), BG.gamma_multiply(0.85));
+            p.rect_stroke(
+                tag,
+                CornerRadius::same(8),
+                Stroke::new(1.0, ALERT),
+                StrokeKind::Inside,
+            );
+            p.text(
+                tag.center(),
+                Align2::CENTER_CENTER,
+                "notable",
+                theme::regular(10.5),
+                ALERT,
+            );
+        }
+        let below = row.top() + 26.0 + g.size().y + 4.0;
+        p.galley(pos2(x, row.top() + 26.0), g, col);
+        if let Some(m) = more {
+            p.galley(pos2(x, below), m, TEXT_2);
+        }
+        resp
     }
 }
 

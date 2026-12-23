@@ -172,7 +172,11 @@ The search box in **Activity** (or Ctrl/⌘K, then "Search events for…")
 finds events by their
 summary, label or camera; click one to replay it. With a model set up, it
 can also read the question first ("anyone at the back gate last night").
-The API is `GET /api/events/search?q=...`, and stills are served at
+A camera's events less than a minute apart share one row; tap it to see
+each one, and set the gap (or turn it off) with **Join events within**,
+which each device remembers for itself.
+The API is `GET /api/events/search?q=...` (`&group=60` joins events up to
+60 s apart), and stills are served at
 `/api/media/events/{id}/{n}.jpg`.
 
 ### Alerts, notifications and the daily brief

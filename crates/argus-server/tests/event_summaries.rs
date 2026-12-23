@@ -529,6 +529,48 @@ async fn search_api_with_stills_and_auth() {
 }
 
 #[tokio::test]
+async fn grouped_search_returns_visits() {
+    let (a, ids) = api(None).await;
+    let one = a.search("group=1").await;
+    let r = one["results"].as_array().unwrap();
+    assert_eq!(r.len(), ids.len(), "far apart: a visit each");
+    assert_eq!(r[0]["events"].as_array().unwrap().len(), 1);
+    // Another person at the door just after the parcel, without a summary
+    // or stills of its own.
+    let parcel = r.iter().find(|h| h["id"] == ids[0]).unwrap().clone();
+    let end = parcel["end_ms"].as_i64().unwrap();
+    let later = {
+        let i = a._s.index.lock().unwrap();
+        i.add_event("doorbell", end + 20_000, end + 25_000, "reolink", "animal")
+            .unwrap()
+    };
+    let v = a.search("group=60").await;
+    let r = v["results"].as_array().unwrap();
+    assert_eq!(r.len(), ids.len(), "{v}");
+    let visit = r.iter().find(|h| h["camera"] == "doorbell").unwrap();
+    assert_eq!(visit["id"], ids[0], "the event that tells it best");
+    assert_eq!(visit["summary"], parcel["summary"]);
+    assert_eq!(visit["stills"], parcel["stills"]);
+    assert_eq!(visit["start_ms"], parcel["start_ms"]);
+    assert_eq!(visit["end_ms"], end + 25_000);
+    assert_eq!(visit["labels"][1], "animal");
+    let events = visit["events"].as_array().unwrap();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[1]["id"], later);
+    // The limit counts visits; without `group`, events as before.
+    assert_eq!(
+        a.search("group=60&limit=1").await["results"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let v = a.search("").await;
+    assert_eq!(v["results"].as_array().unwrap().len(), ids.len() + 1);
+    assert!(v["results"][0]["events"].is_null());
+}
+
+#[tokio::test]
 async fn smart_search_rewrites_the_question() {
     let now = chrono::Local::now();
     let from = (now - chrono::Duration::hours(12)).to_rfc3339();
