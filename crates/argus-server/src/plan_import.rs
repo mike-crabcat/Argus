@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::http::{AppState, Role};
-use crate::plan_agent::{admin, agent_of, check_batch, error_status};
+use crate::plan_agent::{admin, agent_of, check_batch, error_status, plan_model};
 use crate::plan_image::PlanImage;
 
 /// Drawings the model may submit; the last one stands.
@@ -1092,6 +1092,7 @@ async fn draw(
             user,
             tools,
             limits: Limits {
+                model: plan_model(st),
                 max_steps: Some(STEPS),
                 timeout: Some(PATIENCE),
                 think_hard: true,
@@ -1127,9 +1128,10 @@ async fn draw(
         // The cap is the user's to know about; after anything else a
         // drawing that was made is still worth showing.
         Err(e @ AgentError::CapReached { .. }) => Err((error_status(&e), e.to_string())),
-        Err(e) => rescued(
-            "Drawn from your plan. The agent was cut off before a final check, so look it over.",
-        )
+        Err(e) => rescued(&format!(
+            "Drawn from your plan, but the agent was cut off before a final check, so look it \
+             over ({e})."
+        ))
         .ok_or_else(|| (error_status(&e), e.to_string())),
     }
 }

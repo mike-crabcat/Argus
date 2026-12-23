@@ -9,7 +9,7 @@
 //! hears that once too. Nothing is saved here: the editor shows the batch as a draft and
 //! the user accepts it (through `/api/plan/commands`) or discards it.
 
-use argus_agent::runner::{RunSpec, Tool, ToolOutcome};
+use argus_agent::runner::{Limits, RunSpec, Tool, ToolOutcome};
 use argus_agent::{AgentError, Part, ToolSpec};
 use argus_plan::{Command, Id, Plan};
 use axum::extract::State;
@@ -131,6 +131,11 @@ pub(crate) fn agent_of(st: &AppState) -> Result<&argus_agent::runner::Agent, Box
     }
 }
 
+/// The model picked for floor plan work, if not the usual one.
+pub(crate) fn plan_model(st: &AppState) -> Option<String> {
+    st.agent.as_ref().and_then(|h| h.plan_model.get())
+}
+
 pub(crate) fn error_status(e: &AgentError) -> StatusCode {
     match e {
         AgentError::CapReached { .. } => StatusCode::PAYMENT_REQUIRED,
@@ -209,7 +214,10 @@ async fn draft(
             system,
             user,
             tools: vec![tool],
-            limits: Default::default(),
+            limits: Limits {
+                model: plan_model(st),
+                ..Default::default()
+            },
         })
         .await;
     match out {

@@ -38,9 +38,11 @@ pub struct RunSpec<'a> {
     pub limits: Limits,
 }
 
-/// Room for long jobs, where the configured limits are too tight.
-#[derive(Clone, Copy, Debug, Default)]
+/// What a hard job needs instead of the configured settings.
+#[derive(Clone, Debug, Default)]
 pub struct Limits {
+    /// Another model of the same provider, if not the configured one.
+    pub model: Option<String>,
     /// Model calls allowed, if not the configured `max_steps`.
     pub max_steps: Option<usize>,
     /// How long to wait for one answer, if not the configured
@@ -117,13 +119,17 @@ impl Agent {
                 .collect::<Vec<_>>()
                 .join("\n")
         );
+        let model = spec.limits.model.clone();
+        let model_name = model
+            .clone()
+            .unwrap_or_else(|| self.provider.model().to_owned());
         let store_err = |e: anyhow::Error| AgentError::Other(format!("agent log: {e}"));
         let id = self
             .store
             .start_for(
                 &spec.kind,
                 spec.camera.as_deref(),
-                self.provider.model(),
+                &model_name,
                 &clip(&prompt, 20_000),
                 now_ms(),
             )
@@ -156,6 +162,7 @@ impl Agent {
                     max_tokens: None,
                     temperature: Some(0.2),
                     timeout: spec.limits.timeout,
+                    model: model.clone(),
                     think_hard: spec.limits.think_hard,
                 };
                 let resp = match self.provider.chat(&req).await {
@@ -177,7 +184,7 @@ impl Agent {
                     day: String::new(),
                     feature: spec.kind.clone(),
                     camera: spec.camera.clone(),
-                    model: self.provider.model().to_owned(),
+                    model: model_name.clone(),
                     input_tokens: resp.usage.input_tokens as i64,
                     cached_tokens: resp.usage.cached_tokens as i64,
                     output_tokens: resp.usage.output_tokens as i64,

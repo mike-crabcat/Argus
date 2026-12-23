@@ -43,7 +43,8 @@ impl OpenAiCompat {
     /// The request body (public for tests).
     pub fn body(&self, req: &ChatRequest) -> Value {
         let messages: Vec<Value> = req.messages.iter().map(message_json).collect();
-        let mut body = json!({ "model": self.model, "messages": messages });
+        let mut body =
+            json!({ "model": req.model.as_ref().unwrap_or(&self.model), "messages": messages });
         if !req.tools.is_empty() {
             body["tools"] = req
                 .tools

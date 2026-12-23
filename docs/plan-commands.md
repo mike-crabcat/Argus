@@ -80,6 +80,10 @@ walls that meet, so the agent never writes wall commands for an import.
    missed, rooms that overlap or have no way in, areas no room covers. It
    corrects these, and compares close-ups before it may finish.
 
+Drawing and `ask` use the model configured in `[agent]`, unless another one
+is picked for floor plans under Edit plan > Agent > Change model (`PUT
+/api/agent/plan-model`). It must take pictures and tools.
+
 The new drawing replaces the level's walls, openings and rooms. Cameras,
 sensors and dimensions stay, and the drawing is placed so its walls land on
 the old ones where they match. Plans without solid black walls (a pencil

@@ -85,6 +85,8 @@ enum Msg {
     Failed(String),
     Events(Vec<MapEvent>),
     AgentStatus(serde_json::Value),
+    /// The floor plan model was changed.
+    PlanModel,
     /// What the agent is doing now (None: idle).
     AgentBusy(Option<String>),
     /// An agent's answer: commands, summary, warnings, run.
@@ -295,6 +297,8 @@ pub struct PlanView {
     agent: Option<serde_json::Value>,
     agent_asked: bool,
     agent_busy: Option<String>,
+    /// The floor plan model while it is being changed.
+    model_edit: Option<String>,
     ask_text: String,
     /// The draft under review: (summary, warnings, cost in USD).
     draft_info: Option<(String, Vec<String>, f64)>,
@@ -381,6 +385,7 @@ impl PlanView {
             agent: None,
             agent_asked: false,
             agent_busy: None,
+            model_edit: None,
             ask_text: String::new(),
             draft_info: None,
             redraw: None,
@@ -568,6 +573,7 @@ impl PlanView {
                 Msg::Failed(e) => self.note(e),
                 Msg::Events(e) => self.events = e,
                 Msg::AgentStatus(v) => self.agent = Some(v),
+                Msg::PlanModel => self.model_edit = None,
                 Msg::AgentBusy(b) => self.agent_busy = b,
                 Msg::Draft(v) => self.take_draft(v),
                 Msg::Image {
@@ -3191,6 +3197,46 @@ impl PlanView {
         });
     }
 
+    /// Sets the model for floor plan work; empty for the everyday one.
+    fn set_plan_model(&mut self, ctx: &egui::Context, model: &str) {
+        self.agent_busy = Some("Checking the model…".into());
+        let body = serde_json::json!({ "model": model }).to_string();
+        let (inbox, token, ctx) = (self.inbox.clone(), self.token.clone(), ctx.clone());
+        wasm_bindgen_futures::spawn_local(async move {
+            let json = Some("application/json");
+            let body = wasm_bindgen::JsValue::from_str(&body);
+            let url = "/api/agent/plan-model";
+            let r = send("PUT", url, Some(&body), json, token.as_deref()).await;
+            let failed = match r {
+                Ok((200, _)) => None,
+                Ok((code, b)) => Some(
+                    serde_json::from_str::<serde_json::Value>(&b)
+                        .ok()
+                        .and_then(|v| v["error"].as_str().map(String::from))
+                        .unwrap_or_else(|| format!("Couldn't change the model (HTTP {code}).")),
+                ),
+                Err(e) => Some(e),
+            };
+            let ok = failed.is_none();
+            {
+                let mut q = inbox.borrow_mut();
+                q.push(Msg::AgentBusy(None));
+                q.extend(failed.map(Msg::Failed));
+                if ok {
+                    q.push(Msg::PlanModel);
+                }
+            }
+            if ok
+                && let Ok((200, b)) =
+                    send("GET", "/api/agent/status", None, None, token.as_deref()).await
+                && let Ok(v) = serde_json::from_str(&b)
+            {
+                inbox.borrow_mut().push(Msg::AgentStatus(v));
+            }
+            ctx.request_repaint();
+        });
+    }
+
     /// Whether a model is set up for plan drafting.
     fn agent_ready(&self) -> bool {
         self.agent
@@ -3418,10 +3464,12 @@ impl PlanView {
                 ui.spinner();
                 hint(ui, b);
             });
-            hint(
-                ui,
-                "Drawing a plan takes a few minutes. Keep this page open.",
-            );
+            if !b.starts_with("Checking the model") {
+                hint(
+                    ui,
+                    "Drawing a plan takes a few minutes. Keep this page open.",
+                );
+            }
             return;
         }
         if self.draft_info.is_some() {
@@ -3472,12 +3520,53 @@ impl PlanView {
         ) {
             hint(
                 ui,
-                &format!(
-                    "{} · ${spent:.2} of ${cap:.2} this month",
-                    st["model"].as_str().unwrap_or("")
-                ),
+                &format!("${spent:.2} of ${cap:.2} spent this month, on everything"),
             );
         }
+        self.model_props(ui, &st);
+    }
+
+    /// Which model does floor plan work.
+    fn model_props(&mut self, ui: &mut egui::Ui, st: &serde_json::Value) {
+        let everyday = st["model"].as_str().unwrap_or("");
+        let own = st["plan_model"].as_str();
+        ui.add_space(8.0);
+        let Some(edit) = &mut self.model_edit else {
+            hint(
+                ui,
+                &format!("Floor plan model: {}", own.unwrap_or(everyday)),
+            );
+            if btn(ui, "Change model").clicked() {
+                self.model_edit = Some(own.unwrap_or("").to_owned());
+            }
+            return;
+        };
+        hint(
+            ui,
+            "Floor plan model. A stronger one draws better but costs more. Everything else stays on the everyday model.",
+        );
+        let ed = ui.add(
+            egui::TextEdit::singleline(edit)
+                .hint_text(everyday)
+                .desired_width(ui.available_width()),
+        );
+        BUTTONS.with(|b| {
+            let r = ed.rect;
+            let r = [r.min.x, r.min.y, r.width(), r.height()];
+            b.borrow_mut().push(("model-box".into(), r))
+        });
+        let model = edit.trim().to_owned();
+        ui.horizontal_wrapped(|ui| {
+            if btn(ui, "Use this model").clicked() {
+                self.set_plan_model(ui.ctx(), &model);
+            }
+            if own.is_some() && btn(ui, "Use the everyday model").clicked() {
+                self.set_plan_model(ui.ctx(), "");
+            }
+            if btn(ui, "Keep as it is").clicked() {
+                self.model_edit = None;
+            }
+        });
     }
 
     /// The agent's questions about its drawing, and what else to change.

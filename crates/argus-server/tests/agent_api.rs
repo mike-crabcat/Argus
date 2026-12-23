@@ -96,6 +96,7 @@ async fn configured_shows_model_and_spend_to_the_admin_only() {
         model: "mock-1".into(),
         tz: chrono_tz::Australia::Perth,
         openrouter: Default::default(),
+        plan_model: Default::default(),
     };
     let (base, phone, _d) = server(Some(h)).await;
     let v = status(&base, TOKEN).await;
@@ -141,6 +142,7 @@ fn handle(store: Arc<RunStore>, cfg: Value) -> AgentHandle {
         model: "mock-1".into(),
         tz: chrono_tz::Australia::Perth,
         openrouter: Default::default(),
+        plan_model: Default::default(),
     }
 }
 

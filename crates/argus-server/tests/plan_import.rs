@@ -49,6 +49,7 @@ async fn server(cap: Option<f64>, script: Value) -> Server {
             model: "mock".into(),
             tz: chrono_tz::Australia::Perth,
             openrouter: Default::default(),
+            plan_model: Default::default(),
         })
     });
     let state = AppState {
@@ -370,6 +371,40 @@ async fn only_the_main_token_and_only_with_a_model() {
     assert_eq!(code, 503);
     assert_eq!(v["setup"], true);
     assert!(v["error"].as_str().unwrap().contains("argus.toml"));
+}
+
+#[tokio::test]
+async fn floor_plans_can_use_another_model() {
+    let s = server(Some(1000.0), demo::import_script()).await;
+    let set = async |token: &str, model: Value| {
+        let r = reqwest::Client::new()
+            .put(format!("{}/api/agent/plan-model", s.base))
+            .bearer_auth(token)
+            .json(&json!({ "model": model }))
+            .send()
+            .await
+            .unwrap();
+        r.status().as_u16()
+    };
+    assert_eq!(set(&s.phone, json!("a/big-1.0")).await, 403);
+    assert_eq!(set(TOKEN, json!("not a model")).await, 400);
+    assert_eq!(set(TOKEN, json!(" a/big-1.0 ")).await, 200);
+    let asset = s.upload().await;
+    let (code, _) = s.import(TOKEN, json!({"asset": asset, "level": 1})).await;
+    assert_eq!(code, 200);
+    let mock = s.mock.as_ref().unwrap();
+    let models = || -> Vec<Option<String>> {
+        let reqs = mock.requests.lock().unwrap();
+        reqs.iter().map(|r| r.model.clone()).collect()
+    };
+    assert_eq!(models(), vec![Some("a/big-1.0".to_owned()); 5]);
+    // Back to the usual one.
+    assert_eq!(set(TOKEN, Value::Null).await, 200);
+    let (_, v) = s
+        .post("/api/plan/ask", TOKEN, json!({"text": "x", "level": 1}))
+        .await;
+    assert!(v["error"].is_string(), "the script is over: {v}");
+    assert_eq!(models().last(), Some(&None));
 }
 
 #[tokio::test]

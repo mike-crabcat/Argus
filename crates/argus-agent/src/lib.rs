@@ -131,6 +131,8 @@ pub struct ChatRequest {
     /// Wait this long for the answer, not the provider's usual time.
     #[serde(skip)]
     pub timeout: Option<std::time::Duration>,
+    /// Another of the provider's models, if not its usual one.
+    pub model: Option<String>,
     /// Think longer, where the service has a setting for it.
     #[serde(skip)]
     pub think_hard: bool,
