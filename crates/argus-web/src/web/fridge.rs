@@ -109,6 +109,8 @@ pub struct Fridge {
     can_teach: bool,
     /// The person tapped: asking "face or voice?".
     teach: Option<(String, String, Color32)>,
+    /// How old the doorbell picture is, while its video is starting.
+    pub visitor_age: Option<String>,
 }
 
 /// Local wall-clock parts now: (hour, minute, weekday, day, month).
@@ -1539,6 +1541,18 @@ impl Fridge {
                     TEXT_2,
                 );
             }
+        }
+        if let Some(age) = &self.visitor_age {
+            let g = p.layout_no_wrap(age.clone(), theme::regular(17.0 * k), TEXT);
+            let pad = vec2(12.0, 6.0) * k;
+            let size = g.size() + pad * 2.0;
+            let at = pos2(r.left() + 12.0 * k, r.top() + 12.0 * k);
+            p.rect_filled(
+                Rect::from_min_size(at, size),
+                CornerRadius::same(theme::PILL_RADIUS),
+                BG.gamma_multiply(0.85),
+            );
+            p.galley(at + pad, g, TEXT);
         }
         self.greeter_card(ui, &p, r, k);
         // Close, top right.

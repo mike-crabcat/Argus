@@ -1,6 +1,8 @@
 //! HTTP API, live frame stream and the browser app.
 //!
 //! * `GET /api/cameras`: cameras, their streams, codec strings and sizes.
+//! * `GET /api/cameras/{camera}/still`: a small, recent JPEG of a
+//!   camera, with its age in `x-argus-age-ms`.
 //! * `GET /api/live/{camera}/{stream}`: WebSocket carrying the
 //!   [`argus_proto`] messages: a config text message, then binary frames
 //!   starting with a keyframe. The client may send pings to sync clocks.
@@ -204,6 +206,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/events/search", get(crate::search::search))
         .route("/api/detect/compare", get(crate::detect::http::compare))
         .route("/api/detect/tracks", get(crate::detect::http::tracks))
+        .route(
+            "/api/cameras/{camera}/still",
+            get(crate::camstill::http::still),
+        )
         .route(
             "/api/cameras/{camera}/snapshot",
             get(crate::detect::http::snapshot),
@@ -534,9 +540,59 @@ async fn healthz() -> String {
     format!("ok {VERSION}\n")
 }
 
+/// The ETag of a file's contents. Hashed once, and again when the file
+/// changes, so an update that leaves a file alone costs browsers nothing.
+fn etag(path: &std::path::Path, modified: std::time::SystemTime, body: &[u8]) -> String {
+    use sha2::Digest;
+    type Known = HashMap<PathBuf, (std::time::SystemTime, usize, String)>;
+    static KNOWN: std::sync::OnceLock<std::sync::Mutex<Known>> = std::sync::OnceLock::new();
+    let known = KNOWN.get_or_init(Default::default);
+    if let Some((m, n, tag)) = known.lock().unwrap().get(path)
+        && (*m, *n) == (modified, body.len())
+    {
+        return tag.clone();
+    }
+    let hash = sha2::Sha256::digest(body);
+    let hex: String = hash[..12].iter().map(|b| format!("{b:02x}")).collect();
+    let tag = format!("\"{hex}\"");
+    known
+        .lock()
+        .unwrap()
+        .insert(path.to_owned(), (modified, body.len(), tag.clone()));
+    tag
+}
+
+/// Whether an `If-None-Match` header names `tag` (proxies may weaken it).
+fn names_etag(header: &str, tag: &str) -> bool {
+    header
+        .split(',')
+        .map(|t| t.trim().trim_start_matches("W/"))
+        .any(|t| t == tag || t == "*")
+}
+
+/// Whether an `Accept-Encoding` header allows gzip.
+fn accepts_gzip(header: &str) -> bool {
+    header.split(',').any(|e| {
+        let mut parts = e.split(';').map(str::trim);
+        parts.next().is_some_and(|n| n.eq_ignore_ascii_case("gzip"))
+            && !parts.any(|p| {
+                p.strip_prefix("q=")
+                    .and_then(|q| q.parse::<f32>().ok())
+                    .is_some_and(|q| q == 0.0)
+            })
+    })
+}
+
 /// Serves the browser app's files. Only plain relative paths inside
-/// `web_root` are served.
-async fn static_file(State(st): State<AppState>, uri: axum::http::Uri) -> Response {
+/// `web_root` are served. `scripts/build-web.sh` leaves a gzipped copy
+/// next to the big ones, sent to browsers that take it (all of them).
+/// Browsers keep the files but ask each time (`no-cache`): unchanged ones
+/// get an empty 304, so opening the app again downloads nothing.
+async fn static_file(
+    State(st): State<AppState>,
+    uri: axum::http::Uri,
+    headers: axum::http::HeaderMap,
+) -> Response {
     let Some(root) = &st.web_root else {
         return StatusCode::NOT_FOUND.into_response();
     };
@@ -560,17 +616,45 @@ async fn static_file(State(st): State<AppState>, uri: axum::http::Uri) -> Respon
         Some("webmanifest") => "application/manifest+json",
         _ => "application/octet-stream",
     };
-    match tokio::fs::read(root.join(rel)).await {
-        Ok(body) => (
-            [
-                (header::CONTENT_TYPE, content_type),
-                (header::CACHE_CONTROL, "no-cache"),
-            ],
-            body,
-        )
-            .into_response(),
-        Err(_) => StatusCode::NOT_FOUND.into_response(),
+    let header_str = |h| headers.get(h).and_then(|v| v.to_str().ok()).unwrap_or("");
+    let plain = root.join(rel);
+    let mut found = None;
+    if accepts_gzip(header_str(header::ACCEPT_ENCODING)) {
+        let gz = root.join(format!("{rel}.gz"));
+        found = read_with_time(&gz).await.map(|(b, m)| (gz, b, m, true));
     }
+    if found.is_none() {
+        found = read_with_time(&plain)
+            .await
+            .map(|(b, m)| (plain, b, m, false));
+    }
+    let Some((path, body, modified, gzipped)) = found else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let tag = etag(&path, modified, &body);
+    let common = [
+        (header::CACHE_CONTROL, "no-cache".to_owned()),
+        (header::VARY, "accept-encoding".to_owned()),
+        (header::ETAG, tag.clone()),
+    ];
+    if names_etag(header_str(header::IF_NONE_MATCH), &tag) {
+        return (StatusCode::NOT_MODIFIED, common).into_response();
+    }
+    let mut r = (common, [(header::CONTENT_TYPE, content_type)], body).into_response();
+    if gzipped {
+        r.headers_mut().insert(
+            header::CONTENT_ENCODING,
+            header::HeaderValue::from_static("gzip"),
+        );
+    }
+    r
+}
+
+/// A file's contents and modification time, if it can be read.
+async fn read_with_time(path: &std::path::Path) -> Option<(Vec<u8>, std::time::SystemTime)> {
+    let body = tokio::fs::read(path).await.ok()?;
+    let modified = tokio::fs::metadata(path).await.ok()?.modified().ok()?;
+    Some((body, modified))
 }
 
 /// Serves until the listener fails or the task is aborted.
@@ -1105,6 +1189,17 @@ mod tests {
         assert!(constant_time_eq(b"abc", b"abc"));
         assert!(!constant_time_eq(b"abc", b"abd"));
         assert!(!constant_time_eq(b"abc", b"abcd"));
+    }
+
+    #[test]
+    fn reads_caching_headers() {
+        assert!(accepts_gzip("gzip, deflate, br, zstd"));
+        assert!(accepts_gzip("br;q=1.0, GZIP;q=0.5"));
+        assert!(!accepts_gzip("br, gzip;q=0"));
+        assert!(!accepts_gzip(""));
+        assert!(names_etag("\"a\", W/\"b\"", "\"b\""));
+        assert!(!names_etag("\"a\"", "\"b\""));
+        assert!(!names_etag("", "\"b\""));
     }
 
     #[test]

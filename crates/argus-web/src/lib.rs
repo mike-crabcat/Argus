@@ -93,6 +93,74 @@ pub fn ago(now_ms: f64, then_ms: f64) -> String {
     }
 }
 
+/// The label on a picture that isn't live: "Still · 4 s ago".
+pub fn still_label(age_ms: f64) -> String {
+    let s = (age_ms / 1000.0).max(1.0);
+    if s < 90.0 {
+        format!("Still · {} s ago", s.round())
+    } else {
+        format!("Still · {}", ago(age_ms, 0.0))
+    }
+}
+
+/// More frames than this waiting in the decoder means it is behind.
+const DECODE_BEHIND: u32 = 3;
+/// How long the decoder may stay behind before frames are skipped, ms.
+const DECODE_GRACE_MS: f64 = 2_000.0;
+/// More frames waiting than this are skipped at once: more than the
+/// server's opening burst (its viewer queue is 90 frames).
+const DECODE_QUEUE_MAX: u32 = 120;
+
+/// Decides which frames of a live stream go to the decoder.
+///
+/// Skipping frames freezes the picture until the next keyframe, up to 2 s,
+/// so it is for decoders that can't keep up, not for a moment's queue:
+/// a viewer joins with a burst (every frame since the last keyframe), and
+/// slow links deliver frames in clumps. A decoder that is fast enough
+/// works through those in much less than the grace time.
+#[derive(Debug)]
+pub struct DecodeGate {
+    waiting_key: bool,
+    /// When the decoder fell behind, if it is.
+    behind_since: Option<f64>,
+}
+
+impl Default for DecodeGate {
+    fn default() -> Self {
+        Self {
+            waiting_key: true,
+            behind_since: None,
+        }
+    }
+}
+
+impl DecodeGate {
+    /// Frames were lost, or the decoder was set up again.
+    pub fn wait_for_keyframe(&mut self) {
+        self.waiting_key = true;
+        self.behind_since = None;
+    }
+
+    /// Whether to decode the next frame, with `queued` frames waiting in
+    /// the decoder at `now_ms`.
+    pub fn admit(&mut self, keyframe: bool, queued: u32, now_ms: f64) -> bool {
+        if self.waiting_key && !keyframe {
+            return false;
+        }
+        self.waiting_key = false;
+        if queued <= DECODE_BEHIND {
+            self.behind_since = None;
+            return true;
+        }
+        let since = *self.behind_since.get_or_insert(now_ms);
+        if !keyframe && (now_ms - since > DECODE_GRACE_MS || queued > DECODE_QUEUE_MAX) {
+            self.wait_for_keyframe();
+            return false;
+        }
+        true
+    }
+}
+
 /// A device as `/api/devices` lists it.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Deserialize)]
 pub struct Device {
@@ -267,6 +335,51 @@ impl Camera {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stills_say_how_old_they_are() {
+        assert_eq!(still_label(0.0), "Still · 1 s ago");
+        assert_eq!(still_label(42_400.0), "Still · 42 s ago");
+        assert_eq!(still_label(5.0 * 60_000.0), "Still · 5 min ago");
+        assert_eq!(still_label(2.0 * 3_600_000.0), "Still · 2 h ago");
+    }
+
+    #[test]
+    fn bursts_and_clumps_are_decoded_whole() {
+        let mut g = DecodeGate::default();
+        assert!(!g.admit(false, 0, 0.0), "nothing before a keyframe");
+        // The opening burst, all at once.
+        for q in 0..60 {
+            assert!(g.admit(q == 0, q, 10.0));
+        }
+        // Live frames, and the next keyframe, while it is worked through.
+        assert!(g.admit(false, 30, 500.0));
+        assert!(g.admit(true, 20, 900.0));
+        assert!(g.admit(false, 10, 1_200.0));
+        assert!(g.admit(false, 2, 1_500.0)); // caught up
+        // Clumps from a slow link, for as long as they each drain.
+        for i in 0..20 {
+            let t = 2_000.0 + f64::from(i) * 700.0;
+            assert!(g.admit(false, 0, t));
+            assert!(g.admit(false, 20, t + 1.0));
+        }
+    }
+
+    #[test]
+    fn a_decoder_that_cannot_keep_up_skips_to_a_keyframe() {
+        let mut g = DecodeGate::default();
+        assert!(g.admit(true, 0, 0.0));
+        assert!(g.admit(false, 4, 100.0));
+        assert!(g.admit(true, 9, 1_000.0));
+        assert!(g.admit(false, 9, 2_000.0));
+        assert!(!g.admit(false, 9, 2_200.0));
+        assert!(!g.admit(false, 0, 2_300.0), "waits for the keyframe");
+        assert!(g.admit(true, 5, 3_000.0));
+        assert!(g.admit(false, 5, 3_050.0), "and starts afresh");
+        assert!(!g.admit(false, 121, 3_100.0), "far too many at once");
+        g.wait_for_keyframe();
+        assert!(!g.admit(false, 0, 3_200.0));
+    }
 
     #[test]
     fn strips_only_the_token_parameter() {

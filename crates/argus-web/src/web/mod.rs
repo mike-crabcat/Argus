@@ -16,6 +16,7 @@ mod replay;
 mod search;
 mod signin;
 mod spend;
+mod stills;
 mod theme;
 mod tile;
 mod voice;
@@ -248,6 +249,29 @@ pub(crate) async fn fetch_image(
     token: Option<&str>,
     max: u32,
 ) -> Result<([usize; 2], [u32; 2], Vec<u8>), String> {
+    decode_image(&fetch_ok(path, token).await?, max).await
+}
+
+/// A camera's still from the server: size, RGBA pixels, and how old it is
+/// in ms.
+pub(crate) async fn fetch_still(
+    path: &str,
+    token: Option<&str>,
+) -> Result<([usize; 2], Vec<u8>, f64), String> {
+    let resp = fetch_ok(path, token).await?;
+    let age_ms = resp
+        .headers()
+        .get("x-argus-age-ms")
+        .ok()
+        .flatten()
+        .and_then(|a| a.parse().ok())
+        .ok_or("a still without its age")?;
+    let (size, _, rgba) = decode_image(&resp, 1024).await?;
+    Ok((size, rgba, age_ms))
+}
+
+/// GETs `path` with the bearer token; anything but success is an error.
+async fn fetch_ok(path: &str, token: Option<&str>) -> Result<Response, String> {
     let window = web_sys::window().unwrap();
     let init = RequestInit::new();
     let headers = web_sys::Headers::new().map_err(|e| format!("{e:?}"))?;
@@ -265,6 +289,15 @@ pub(crate) async fn fetch_image(
     if !resp.ok() {
         return Err(format!("image: HTTP {}", resp.status()));
     }
+    Ok(resp)
+}
+
+/// Decodes an image response in the browser (see [`fetch_image`]).
+async fn decode_image(
+    resp: &Response,
+    max: u32,
+) -> Result<([usize; 2], [u32; 2], Vec<u8>), String> {
+    let window = web_sys::window().unwrap();
     let blob: web_sys::Blob = JsFuture::from(resp.blob().map_err(|e| format!("{e:?}"))?)
         .await
         .map_err(|e| format!("{e:?}"))?

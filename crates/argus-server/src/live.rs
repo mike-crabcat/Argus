@@ -34,12 +34,18 @@ struct State {
     video: Option<VideoConfig>,
     audio: Option<AudioConfig>,
     gop: Vec<Frame>,
+    /// The newest keyframe and its config, for a still. Unlike `gop` it
+    /// outlives a lost connection, so there's a picture (with its real
+    /// age) while the camera is away.
+    last_key: Option<(VideoConfig, Frame)>,
 }
 
 pub struct LiveStream {
     pub camera: String,
     pub stream: String,
     state: Mutex<State>,
+    /// The last still made from `last_key` (see `crate::camstill`).
+    pub(crate) still: tokio::sync::Mutex<Option<crate::camstill::CamStill>>,
 }
 
 impl LiveStream {
@@ -52,7 +58,9 @@ impl LiveStream {
                 video: None,
                 audio: None,
                 gop: Vec::new(),
+                last_key: None,
             }),
+            still: tokio::sync::Mutex::new(None),
         }
     }
 
@@ -74,6 +82,7 @@ impl LiveStream {
             StreamEvent::Frame(f) => {
                 if f.keyframe {
                     st.gop.clear();
+                    st.last_key = st.video.clone().map(|c| (c, f.clone()));
                 }
                 if !st.gop.is_empty() || f.keyframe {
                     if st.gop.len() >= MAX_CACHED_FRAMES {
@@ -113,6 +122,11 @@ impl LiveStream {
             gop: st.gop.clone(),
             rx: Self::receiver(&st),
         }
+    }
+
+    /// The newest keyframe, however old, with the config to decode it.
+    pub fn last_keyframe(&self) -> Option<(VideoConfig, Frame)> {
+        self.state.lock().unwrap().last_key.clone()
     }
 
     pub fn video_config(&self) -> Option<VideoConfig> {
@@ -194,7 +208,19 @@ mod tests {
         assert_eq!(f.pts_90k / 9000, 3);
         s.publish(StreamEvent::Frame(frame(4, true)));
         assert_eq!(s.snapshot().gop.len(), 1);
+        assert!(s.last_keyframe().is_none(), "no config yet");
         s.publish(StreamEvent::Discontinuity);
         assert!(s.snapshot().gop.is_empty());
+    }
+
+    #[test]
+    fn the_last_keyframe_outlives_the_connection() {
+        let s = LiveStream::new("c", "s", 64);
+        let cfg = VideoConfig::from_avcc(&[1, 0x4d, 0, 0x1f, 0xff, 0xe0, 0], 640, 360).unwrap();
+        s.publish(StreamEvent::Config(cfg));
+        s.publish(StreamEvent::Frame(frame(1, true)));
+        s.publish(StreamEvent::Frame(frame(2, false)));
+        s.publish(StreamEvent::Discontinuity);
+        assert_eq!(s.last_keyframe().unwrap().1.pts_90k, 9000);
     }
 }

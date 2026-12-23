@@ -25,6 +25,7 @@ use super::replay::Replay;
 use super::search::{Search, SearchAction};
 use super::signin::CodeSignIn;
 use super::spend::Spend;
+use super::stills::Stills;
 use super::theme::{self, ACCENT, ALERT, BG, LINE, SURFACE, TEXT, TEXT_2, TEXT_3};
 use super::tile::{Status, Tile};
 use super::zigbee::Zigbee;
@@ -32,10 +33,14 @@ use super::{
     UNAUTHORIZED, get_text, now_ms, now_us, page_token, store_token, stored_token,
     strip_token_from_url,
 };
-use crate::{Camera, CameraList, layout};
+use crate::{Camera, CameraList, layout, still_label};
 
 const GAP: f32 = 8.0;
 const RECONNECT_MS: f64 = 2000.0;
+/// A placeholder older than this is worth a newer still, ms.
+const STILL_OLD_MS: f64 = 5_000.0;
+/// Video that hasn't moved for this long is labelled with its age, ms.
+const STALE_MS: f64 = 5_000.0;
 /// The fridge goes back to the Today screen after this long untouched, ms.
 const FRIDGE_IDLE_MS: f64 = 3.0 * 60_000.0;
 /// How much history the replay timeline shows.
@@ -79,6 +84,8 @@ struct TileInfo {
     camera: String,
     texture: Option<(egui::TextureId, (u32, u32))>,
     message: Option<String>,
+    /// How old the picture is, when it isn't live.
+    age: Option<String>,
     dot: Option<Color32>,
     stats: Option<String>,
 }
@@ -89,6 +96,8 @@ pub struct App {
     token_input: String,
     cameras: Rc<RefCell<Cameras>>,
     tiles: Vec<Tile>,
+    /// What tiles show until their video plays.
+    stills: Stills,
     replay: Option<Replay>,
     spans: Rc<RefCell<Spans>>,
     /// Where each tile was drawn last frame, in CSS pixels (for stats).
@@ -203,6 +212,7 @@ impl App {
             token_input: String::new(),
             cameras,
             tiles: Vec::new(),
+            stills: Stills::default(),
             replay: None,
             spans: Rc::new(RefCell::new(Spans::default())),
             tile_rects: Vec::new(),
@@ -263,13 +273,14 @@ impl App {
 
     /// Opens live tiles once the camera list is in, and reopens failed ones.
     fn connect(&mut self, ctx: &egui::Context, rs: &RenderState) {
+        self.fetch_stills(ctx, rs);
         if self.replay.is_some() || self.map.is_some() {
             return;
         }
         // Home, Plans and Activity show no camera grid: no streams meanwhile.
         if self.today || self.page != Page::None {
             for t in self.tiles.iter_mut() {
-                t.release(rs);
+                self.stills.keep(rs, t);
             }
             self.tiles.clear();
             return;
@@ -296,8 +307,38 @@ impl App {
             let t = &mut self.tiles[i];
             let stale = t.stream != want || (t.failed() && now - t.opened_ms > RECONNECT_MS);
             if stale {
-                t.release(rs);
+                self.stills.keep(rs, t);
                 *t = Tile::open(ctx, &cam.name, want, self.token.as_deref());
+            }
+        }
+    }
+
+    /// Keeps a recent picture of every camera to hand: one each as soon as
+    /// we know the cameras, and a newer one for each that is waiting for
+    /// its video.
+    fn fetch_stills(&mut self, ctx: &egui::Context, rs: &RenderState) {
+        self.stills.update(ctx, rs);
+        let names = self.camera_names();
+        for name in &names {
+            if !self.stills.asked(name) {
+                self.stills.ask(ctx, name, self.token.as_deref());
+            }
+        }
+        if self.replay.is_some() {
+            return;
+        }
+        let waiting = self
+            .tiles
+            .iter()
+            .chain(&self.visitor_tile)
+            .filter(|t| !t.has_picture());
+        for t in waiting {
+            let old = self
+                .stills
+                .get(&t.camera)
+                .is_none_or(|p| now_ms() - p.at_ms > STILL_OLD_MS);
+            if old {
+                self.stills.ask(ctx, &t.camera, self.token.as_deref());
             }
         }
     }
@@ -326,6 +367,7 @@ impl App {
             t.release(rs);
         }
         self.tiles.clear();
+        self.stills.forget(rs);
         self.focus = None;
         self.phones.forget();
         self.zigbee.forget();
@@ -986,6 +1028,7 @@ impl App {
                     "age_ms": v.age_ms,
                     "dropped": v.dropped,
                     "rect": rect_of(i),
+                    "still_age_ms": self.stills.get(&t.camera).map(|h| now_ms() - h.at_ms),
                 })
             })
             .collect();
@@ -1077,6 +1120,7 @@ impl App {
                 camera: v.camera,
                 texture: v.texture,
                 message,
+                age: None,
                 dot: None,
                 stats,
             };
@@ -1084,11 +1128,19 @@ impl App {
         let focused = self.focus == Some(i);
         let t = &mut self.tiles[i];
         let v = t.view();
-        let message = match (&v.texture, &v.status) {
-            (Some(_), _) => None,
-            (None, Status::Error(e)) => Some(e.clone()),
-            (None, _) => Some("Connecting…".into()),
+        // Until video plays, the last picture we have, with its age.
+        let held = self.stills.get(&t.camera).filter(|_| v.texture.is_none());
+        let message = match (v.texture.is_some() || held.is_some(), &v.status) {
+            (true, _) => None,
+            (false, Status::Error(e)) => Some(e.clone()),
+            (false, _) => Some("Connecting…".into()),
         };
+        let now = now_ms();
+        let age = match held {
+            Some(h) => Some(now - h.at_ms),
+            None => Some(now - v.last_frame_ms).filter(|a| v.texture.is_some() && *a > STALE_MS),
+        }
+        .map(still_label);
         let stats = show_stats.then(|| {
             let lat = v.latency_ms.map_or("–".into(), |l| format!("{l:.0} ms"));
             let s = format!("{:.0} fps · {lat}", v.fps);
@@ -1099,8 +1151,9 @@ impl App {
         });
         TileInfo {
             camera: t.camera.clone(),
-            texture: v.texture,
+            texture: v.texture.or(held.map(|h| h.texture)),
             message,
+            age,
             dot: Some(if v.live { ALERT } else { TEXT_3 }),
             stats,
         }
@@ -1127,6 +1180,18 @@ impl App {
                 theme::regular(12.5),
                 TEXT_3,
             );
+        }
+        if let Some(age) = info.age {
+            let g = p.layout_no_wrap(age, theme::regular(12.5), TEXT);
+            let size = g.size() + vec2(16.0, 8.0);
+            let r =
+                Rect::from_min_size(pos2(rect.left() + 8.0, rect.bottom() - 8.0 - size.y), size);
+            p.rect_filled(
+                r,
+                CornerRadius::same(theme::PILL_RADIUS),
+                BG.gamma_multiply(0.85),
+            );
+            p.galley(r.min + vec2(8.0, 4.0), g, TEXT);
         }
         if hovered && self.replay.is_none() {
             p.rect_stroke(rect, radius, Stroke::new(1.5, ACCENT), StrokeKind::Inside);
@@ -1578,7 +1643,7 @@ impl eframe::App for App {
             _ => false,
         };
         if stale && let Some(mut t) = self.visitor_tile.take() {
-            t.release(&rs);
+            self.stills.keep(&rs, &mut t);
         }
         if let (Some(c), None) = (&visitor, &self.visitor_tile) {
             self.visitor_tile = Some(Tile::open(ctx, c, "sub", self.token.as_deref()));
@@ -1724,7 +1789,16 @@ impl eframe::App for App {
                 if self.today {
                     let full = ui.max_rect().expand(GAP);
                     let admin = self.phones.is_admin();
-                    let video = self.visitor_tile.as_mut().and_then(|t| t.view().texture);
+                    let mut video = self.visitor_tile.as_mut().and_then(|t| t.view().texture);
+                    let mut age = None;
+                    if video.is_none()
+                        && let Some(t) = &self.visitor_tile
+                        && let Some(h) = self.stills.get(&t.camera)
+                    {
+                        video = Some(h.texture);
+                        age = Some(still_label(now_ms() - h.at_ms));
+                    }
+                    self.fridge.visitor_age = age;
                     let fridge = self.fridge_device;
                     let action = self
                         .fridge

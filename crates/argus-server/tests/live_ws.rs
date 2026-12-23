@@ -334,3 +334,84 @@ async fn reqwest_get(url: &str, token: Option<&str>) -> (u16, String) {
         .to_owned();
     (status, body)
 }
+
+/// A GET with the token and one more header: status, headers, body.
+async fn get(addr: &str, path: &str, extra: (&str, &str)) -> reqwest::Response {
+    reqwest::Client::new()
+        .get(format!("http://{addr}{path}"))
+        .bearer_auth(TOKEN)
+        .header(extra.0, extra.1)
+        .send()
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn app_files_are_gzipped_and_revalidated() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("app.wasm"), b"plain").unwrap();
+    std::fs::write(dir.path().join("app.wasm.gz"), b"squashed").unwrap();
+    std::fs::write(dir.path().join("small.js"), b"js").unwrap();
+    let (addr, _s) = server_with(Some(dir.path().to_owned())).await;
+
+    let r = get(&addr, "/app.wasm", ("accept-encoding", "gzip, br")).await;
+    assert_eq!(r.headers()["content-encoding"], "gzip");
+    assert_eq!(r.headers()["content-type"], "application/wasm");
+    assert_eq!(r.headers()["cache-control"], "no-cache");
+    assert_eq!(r.headers()["vary"], "accept-encoding");
+    let tag = r.headers()["etag"].to_str().unwrap().to_owned();
+    assert_eq!(&r.bytes().await.unwrap()[..], b"squashed");
+
+    // The browser asks again with the tag: nothing is sent.
+    let c = reqwest::Client::new();
+    let again = |tag: String| {
+        c.get(format!("http://{addr}/app.wasm"))
+            .header("accept-encoding", "gzip")
+            .header("if-none-match", tag)
+            .send()
+    };
+    let r = again(tag.clone()).await.unwrap();
+    assert_eq!(r.status(), 304);
+    assert_eq!(r.headers()["etag"], tag.as_str());
+    assert!(r.bytes().await.unwrap().is_empty());
+
+    // An update changes the tag.
+    std::fs::write(dir.path().join("app.wasm.gz"), b"squashed again").unwrap();
+    let r = again(tag.clone()).await.unwrap();
+    assert_eq!(r.status(), 200);
+    assert_ne!(r.headers()["etag"], tag.as_str());
+
+    // No gzip accepted, or no gzipped copy: the file as it is.
+    let r = get(&addr, "/app.wasm", ("accept-encoding", "identity")).await;
+    assert!(!r.headers().contains_key("content-encoding"));
+    assert_eq!(&r.bytes().await.unwrap()[..], b"plain");
+    let r = get(&addr, "/small.js", ("accept-encoding", "gzip")).await;
+    assert!(!r.headers().contains_key("content-encoding"));
+    assert_eq!(&r.bytes().await.unwrap()[..], b"js");
+}
+
+#[tokio::test]
+async fn stills_come_from_the_newest_keyframe() {
+    let (addr, s) = server().await;
+    let path = "/api/cameras/door/still";
+    let any = ("accept", "*/*");
+    assert_eq!(get(&addr, path, any).await.status(), 404, "no picture yet");
+    assert_eq!(get(&addr, "/api/cameras/x/still", any).await.status(), 404);
+
+    let (cfg, mut frames) = argus_detect::testing::encode(1, 1);
+    frames[0].wall_us = argus_server::recorder::now_us() - 7_000_000;
+    s.publish(StreamEvent::Config(cfg));
+    s.publish(StreamEvent::Frame(frames.remove(0)));
+    let r = get(&addr, path, any).await;
+    assert_eq!(r.headers()["content-type"], "image/jpeg");
+    let age: i64 = r.headers()["x-argus-age-ms"]
+        .to_str()
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert!((7_000..12_000).contains(&age), "{age}");
+    assert!(r.bytes().await.unwrap().starts_with(&[0xFF, 0xD8]));
+
+    let r = reqwest::get(format!("http://{addr}{path}")).await.unwrap();
+    assert_eq!(r.status(), 401);
+}

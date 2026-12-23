@@ -85,6 +85,10 @@ token, also accepted as `?token=` because browsers can't set headers on
 WebSockets):
 
 * `GET /api/cameras`: cameras, streams, codec strings, sizes, audio codec.
+* `GET /api/cameras/{camera}/still`: a small JPEG (640 px) of the camera's
+  newest keyframe, with its age in `x-argus-age-ms`. Decoded when asked
+  for, from video already received, so it doesn't depend on the camera's
+  snapshot API and still works (with a growing age) while it is offline.
 * `GET /api/live/{camera}/{stream}`: WebSocket. A text message
   `{"type":"config", codec, width, height, description}` (`description` is
   the base64 `avcC`/`hvcC` record for WebCodecs), then binary frames: kind
@@ -113,11 +117,19 @@ config message (codec string + `avcC`, `optimizeForLatency`, hardware
 acceleration "no-preference" so the browser uses its GPU decoder when it has
 one), and uploads each decoded `VideoFrame` with
 `copy_external_image_to_texture`; egui draws the texture. Only the newest
-frame is kept: older decoded frames are closed unshown, and if the decoder
-queue grows past 3 frames the tile skips to the next keyframe. A frame is
+frame is kept: older decoded frames are closed unshown, and if the
+decoder has been more than 3 frames behind for 2 s the tile skips to the next
+keyframe (skipping sooner would freeze the picture on every opening burst,
+and on every clump of frames from a slow link). A frame is
 closed after the queue submit that copies it. Double-click a tile for its
 main stream full window (Escape or double-click to return). The page passes
 `?token=` from its own URL to the API.
+
+**Until video plays**, a tile shows the newest picture the app has of that
+camera, always labelled "Still · 4 s ago": the last frame of the tile that
+was there before (coming back to Cameras, or the sub stream while the main
+one opens), or the server's still. The garage door panel doesn't do this:
+closing the door should be judged on live video only.
 
 The latency figure on each tile is **server receipt → on screen**: the
 client estimates the server clock offset from ping/pong round trips
@@ -127,8 +139,10 @@ measured without filming a clock.
 
 Build it with `scripts/build-web.sh` (wasm-bindgen CLI at the version in
 `Cargo.lock`), then set `[http] web_root = "web/dist"`. The wasm bundle is
-about 10 MB (2.5 MB gzipped), mostly wgpu's WebGL shader translation and the
-three Geist fonts.
+about 13 MB (3.4 MB gzipped), mostly wgpu's WebGL shader translation and the
+three Geist fonts. The build leaves `.gz` copies that the server sends to
+browsers, and files carry an `ETag`, so opening the app again downloads
+nothing unless it was updated.
 
 **WebTransport** (lower latency, no head-of-line blocking) is planned as a
 second transport with the same messages. Safari has it since 26.4; for
