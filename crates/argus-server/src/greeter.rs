@@ -838,7 +838,7 @@ impl Greeter {
                 if call.current_item.as_deref() != Some(item.as_str()) {
                     let st = speaker.state();
                     call.current_item = Some(item);
-                    call.item_start = st.sent + st.queued as u64;
+                    call.item_start = st.audio_sent + st.queued as u64;
                     call.item_audio = 0;
                 }
                 call.item_audio += pcm.len() as u64;
@@ -1277,7 +1277,10 @@ impl CallState {
     /// OpenAI refuses a truncate past the end of its audio.
     fn played_ms(&self, st: &dooraudio::SpeakerState) -> u64 {
         let lead = (st.sent_until_us - now_us()).max(0) as u64 * RATE as u64 / 1_000_000;
-        let heard = st.sent.saturating_sub(lead).saturating_sub(self.item_start);
+        let heard = st
+            .audio_sent
+            .saturating_sub(lead)
+            .saturating_sub(self.item_start);
         let sent_ms = (self.item_audio * 1000 / MODEL_RATE as u64).saturating_sub(20);
         (heard * 1000 / RATE as u64).min(sent_ms)
     }
@@ -1739,6 +1742,7 @@ mod tests {
         let st = dooraudio::SpeakerState {
             queued: 0,
             sent: 48_000,
+            audio_sent: 48_000,
             sent_until_us: now_us(), // nothing buffered
             error: None,
         };
