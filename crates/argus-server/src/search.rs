@@ -4,6 +4,12 @@
 //! ("anyone at the back gate last night?") into search words, a time
 //! window and cameras; without a model (or if that fails) the words are
 //! searched as typed.
+//!
+//! With `group=SECONDS`, events of one camera with at most that long
+//! between them come back as one result, a visit (see [`visits`]): the
+//! event that tells it best, `start_ms`/`end_ms` of the whole visit, its
+//! `labels`, and every event of it, oldest first, in `events`. `limit`
+//! then counts visits.
 
 use std::collections::HashMap;
 
@@ -119,6 +125,73 @@ pub fn event_json(e: &EventRow, stills: &StillStore) -> Value {
     })
 }
 
+/// Events read to make visits from: days of a busy camera.
+const GROUP_SCAN: usize = 2000;
+/// The longest gap that can join events, seconds.
+const MAX_GAP_S: i64 = 3600;
+
+/// Joins each camera's events with at most `gap_ms` between one's end and
+/// the next's start. Each visit's events are oldest first; visits keep the
+/// order in which `rows` first mentions them.
+pub fn visits(rows: Vec<EventRow>, gap_ms: i64) -> Vec<Vec<EventRow>> {
+    let mut ranked: Vec<(usize, EventRow)> = rows.into_iter().enumerate().collect();
+    ranked.sort_by(|(_, a), (_, b)| {
+        (&a.camera, a.start_ms, a.id).cmp(&(&b.camera, b.start_ms, b.id))
+    });
+    // (best rank, latest end, events)
+    let mut out: Vec<(usize, i64, Vec<EventRow>)> = Vec::new();
+    for (rank, e) in ranked {
+        match out.last_mut() {
+            Some((best, end, v)) if v[0].camera == e.camera && e.start_ms - *end <= gap_ms => {
+                *best = rank.min(*best);
+                *end = e.end_ms.max(*end);
+                v.push(e);
+            }
+            _ => out.push((rank, e.end_ms, vec![e])),
+        }
+    }
+    out.sort_by_key(|(rank, ..)| *rank);
+    out.into_iter().map(|(.., v)| v).collect()
+}
+
+/// A visit for the API: its most telling event (a notable one, else the
+/// newest with a summary, else the first with a still), with the visit's
+/// times, labels and events.
+fn visit_json(visit: &[EventRow], stills: &StillStore) -> Value {
+    let events: Vec<Value> = visit.iter().map(|e| event_json(e, stills)).collect();
+    let has_still = |v: &Value| v["stills"].as_array().is_some_and(|s| !s.is_empty());
+    let best = events
+        .iter()
+        .find(|v| v["notable"] == true)
+        .or_else(|| events.iter().rev().find(|v| v["summary"].is_string()))
+        .or_else(|| events.iter().find(|v| has_still(v)))
+        .unwrap_or(&events[0]);
+    let mut out = best.clone();
+    if !has_still(best)
+        && let Some(v) = events.iter().find(|v| has_still(v))
+    {
+        out["stills"] = v["stills"].clone();
+    }
+    if out["who"].is_null()
+        && let Some(v) = events.iter().find(|v| !v["who"].is_null())
+    {
+        out["who"] = v["who"].clone();
+    }
+    let mut labels: Vec<&str> = Vec::new();
+    for e in visit {
+        if !labels.contains(&e.label.as_str()) {
+            labels.push(&e.label);
+        }
+    }
+    // Someone at the door comes first, whatever else was seen.
+    labels.sort_by_key(|l| *l != "ring");
+    out["labels"] = json!(labels);
+    out["start_ms"] = json!(visit[0].start_ms);
+    out["end_ms"] = json!(visit.iter().map(|e| e.end_ms).max());
+    out["events"] = json!(events);
+    out
+}
+
 pub async fn search(
     State(st): State<AppState>,
     Query(q): Query<HashMap<String, String>>,
@@ -134,6 +207,10 @@ pub async fn search(
     };
     let text = q.get("q").cloned().unwrap_or_default();
     let limit = int("limit").unwrap_or(50).clamp(1, 200) as usize;
+    let gap_ms = int("group")
+        .filter(|s| *s > 0)
+        .map(|s| s.min(MAX_GAP_S) * 1000);
+    let scan = if gap_ms.is_some() { GROUP_SCAN } else { limit };
     let mut query = SearchQuery {
         text: text.clone(),
         from_ms: int("from"),
@@ -147,13 +224,13 @@ pub async fn search(
                     .collect()
             })
             .unwrap_or_default(),
-        limit,
+        limit: scan,
     };
     let mut rewritten = false;
     if q.get("smart").is_some_and(|v| v == "1") && !text.trim().is_empty() {
         let now = crate::recorder::now_us() / 1000;
         if let Some(mut r) = rewrite(&st, &text, &all_cameras, now).await {
-            r.limit = limit;
+            r.limit = scan;
             // The user's own filters win.
             r.from_ms = query.from_ms.or(r.from_ms);
             r.to_ms = query.to_ms.or(r.to_ms);
@@ -176,9 +253,69 @@ pub async fn search(
                 "text": query.text, "from_ms": query.from_ms, "to_ms": query.to_ms,
                 "cameras": query.cameras, "rewritten": rewritten,
             },
-            "results": rows.iter().map(|e| event_json(e, &stills)).collect::<Vec<_>>(),
+            "results": match gap_ms {
+                Some(g) => visits(rows, g)
+                    .iter()
+                    .take(limit)
+                    .map(|v| visit_json(v, &stills))
+                    .collect::<Vec<_>>(),
+                None => rows.iter().map(|e| event_json(e, &stills)).collect(),
+            },
         }))
         .into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()).into_response(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ev(id: i64, camera: &str, start_s: i64, end_s: i64) -> EventRow {
+        EventRow {
+            id,
+            camera: camera.into(),
+            start_ms: start_s * 1000,
+            end_ms: end_s * 1000,
+            source: "reolink".into(),
+            label: "person".into(),
+            summary: None,
+        }
+    }
+
+    fn ids(rows: Vec<EventRow>, gap_s: i64) -> Vec<Vec<i64>> {
+        visits(rows, gap_s * 1000)
+            .iter()
+            .map(|v| v.iter().map(|e| e.id).collect())
+            .collect()
+    }
+
+    #[test]
+    fn visits_join_one_cameras_close_events() {
+        // Newest first, as the index lists them. 3 comes 60 s after 1 ends;
+        // 5 comes 61 s after 3; the driveway's 4 is in between.
+        let rows = || {
+            vec![
+                ev(5, "back", 141, 150),
+                ev(4, "driveway", 75, 76),
+                ev(3, "back", 70, 80),
+                ev(1, "back", 0, 10),
+            ]
+        };
+        assert_eq!(ids(rows(), 60), [vec![5], vec![4], vec![1, 3]]);
+        assert_eq!(ids(rows(), 61), [vec![1, 3, 5], vec![4]]);
+        assert_eq!(ids(rows(), 10), [vec![5], vec![4], vec![3], vec![1]]);
+        assert!(ids(vec![], 60).is_empty());
+    }
+
+    #[test]
+    fn a_long_event_holds_its_visit_open() {
+        // A short event inside a long one doesn't end the visit early.
+        let rows = vec![
+            ev(3, "back", 130, 140),
+            ev(2, "back", 10, 12),
+            ev(1, "back", 0, 100),
+        ];
+        assert_eq!(ids(rows, 60), [vec![1, 2, 3]]);
     }
 }
