@@ -1042,6 +1042,19 @@ fn str_arg(args: &Value, k: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// What the greeter saved of the call that answered event `id` (who
+/// the visitor said they were, what was said, the house's answer), from
+/// `{id}/greeter.json` in the `events` folder; None without one.
+pub fn saved_call(events: &Path, id: i64) -> Option<Value> {
+    let b = std::fs::read(events.join(id.to_string()).join("greeter.json")).ok()?;
+    let v: Value = serde_json::from_slice(&b).ok()?;
+    Some(json!({
+        "visitor": v["visitor"],
+        "lines": v["lines"],
+        "answer": v["answer"],
+    }))
+}
+
 /// The title and body of the announcement.
 pub fn announcement(v: &Visitor, face: Option<&FaceView>) -> (String, String) {
     let who = match (&v.name, &v.from) {
@@ -1710,6 +1723,24 @@ mod tests {
             .map(|t| t["name"].as_str().unwrap())
             .collect();
         assert_eq!(names, ["see_visitor", "tell_house", "end_call"]);
+    }
+
+    #[test]
+    fn reads_a_saved_call() {
+        let d = tempfile::tempdir().unwrap();
+        assert!(saved_call(d.path(), 7).is_none());
+        let dir = d.path().join("7");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("greeter.json"),
+            br#"{"visitor":{"name":"Mike","reason":"saying hello"},"face":null,
+                "lines":[{"who":"visitor","text":"Hi, I'm Mike.","at_ms":1}],"answer":null}"#,
+        )
+        .unwrap();
+        let v = saved_call(d.path(), 7).unwrap();
+        assert_eq!(v["visitor"]["name"], "Mike");
+        assert_eq!(v["lines"][0]["text"], "Hi, I'm Mike.");
+        assert!(v.get("face").is_none());
     }
 
     #[test]
