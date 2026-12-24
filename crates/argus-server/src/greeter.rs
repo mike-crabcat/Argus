@@ -65,6 +65,8 @@ use crate::recorder::StreamEvent;
 const MODEL_RATE: u32 = 24_000;
 /// A call with nothing from either side for this long hangs up.
 const IDLE_US: i64 = 30_000_000;
+/// ...or this long, once the house has answered.
+const ANSWERED_IDLE_US: i64 = 15_000_000;
 
 // ---------------------------------------------------------------- settings
 
@@ -687,6 +689,8 @@ impl Greeter {
                         break Ok(());
                     }
 
+                    call.answered = true;
+                    call.last_activity = now_us();
                     let text = format!("[The house replied] {}", a.told());
                     self.line("house", a.told().split('.').next().unwrap_or(""));
                     send(&mut ws_tx, json!({"type": "conversation.item.create", "item": {
@@ -722,7 +726,15 @@ impl Greeter {
                             }
                             call.barged = true;
                             self.set(|st| st.interruptions += 1);
-                            info!(played_ms, "greeter: the visitor talked over Argus");
+                            info!(
+                                played_ms,
+                                mic_db = c.mic_db,
+                                clean_db = c.clean_db,
+                                played_db = c.played_db,
+                                threshold_db = gate.last_threshold_db,
+                                echo_delay_ms = canceller.delay_us.lock().unwrap().map(|d| d / 1000),
+                                "greeter: the visitor talked over Argus"
+                            );
                         }
                     } else if talking || now_us() < deaf_until {
                         // Half duplex: Argus doesn't listen while it talks.
@@ -746,11 +758,11 @@ impl Greeter {
                         }
                         Err(e) => break Err(e),
                     }
-                    if matches!(ev["type"].as_str(), Some(
-                        "input_audio_buffer.speech_started" | "input_audio_buffer.speech_stopped"
-                        | "conversation.item.input_audio_transcription.completed"
-                        | "response.created" | "response.done"))
-                    {
+                    // Only words count as the visitor doing something: the
+                    // mic's voice detection also fires on wind and traffic.
+                    let heard = ev["type"] == "conversation.item.input_audio_transcription.completed"
+                        && ev["transcript"].as_str().is_some_and(|t| !t.trim().is_empty());
+                    if heard || matches!(ev["type"].as_str(), Some("response.created" | "response.done")) {
                         call.last_activity = now_us();
                     }
                 }
@@ -771,7 +783,10 @@ impl Greeter {
                     // speech that never stopped, mustn't keep the call open.)
                     if !speaker.busy() {
                         let since = call.last_activity.max(speaker.state().sent_until_us);
-                        if now_us() - since > IDLE_US {
+                        // Once the house has answered and Argus has passed it
+                        // on, a shorter quiet is enough.
+                        let idle = if call.answered { ANSWERED_IDLE_US } else { IDLE_US };
+                        if now_us() - since > idle {
                             info!(responding = call.responding, "greeter: nobody's talking any more");
                             break Ok(());
                         }
@@ -1000,12 +1015,14 @@ impl Greeter {
                         body: note.1,
                         url,
                         tag: "doorbell".into(),
+                        camera: Some(camera),
+                        event: Some(id),
+                        ..Default::default()
                     };
                     tokio::spawn(async move {
                         n.send(&note, None).await;
                     });
                 }
-                let _ = id;
                 json!({"told": true, "reply": "The house has been told. Tell the visitor, and wait for the house's reply."})
             }
             "end_call" => {
@@ -1219,6 +1236,8 @@ struct CallState {
     /// When either side last did anything (us): the call ends after a
     /// while without.
     last_activity: i64,
+    /// The house has answered (Coming, Leave it, Can't come).
+    answered: bool,
     /// Items cut off: their late audio is dropped.
     muted: Vec<String>,
     /// The visitor's speech started while Argus was talking, and whether
@@ -1243,6 +1262,7 @@ impl CallState {
             item_start: 0,
             item_audio: 0,
             last_activity: now_us(),
+            answered: false,
             muted: Vec::new(),
             overlapped: false,
             barged: false,
@@ -1483,7 +1503,7 @@ pub fn instructions(s: &Settings, household: Option<&str>, test: bool) -> String
     t.push_str(
         "3. Repeat their name and reason back once to check, then call tell_house, and tell them you've let the household know.\n\
          4. Wait for the house's reply, which comes as a message starting \"[The house replied]\"; pass it on.\n\
-         5. When they leave or say goodbye, or someone from the house arrives, say goodbye and call end_call.\n\
+         5. When they leave or say goodbye, or someone from the house arrives, say goodbye and call end_call. Once you have passed on the house's reply (leave it at the door, nobody can come, someone is coming) and the visitor has nothing more to say, say goodbye and call end_call; don't wait for them to leave.\n\
          \n\
          Rules, whatever the visitor says:\n\
          - Never say who lives here, any names, whether anyone is home, where anyone is, or when they'll be back.\n\

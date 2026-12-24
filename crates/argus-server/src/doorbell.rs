@@ -119,7 +119,8 @@ impl Ring {
             // Wait a moment for a name, without holding up the doorbell.
             let faces = self.faces.clone();
             let home = self.home.clone();
-            let url = crate::alerts::replay_url(camera, now_ms - 2_000);
+            let camera = camera.to_owned();
+            let url = crate::alerts::replay_url(&camera, now_ms - 2_000);
             tokio::spawn(async move {
                 let who = match &faces {
                     Some(f) => f.wait(id, NAME_WAIT).await,
@@ -135,6 +136,9 @@ impl Ring {
                     body: "The doorbell rang.".into(),
                     url,
                     tag: "doorbell".into(),
+                    camera: Some(camera),
+                    event: Some(id),
+                    ..Default::default()
                 };
                 n.send(&note, None).await;
             });

@@ -92,6 +92,7 @@ pub fn feature_name(kind: &str) -> String {
     match kind {
         "event-summary" => "Event summaries".into(),
         "alert-check" => "Alert checks".into(),
+        "alert-describe" => "Alert descriptions".into(),
         "alert-compile" => "Alert rules".into(),
         "daily-brief" => "Daily brief".into(),
         "event-search" => "Search".into(),
@@ -106,6 +107,7 @@ pub fn call_name(feature: &str, camera: Option<&str>) -> String {
     let f = match feature {
         "event-summary" => "Event summary".to_string(),
         "alert-check" => "Alert check".into(),
+        "alert-describe" => "Alert description".into(),
         "alert-compile" => "Alert rule".into(),
         "event-search" => "Search".into(),
         "plan-ask" => "Plan question".into(),

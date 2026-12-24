@@ -274,6 +274,8 @@ pub fn router(state: AppState) -> Router {
             axum::routing::post(crate::alerts_api::test_rule),
         )
         .route("/api/alerts/log", get(crate::alerts_api::alert_log))
+        .route("/api/notes", get(crate::alerts_api::list_notes))
+        .route("/api/notes/{id}", get(crate::alerts_api::get_note))
         .route("/api/brief", get(crate::alerts_api::get_brief))
         .route(
             "/api/brief/run",

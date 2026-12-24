@@ -192,6 +192,71 @@ async fn rules_fire_once_per_cooldown_and_ask_the_model_when_needed() {
     assert_eq!(w.pushes.lock().unwrap().len(), 3, "each alert pushed");
 }
 
+/// A rule with no question of its own says what the picture shows, and the
+/// whole of it can be opened later.
+#[tokio::test]
+async fn an_alert_says_what_was_seen_and_opens_in_full() {
+    let a = api(json!([
+        {"tool_calls": [{"name": "describe", "arguments": {"text": "A courier leaves a parcel by the door."}}]}
+    ]))
+    .await;
+    let mut any = rule("people", Filter::default(), 0);
+    any.text = "anyone at the door".into();
+    a.w.alerts.rules.put(any).unwrap();
+    let stills = StillStore::new(a.w.dir.path());
+    let mut e = Engine::new(
+        a.w.alerts.rules.clone(),
+        a.w.index.clone(),
+        a.w.alerts.notifier.clone(),
+        a.agent.clone(),
+        stills.clone(),
+        Perth,
+    );
+    let at = perth(12, 34);
+    let id =
+        a.w.index
+            .lock()
+            .unwrap()
+            .add_event("doorbell", at, at + 5000, "reolink", "person")
+            .unwrap();
+    stills.save(id, 0, &[0xFF, 0xD8, 0xFF, 0xE0, 0, 0]).unwrap();
+    assert_eq!(e.tick(at + 1000).await, 0, "waits for the stills");
+    assert_eq!(e.tick(at + 7000).await, 1);
+
+    use reqwest::Method as M;
+    let (phone_id, phone) = a.phone.clone();
+    let (code, l) = a.call(M::GET, "/api/notes", &phone, None).await;
+    assert_eq!(code, 200);
+    let n = &l["notes"][0];
+    assert_eq!(n["title"], "Person on the doorbell camera, 12:34");
+    let path = format!("/api/notes/{}", n["id"].as_str().unwrap());
+    let (code, n) = a.call(M::GET, &path, &phone, None).await;
+    assert_eq!(code, 200);
+    assert_eq!(
+        n["text"],
+        "A courier leaves a parcel by the door.\n\nYour alert: anyone at the door"
+    );
+    assert_eq!(n["url"], format!("/?t={at}&camera=doorbell"));
+    assert_eq!(n["event"]["id"], id);
+    assert_eq!(n["event"]["stills"][0], format!("events/{id}/0.jpg"));
+
+    // One phone's reminder isn't shown to anyone else.
+    let own = argus_server::push::Notification {
+        title: "Reminder for Sam".into(),
+        body: "Dentist".into(),
+        url: "/?today".into(),
+        ..Default::default()
+    };
+    a.w.alerts.notifier.send(&own, Some(Some(&phone_id))).await;
+    let (_, l) = a.call(M::GET, "/api/notes", &phone, None).await;
+    assert_eq!(l["notes"][0]["title"], "Reminder for Sam");
+    let mine = format!("/api/notes/{}", l["notes"][0]["id"].as_str().unwrap());
+    let (_, l) = a.call(M::GET, "/api/notes", TOKEN, None).await;
+    assert_eq!(l["notes"].as_array().unwrap().len(), 1);
+    let (code, _) = a.call(M::GET, &mine, TOKEN, None).await;
+    assert_eq!(code, 404);
+}
+
 #[tokio::test]
 async fn without_a_model_checks_fire_on_the_filter_and_say_so() {
     let w = world().await;
@@ -229,6 +294,7 @@ struct Api {
     phone: (String, String),
     w: World,
     mock: Arc<MockProvider>,
+    agent: Option<Arc<AgentHandle>>,
 }
 
 async fn api(script: Value) -> Api {
@@ -240,6 +306,7 @@ async fn api(script: Value) -> Api {
         live.add(LiveStream::new(c, "sub", 4));
     }
     let (h, mock) = mock(script);
+    let agent = Some(h.clone());
     let state = AppState {
         live: Arc::new(live),
         token: Some(Arc::from(TOKEN)),
@@ -278,6 +345,7 @@ async fn api(script: Value) -> Api {
         phone: (dev.id, phone),
         w,
         mock,
+        agent,
     }
 }
 
