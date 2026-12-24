@@ -89,6 +89,14 @@ sensors and dimensions stay, and the drawing is placed so its walls land on
 the old ones where they match. Plans without solid black walls (a pencil
 sketch) work too, but then doors and windows are only what the agent traced.
 
+## Room names on the map
+
+A room's `show_name` says whether the map shows its name. Left out, names
+show except on wardrobes, halls, cupboards and similar (by their name) and
+on rooms under 3 m². Set it with "Show name on the map" in the editor or
+`update_entity`. The map's Names and m² choices are kept per device; m² is off
+to start with and only shows for rooms that show their name.
+
 ## Commands
 
 | `op` | What it does |

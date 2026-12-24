@@ -577,6 +577,7 @@ impl Plan {
                     name: name.trim().to_owned(),
                     at: *at,
                     polygon: polygon.clone(),
+                    show_name: None,
                 });
                 Ok(C::DeleteEntity { level: *level, id })
             }

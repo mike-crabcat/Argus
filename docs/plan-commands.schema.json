@@ -532,6 +532,13 @@
             "array",
             "null"
           ]
+        },
+        "show_name": {
+          "description": "Whether the map shows the name. Not set: only for rooms people talk\nabout, see [`Room::shows_name`].",
+          "type": [
+            "boolean",
+            "null"
+          ]
         }
       },
       "required": [

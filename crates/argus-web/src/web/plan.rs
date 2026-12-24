@@ -129,6 +129,31 @@ pub enum Tool {
     Scale,
 }
 
+/// What the map writes in the rooms.
+#[derive(Clone, Copy, PartialEq)]
+struct Labels {
+    /// Names, where a room shows its name at all.
+    names: bool,
+    areas: bool,
+}
+
+impl Labels {
+    const NAMES: &str = "argus.map.names";
+    const AREAS: &str = "argus.map.areas";
+
+    fn stored() -> Self {
+        Labels {
+            names: super::stored_choice(Self::NAMES).unwrap_or(true),
+            areas: super::stored_choice(Self::AREAS).unwrap_or(false),
+        }
+    }
+
+    fn store(self) {
+        super::store_choice(Self::NAMES, self.names);
+        super::store_choice(Self::AREAS, self.areas);
+    }
+}
+
 /// What the agent needs to draw a level again: its trace, and what the
 /// user has to say about it.
 struct Redraw {
@@ -327,6 +352,8 @@ pub struct PlanView {
     layer: Option<Layer>,
     /// The layer was chosen by hand (else it follows what's placed).
     layer_chosen: bool,
+    /// What rooms are labelled with, remembered on this device.
+    labels: Labels,
     card: Option<Card>,
     /// The card's history: (device, kind, points).
     history: Option<History>,
@@ -401,6 +428,7 @@ impl PlanView {
             drag_device: None,
             layer: None,
             layer_chosen: false,
+            labels: Labels::stored(),
             card: None,
             history: None,
             sensor_rows: Vec::new(),
@@ -1203,6 +1231,24 @@ impl PlanView {
                     }
                 }
             }
+            // Narrow: on the map instead, see `labels_pill`.
+            if !narrow {
+                x += 6.0;
+                p.vline(x, (cy - 10.0)..=(cy + 10.0), Stroke::new(1.0, LINE));
+                x += 12.0;
+                let was = self.labels;
+                let on = was.names;
+                if pill(ui, &p, &mut x, cy, "Names", on, id.with("names")).clicked() {
+                    self.labels.names = !on;
+                }
+                let on = was.areas;
+                if pill(ui, &p, &mut x, cy, "m²", on, id.with("areas")).clicked() {
+                    self.labels.areas = !on;
+                }
+                if self.labels != was {
+                    self.labels.store();
+                }
+            }
         }
         if self.editing {
             p.vline(x, (cy - 10.0)..=(cy + 10.0), Stroke::new(1.0, LINE));
@@ -1594,7 +1640,17 @@ impl PlanView {
             };
             // Camera cones' blue would read as "cold" under room tints.
             let cones = self.editing || self.layer.is_none();
-            draw_level(&p, &view, l, &hot, hover, self.editing, &shows, cones);
+            draw_level(
+                &p,
+                &view,
+                l,
+                &hot,
+                hover,
+                self.editing,
+                &shows,
+                cones,
+                self.labels,
+            );
             self.draw_sensors(&p, &view, l, &hot, hover);
             self.draw_calib_plan(&p, &view);
         }
@@ -1613,6 +1669,9 @@ impl PlanView {
                 self.map_tap(&view, l, at);
             }
             self.draw_card(&p, canvas);
+            if canvas.width() < 640.0 {
+                self.labels_pill(ui, &p, canvas);
+            }
         } else {
             self.card_rect = None;
         }
@@ -1635,6 +1694,32 @@ impl PlanView {
                 Tool::Select => egui::CursorIcon::Default,
                 _ => egui::CursorIcon::Crosshair,
             });
+        }
+    }
+
+    /// On a phone the bar is full, so one pill in the map's top right corner
+    /// cycles names, names with areas, and neither.
+    fn labels_pill(&mut self, ui: &mut egui::Ui, p: &egui::Painter, canvas: Rect) {
+        let (label, on) = match (self.labels.names, self.labels.areas) {
+            (true, false) => ("Names", true),
+            (true, true) => ("Names, m²", true),
+            (false, true) => ("m²", true),
+            (false, false) => ("Labels", false),
+        };
+        let g = p.layout_no_wrap(label.into(), theme::regular(12.5), TEXT);
+        let size = vec2(g.size().x + 22.0, 26.0);
+        let r = Rect::from_min_size(
+            pos2(canvas.right() - 12.0 - size.x, canvas.top() + 10.0),
+            size,
+        );
+        let id = ui.scope_id().with("labels");
+        if draw_pill(ui, p, r, label, on, id).clicked() {
+            (self.labels.names, self.labels.areas) = match (self.labels.names, self.labels.areas) {
+                (true, false) => (true, true),
+                (_, true) => (false, false),
+                (false, false) => (true, false),
+            };
+            self.labels.store();
         }
     }
 
@@ -3832,9 +3917,22 @@ impl PlanView {
                 if std::mem::take(&mut self.focus_name) {
                     ed.request_focus();
                 }
-                match argus_plan::rooms::room_polygon(&l, r) {
-                    Some(poly) => hint(ui, &format!("{:.1} m²", argus_plan::rooms::area_m2(&poly))),
+                let area = argus_plan::rooms::room_polygon(&l, r)
+                    .as_deref()
+                    .map(argus_plan::rooms::area_m2);
+                match area {
+                    Some(a) => hint(ui, &format!("{a:.1} m²")),
                     None => hint(ui, "Not enclosed by walls yet."),
+                }
+                let mut show = r.shows_name(area);
+                let tick = ui.checkbox(&mut show, "Show name on the map");
+                BUTTONS.with(|b| {
+                    let q = tick.rect;
+                    let q = [q.min.x, q.min.y, q.width(), q.height()];
+                    b.borrow_mut().push(("show-name".into(), q))
+                });
+                if tick.changed() {
+                    r.show_name = Some(show);
                 }
             }
             Entity::Dimension(d) => {
@@ -4185,6 +4283,7 @@ fn draw_level(
     editing: bool,
     shows: &HashMap<Id, RoomShow>,
     cones: bool,
+    labels: Labels,
 ) {
     let hot = |id: Id| sel.contains(&id) || hover == Some(id);
     for r in &l.rooms {
@@ -4264,17 +4363,30 @@ fn draw_level(
     }
     for r in &l.rooms {
         let at = sp(v, r.at);
-        let col = if hot(r.id) { ACCENT } else { TEXT_2 };
-        p.text(
-            at,
-            Align2::CENTER_BOTTOM,
-            &r.name,
-            theme::semibold(13.0),
-            col,
-        );
+        let poly = argus_plan::rooms::room_polygon(l, r);
+        let area = poly.as_deref().map(argus_plan::rooms::area_m2);
+        let labelled = r.shows_name(area);
+        let named = labels.names && labelled;
+        // The editor names every room, those the map doesn't fainter.
+        if named || editing || hot(r.id) {
+            let col = if hot(r.id) {
+                ACCENT
+            } else if named {
+                TEXT_2
+            } else {
+                TEXT_3
+            };
+            p.text(
+                at,
+                Align2::CENTER_BOTTOM,
+                &r.name,
+                theme::semibold(13.0),
+                col,
+            );
+        }
         if let Some(s) = shows.get(&r.id) {
             // Small rooms (a phone) get the reading alone, smaller.
-            let small = argus_plan::rooms::room_polygon(l, r).is_some_and(|poly| {
+            let small = poly.as_ref().is_some_and(|poly| {
                 let lo = poly.iter().map(|q| q.x).fold(f64::INFINITY, f64::min);
                 let hi = poly.iter().map(|q| q.x).fold(f64::NEG_INFINITY, f64::max);
                 ((hi - lo) as f32) * v.scale < 120.0
@@ -4295,11 +4407,11 @@ fn draw_level(
                     s.sub_col,
                 );
             }
-        } else if let Some(poly) = argus_plan::rooms::room_polygon(l, r) {
+        } else if let Some(area) = area.filter(|_| labels.areas && labelled) {
             p.text(
                 at + vec2(0.0, 3.0),
                 Align2::CENTER_TOP,
-                format!("{:.1} m²", argus_plan::rooms::area_m2(&poly)),
+                format!("{area:.1} m²"),
                 theme::mono(10.5),
                 TEXT_3,
             );

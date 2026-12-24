@@ -206,6 +206,7 @@ fn update_entity_checks_and_undoes() {
         name: "x".into(),
         at: pt(0.0, 0.0),
         polygon: None,
+        show_name: None,
     };
     assert!(matches!(
         p.apply(&Command::UpdateEntity {

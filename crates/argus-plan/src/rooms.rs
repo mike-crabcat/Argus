@@ -135,6 +135,7 @@ mod tests {
             name: "Lounge".into(),
             at: pt(1000.0, 1000.0),
             polygon: None,
+            show_name: None,
         };
         assert_eq!(area_m2(&room_polygon(l, &r).unwrap()), 16.0);
         let outside = Room {
@@ -142,5 +143,32 @@ mod tests {
             ..r
         };
         assert!(room_polygon(l, &outside).is_none());
+    }
+
+    #[test]
+    fn names_show_for_rooms_people_talk_about() {
+        let room = |name: &str, show_name| Room {
+            id: crate::model::Id(1),
+            name: name.into(),
+            at: pt(0.0, 0.0),
+            polygon: None,
+            show_name,
+        };
+        for name in [
+            "Bedroom 4 BIR",
+            "Hall",
+            "Alfresco Passage",
+            "Cup'd 2",
+            "STAIRS",
+        ] {
+            assert!(!room(name, None).shows_name(Some(8.0)), "{name}");
+            assert!(room(name, Some(true)).shows_name(Some(0.5)), "{name}");
+        }
+        for name in ["Bedroom 4", "Kitchen", "Entry", "Birthday room"] {
+            assert!(room(name, None).shows_name(Some(12.0)), "{name}");
+            assert!(room(name, None).shows_name(None), "{name}");
+            assert!(!room(name, Some(false)).shows_name(Some(12.0)), "{name}");
+        }
+        assert!(!room("WC", None).shows_name(Some(2.4)));
     }
 }
