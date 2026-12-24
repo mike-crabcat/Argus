@@ -207,6 +207,13 @@ impl View {
             ((self.origin.1 - s.1) / self.scale) as f64,
         )
     }
+    /// This view of a floor moved by `by` (see [`arrange`]).
+    pub fn shifted(&self, by: Point) -> View {
+        View {
+            origin: self.to_screen(by),
+            scale: self.scale,
+        }
+    }
     /// Zooms by `factor` keeping screen point `at` fixed.
     pub fn zoom_at(&mut self, at: (f32, f32), factor: f32) {
         let w = self.to_world(at);
@@ -248,6 +255,7 @@ pub fn bounds(l: &Level, with_cones: bool) -> Option<(Point, Point)> {
         }
     }
     pts.extend(l.rooms.iter().map(|r| r.at));
+    pts.extend(l.rooms.iter().flat_map(|r| r.polygon.iter().flatten()));
     pts.extend(l.sensors.iter().map(|s| s.at));
     pts.extend(l.dimensions.iter().flat_map(|d| [d.a, d.b]));
     let first = *pts.first()?;
@@ -257,6 +265,64 @@ pub fn bounds(l: &Level, with_cones: bool) -> Option<(Point, Point)> {
             pt(hi.x.max(p.x), hi.y.max(p.y)),
         )
     }))
+}
+
+/// Several floors laid out on one sheet.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Sheet {
+    /// How far each floor is moved, in the order given.
+    pub offsets: Vec<Point>,
+    pub min: Point,
+    pub max: Point,
+    /// One above the other rather than side by side.
+    pub stacked: bool,
+}
+
+/// Room between floors on a sheet, mm: for a floor's name and the names of
+/// cameras on its outside walls.
+const FLOOR_GAP: f64 = 3000.0;
+
+/// Places floors with these extents, lowest first, next to each other
+/// (lowest on the left) or one above the other (lowest at the bottom),
+/// whichever draws them larger in `w` by `h`. None without floors.
+pub fn arrange(floors: &[(Point, Point)], w: f32, h: f32) -> Option<Sheet> {
+    if floors.is_empty() {
+        return None;
+    }
+    let (w, h) = (w.max(1.0) as f64, h.max(1.0) as f64);
+    let size = |b: &(Point, Point)| pt(b.1.x - b.0.x, b.1.y - b.0.y);
+    let gaps = FLOOR_GAP * (floors.len() - 1) as f64;
+    let sum = |f: fn(Point) -> f64| floors.iter().map(|b| f(size(b))).sum::<f64>() + gaps;
+    let most = |f: fn(Point) -> f64| floors.iter().map(|b| f(size(b))).fold(0.0, f64::max);
+    let row = pt(sum(|s| s.x), most(|s| s.y));
+    let pile = pt(most(|s| s.x), sum(|s| s.y));
+    let scale = |s: Point| (w / s.x.max(1.0)).min(h / s.y.max(1.0));
+    let stacked = floors.len() > 1 && scale(pile) > scale(row);
+    let all = if stacked { pile } else { row };
+    // The lowest floor stays where it is, so one floor alone isn't moved.
+    let mut at = floors[0].0;
+    let mut offsets = Vec::new();
+    for b in floors {
+        let s = size(b);
+        let corner = if stacked {
+            pt(at.x + (all.x - s.x) / 2.0, at.y)
+        } else {
+            pt(at.x, at.y + (all.y - s.y) / 2.0)
+        };
+        offsets.push(pt(corner.x - b.0.x, corner.y - b.0.y));
+        if stacked {
+            at.y += s.y + FLOOR_GAP;
+        } else {
+            at.x += s.x + FLOOR_GAP;
+        }
+    }
+    let min = floors[0].0;
+    Some(Sheet {
+        offsets,
+        min,
+        max: pt(min.x + all.x, min.y + all.y),
+        stacked,
+    })
 }
 
 /// The entity under world point `p` (within `tol` mm), most specific
@@ -651,6 +717,41 @@ mod tests {
         )
         .unwrap();
         assert_eq!(list.events[0].label, "person");
+    }
+
+    #[test]
+    fn floors_share_a_sheet() {
+        let ground = (pt(1000.0, 500.0), pt(17000.0, 20500.0));
+        let first = (pt(0.0, 0.0), pt(14000.0, 8000.0));
+        let floors = [ground, first];
+        let moved = |s: &Sheet, i: usize| {
+            let (o, b) = (s.offsets[i], floors[i]);
+            (pt(b.0.x + o.x, b.0.y + o.y), pt(b.1.x + o.x, b.1.y + o.y))
+        };
+        // Wide: side by side, the lowest on the left.
+        let s = arrange(&floors, 1290.0, 900.0).unwrap();
+        assert!(!s.stacked);
+        assert!(moved(&s, 0).1.x < moved(&s, 1).0.x);
+        // A phone: one above the other, the lowest at the bottom.
+        let s = arrange(&floors, 390.0, 640.0).unwrap();
+        assert!(s.stacked);
+        assert!(moved(&s, 0).1.y < moved(&s, 1).0.y);
+        for i in 0..2 {
+            let (lo, hi) = moved(&s, i);
+            assert!(lo.x >= s.min.x && lo.y >= s.min.y && hi.x <= s.max.x && hi.y <= s.max.y);
+        }
+        // One floor isn't moved.
+        let s = arrange(&floors[..1], 390.0, 640.0).unwrap();
+        assert_eq!((s.offsets[0], s.stacked), (pt(0.0, 0.0), false));
+        assert_eq!((s.min, s.max), ground);
+        assert!(arrange(&[], 390.0, 640.0).is_none());
+        // A shifted view shows a point where the sheet puts it.
+        let v = View::fit(s.min, s.max, (0.0, 0.0, 390.0, 640.0), 10.0);
+        let (a, b) = (
+            v.shifted(pt(500.0, -200.0)).to_screen(pt(1.0, 2.0)),
+            v.to_screen(pt(501.0, -198.0)),
+        );
+        assert!((a.0 - b.0).abs() < 0.01 && (a.1 - b.1).abs() < 0.01);
     }
 
     #[test]
