@@ -257,6 +257,7 @@ pub fn bounds(l: &Level, with_cones: bool) -> Option<(Point, Point)> {
     pts.extend(l.rooms.iter().map(|r| r.at));
     pts.extend(l.rooms.iter().flat_map(|r| r.polygon.iter().flatten()));
     pts.extend(l.sensors.iter().map(|s| s.at));
+    pts.extend(l.stairs.iter().flat_map(|s| &s.path));
     pts.extend(l.dimensions.iter().flat_map(|d| [d.a, d.b]));
     let first = *pts.first()?;
     Some(pts.iter().fold((first, first), |(lo, hi), p| {
@@ -361,6 +362,9 @@ pub fn hit(l: &Level, p: Point, tol: f64) -> Option<Id> {
     if let Some(r) = l.rooms.iter().find(|r| r.at.dist(p) <= tol * 3.0) {
         return Some(r.id);
     }
+    if let Some(s) = l.stairs.iter().find(|s| s.holds(p)) {
+        return Some(s.id);
+    }
     for d in &l.dimensions {
         let (a, b) = offset_line(d.a, d.b, d.offset);
         if geom::project(p, a, b).2 <= tol {
@@ -393,6 +397,12 @@ pub fn in_box(l: &Level, lo: Point, hi: Point) -> Vec<Id> {
     ids.extend(l.cameras.iter().filter(|c| inside(c.at)).map(|c| c.id));
     ids.extend(l.sensors.iter().filter(|s| inside(s.at)).map(|s| s.id));
     ids.extend(l.rooms.iter().filter(|r| inside(r.at)).map(|r| r.id));
+    ids.extend(
+        l.stairs
+            .iter()
+            .filter(|s| s.path.iter().all(|q| inside(*q)))
+            .map(|s| s.id),
+    );
     ids.extend(
         l.dimensions
             .iter()

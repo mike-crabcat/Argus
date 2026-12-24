@@ -328,6 +328,19 @@
             "type"
           ],
           "type": "object"
+        },
+        {
+          "$ref": "#/$defs/Stairs",
+          "properties": {
+            "type": {
+              "const": "stairs",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
         }
       ]
     },
@@ -351,6 +364,14 @@
       "format": "uint64",
       "minimum": 0,
       "type": "integer"
+    },
+    "Leads": {
+      "description": "Which way stairs go from the floor they are drawn on.",
+      "enum": [
+        "up",
+        "down"
+      ],
+      "type": "string"
     },
     "Level": {
       "properties": {
@@ -410,6 +431,12 @@
           "default": [],
           "items": {
             "$ref": "#/$defs/SensorPlacement"
+          },
+          "type": "array"
+        },
+        "stairs": {
+          "items": {
+            "$ref": "#/$defs/Stairs"
           },
           "type": "array"
         },
@@ -583,6 +610,58 @@
         "right"
       ],
       "type": "string"
+    },
+    "Stairs": {
+      "description": "Stairs, as far as this floor's plan shows them. The other floor has its\nown.",
+      "properties": {
+        "confirmed": {
+          "default": false,
+          "description": "Someone who knows the house has checked them. Agents leave it false.",
+          "type": "boolean"
+        },
+        "id": {
+          "$ref": "#/$defs/Id"
+        },
+        "leads": {
+          "$ref": "#/$defs/Leads"
+        },
+        "path": {
+          "description": "The middle of the stairs from the bottom step to the top one,\nwalking up. Each corner is a landing as deep as the stairs are wide.",
+          "items": {
+            "$ref": "#/$defs/Point"
+          },
+          "type": "array"
+        },
+        "steps": {
+          "description": "Steps drawn here, over all flights.",
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "to": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Id"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The level they lead to."
+        },
+        "width": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "id",
+        "path",
+        "width",
+        "steps",
+        "leads"
+      ],
+      "type": "object"
     },
     "Swing": {
       "description": "How a door swings: the hinge end and the side it opens towards.",
@@ -1104,7 +1183,72 @@
       "type": "object"
     },
     {
-      "description": "Replaces an entity with new values (same id and type): any field of\na wall, opening, room, dimension, camera or sensor, or a node's\nposition.",
+      "description": "Adds stairs as this floor shows them. `path` is their middle line\nfrom the bottom step to the top one, walking up, with a corner at\neach landing. Leave `confirmed` out: it is for the user to say they\nare right.",
+      "properties": {
+        "confirmed": {
+          "default": false,
+          "type": "boolean"
+        },
+        "id": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Id"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "leads": {
+          "$ref": "#/$defs/Leads",
+          "description": "Which way they go from this floor."
+        },
+        "level": {
+          "$ref": "#/$defs/Id"
+        },
+        "op": {
+          "const": "add_stairs",
+          "type": "string"
+        },
+        "path": {
+          "items": {
+            "$ref": "#/$defs/Point"
+          },
+          "type": "array"
+        },
+        "steps": {
+          "format": "uint32",
+          "minimum": 0,
+          "type": "integer"
+        },
+        "to": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/Id"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "description": "The level they lead to."
+        },
+        "width": {
+          "format": "double",
+          "type": "number"
+        }
+      },
+      "required": [
+        "op",
+        "level",
+        "path",
+        "width",
+        "steps",
+        "leads"
+      ],
+      "type": "object"
+    },
+    {
+      "description": "Replaces an entity with new values (same id and type): any field of\na wall, opening, room, dimension, camera, sensor or stairs, or a\nnode's position.",
       "properties": {
         "entity": {
           "$ref": "#/$defs/Entity"
@@ -1146,7 +1290,7 @@
       "type": "object"
     },
     {
-      "description": "Moves entities by `by`: nodes, walls (their nodes), rooms,\ndimensions, cameras and sensors. Openings stay in their walls.",
+      "description": "Moves entities by `by`: nodes, walls (their nodes), rooms,\ndimensions, cameras, sensors and stairs. Openings stay in their walls.",
       "properties": {
         "by": {
           "$ref": "#/$defs/Point"

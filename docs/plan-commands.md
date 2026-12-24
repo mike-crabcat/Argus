@@ -85,7 +85,7 @@ is picked for floor plans under Edit plan > Agent > Change model (`PUT
 /api/agent/plan-model`). It must take pictures and tools.
 
 The new drawing replaces the level's walls, openings and rooms. Cameras,
-sensors and dimensions stay, and the drawing is placed so its walls land on
+sensors and dimensions stay (stairs too, if the drawing has none), and the drawing is placed so its walls land on
 the old ones where they match. Plans without solid black walls (a pencil
 sketch) work too, but then doors and windows are only what the agent traced.
 
@@ -96,6 +96,15 @@ show except on wardrobes, halls, cupboards and similar (by their name) and
 on rooms under 3 m². Set it with "Show name on the map" in the editor or
 `update_entity`. The map's Names and m² choices are kept per device; m² is off
 to start with and only shows for rooms that show their name.
+
+## Stairs
+
+Each floor has its own drawing of the stairs, as its plan shows them; `to`
+links them to the other floor. The path always runs up the stairs, and the
+map's arrow points the way you walk from that floor. Plans are easy to
+misread here (an arrow upstairs often points down), so stairs the agent
+draws are dashed with a question mark until someone who knows the house
+opens them with Check stairs and presses These are right (`confirmed`).
 
 ## Commands
 
@@ -110,9 +119,10 @@ to start with and only shows for rooms that show their name.
 | `add_dimension` | A measured line from `a` to `b`, drawn `offset` mm to its left. |
 | `place_camera` | A camera by its name in `argus.toml`: position, `heading`, `fov`, `range`, `mount_height`. |
 | `place_sensor` | A Zigbee device by its IEEE address (`device`), at `at`, with an optional map `label`. Each device can be placed once in the whole plan. Its room is whichever room's outline holds `at`, worked out when needed. |
+| `add_stairs` | Stairs as this floor shows them: `path` (the middle line, walking up, a corner at each landing), `width`, `steps`, `leads` (`up` or `down` from this floor) and `to` (the other level). |
 | `update_entity` | Replaces any entity's fields (same id and type). |
 | `delete_entity` | A node takes its walls with it, and a wall takes its openings. Joints left with no walls go too. |
-| `move_entities` | Moves nodes, walls, rooms, dimensions, cameras and sensors by `by`. |
+| `move_entities` | Moves nodes, walls, rooms, dimensions, cameras, sensors and stairs by `by`. |
 | `set_calibration` | A placed camera's calibration from point pairs: `image` (fractions of its picture, from the top-left) and `plan` (mm) for 4 or more spots on the ground. Argus fits a homography (from 6 pairs up, setting aside any that disagree with the rest) and stores it with each pair's error; `null` removes it. |
 | `set_background` | A level's background image: `asset`, `mm_per_px`, `offset`, `rotation`, `opacity` (0 to 1), or `null` to remove it. |
 | `replace_level`, `restore_level` | Whole-level replacement (undo uses these; also useful for bulk import). |

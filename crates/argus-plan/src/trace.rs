@@ -14,7 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::command::{Command, End};
 use crate::geom::{Point, contains, project, pt, segments_cross, signed_area};
-use crate::model::{Id, Level, OpeningKind, Plan};
+use crate::model::{Id, Leads, Level, OpeningKind, Plan};
 use crate::rooms::{area_m2, faces, room_polygon};
 
 /// Outside and inside wall thickness, mm.
@@ -46,6 +46,27 @@ pub struct Trace {
     /// ones, both across and up the drawing.
     #[serde(default)]
     pub measures: Vec<Measure>,
+    /// Stairs drawn on this floor. Trace the space they are in as a room
+    /// too.
+    #[serde(default)]
+    pub stairs: Vec<TracedStairs>,
+}
+
+/// Stairs as this floor's plan shows them.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct TracedStairs {
+    /// The middle of the stairs from the bottom step to the top one, always
+    /// walking UP, whichever way the drawing's arrow points. One point at
+    /// each end and one in the middle of each landing where they turn; a
+    /// half landing (a U-turn) takes two, one in line with each flight.
+    pub path: Vec<Px>,
+    /// How wide the stairs are, in pixels.
+    pub width: f64,
+    /// How many steps are drawn, over all flights: the spaces between the
+    /// step lines, without landings.
+    pub steps: u32,
+    /// Whether they go up or down from this floor.
+    pub leads: Leads,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -147,6 +168,7 @@ pub struct Built {
     /// Doors, windows and gaps nobody traced, put in where the image's
     /// walls have breaks: what, from, to.
     pub added: Vec<(TracedKind, Px, Px)>,
+    pub stairs: Vec<TracedStairs>,
 }
 
 /// Something that looks wrong in a traced plan.
@@ -1010,6 +1032,7 @@ pub fn build(t: &Trace, mm_per_px: f64, look: Option<&Look>) -> Result<Built, St
         mm_per_px,
         walls,
         rooms,
+        stairs: t.stairs.clone(),
         problems,
         added,
     };
@@ -1269,8 +1292,49 @@ impl Built {
                 polygon: (!enclosed).then_some(outline),
             });
         }
+        // Stairs the user drew stay when the image showed none.
+        if !self.stairs.is_empty()
+            && let Some(l) = plan.level(level)
+        {
+            let gone = l.stairs.iter().map(|s| s.id);
+            out.extend(gone.map(|id| Command::DeleteEntity { level, id }));
+        }
+        for s in &self.stairs {
+            out.push(Command::AddStairs {
+                level,
+                id: Some(id()),
+                path: straighten(&s.path).into_iter().map(spot).collect(),
+                width: (s.width * self.mm_per_px).round().clamp(600.0, 3000.0),
+                steps: s.steps.clamp(1, 60),
+                leads: s.leads,
+                to: plan.next_floor(level, s.leads),
+                // Which way they go is easy to misread: the user checks.
+                confirmed: false,
+            });
+        }
         out
     }
+}
+
+/// Makes a path's nearly straight legs straight, and drops points on top
+/// of each other.
+fn straighten(path: &[Px]) -> Vec<Px> {
+    let mut out: Vec<Px> = Vec::new();
+    for q in path {
+        let mut q = *q;
+        if let Some(last) = out.last() {
+            match dir(*last, q) {
+                Dir::Up => q[0] = last[0],
+                Dir::Across => q[1] = last[1],
+                Dir::Slant => {}
+            }
+            if dist(*last, q) < 2.0 {
+                continue;
+            }
+        }
+        out.push(q);
+    }
+    out
 }
 
 fn on_outline(o: &[Px], q: Px, reach: f64) -> bool {
@@ -1322,6 +1386,7 @@ mod tests {
     /// a few pixels out everywhere. 20 mm per pixel.
     fn sloppy() -> Trace {
         Trace {
+            stairs: Vec::new(),
             rooms: vec![
                 room(
                     "Study",
@@ -1520,5 +1585,49 @@ mod tests {
         plan.apply_all(&cmds).unwrap();
         assert_eq!(plan.levels[0].rooms.len(), 3);
         assert_eq!(plan.levels[0].cameras, cams);
+    }
+
+    #[test]
+    fn traced_stairs_go_to_the_next_floor_unconfirmed() {
+        let mut plan = Plan::default();
+        let ground = plan.levels[0].id;
+        plan.apply(&Command::AddLevel {
+            id: Some(Id(9)),
+            name: "First".into(),
+        })
+        .unwrap();
+        let mut t = sloppy();
+        t.stairs.push(TracedStairs {
+            path: vec![[250.0, 200.0], [150.0, 203.0], [150.0, 150.0]],
+            width: 45.0,
+            steps: 7,
+            leads: Leads::Up,
+        });
+        let b = build(&t, 20.0, None).unwrap();
+        let place = |q: Px| pt(q[0] * 20.0, -q[1] * 20.0);
+        for _ in 0..2 {
+            // Drawn again, the new ones replace the old.
+            let commands = b.commands(&plan, ground, &place);
+            plan.apply(&Command::Batch { commands }).unwrap();
+            let [s] = &plan.levels[0].stairs[..] else {
+                panic!("{:?}", plan.levels[0].stairs)
+            };
+            assert_eq!(
+                s.path,
+                vec![
+                    pt(5000.0, -4000.0),
+                    pt(3000.0, -4000.0),
+                    pt(3000.0, -3000.0)
+                ]
+            );
+            assert_eq!((s.width, s.steps, s.to), (900.0, 7, Some(Id(9))));
+            assert!(!s.confirmed);
+        }
+        // A drawing without any leaves them alone.
+        t.stairs.clear();
+        let b = build(&t, 20.0, None).unwrap();
+        let commands = b.commands(&plan, ground, &place);
+        plan.apply(&Command::Batch { commands }).unwrap();
+        assert_eq!(plan.levels[0].stairs.len(), 1);
     }
 }

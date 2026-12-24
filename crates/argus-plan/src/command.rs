@@ -143,9 +143,28 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         label: Option<String>,
     },
+    /// Adds stairs as this floor shows them. `path` is their middle line
+    /// from the bottom step to the top one, walking up, with a corner at
+    /// each landing. Leave `confirmed` out: it is for the user to say they
+    /// are right.
+    AddStairs {
+        level: Id,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<Id>,
+        path: Vec<Point>,
+        width: f64,
+        steps: u32,
+        /// Which way they go from this floor.
+        leads: Leads,
+        /// The level they lead to.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        to: Option<Id>,
+        #[serde(default)]
+        confirmed: bool,
+    },
     /// Replaces an entity with new values (same id and type): any field of
-    /// a wall, opening, room, dimension, camera or sensor, or a node's
-    /// position.
+    /// a wall, opening, room, dimension, camera, sensor or stairs, or a
+    /// node's position.
     UpdateEntity {
         level: Id,
         entity: Entity,
@@ -157,7 +176,7 @@ pub enum Command {
         id: Id,
     },
     /// Moves entities by `by`: nodes, walls (their nodes), rooms,
-    /// dimensions, cameras and sensors. Openings stay in their walls.
+    /// dimensions, cameras, sensors and stairs. Openings stay in their walls.
     MoveEntities {
         level: Id,
         ids: Vec<Id>,
@@ -266,6 +285,25 @@ fn sensor_fields(
         && Some(s.id) != except
     {
         return invalid(format!("that device is already on the plan ({})", s.id));
+    }
+    Ok(())
+}
+
+fn stairs_fields(s: &Stairs) -> Result<(), PlanError> {
+    if s.path.len() < 2 || s.path.len() > 20 {
+        return invalid("stairs need a path of 2 to 20 points");
+    }
+    for q in &s.path {
+        point(*q, "stairs path")?;
+    }
+    if s.path.windows(2).any(|w| w[0].dist(w[1]) < 100.0) {
+        return invalid("points on the stairs' path must be at least 100 mm apart");
+    }
+    if !(300.0..=10_000.0).contains(&s.width) {
+        return invalid("stairs must be 300 to 10000 mm wide");
+    }
+    if !(1..=60).contains(&s.steps) {
+        return invalid("stairs have 1 to 60 steps");
     }
     Ok(())
 }
@@ -661,6 +699,33 @@ impl Plan {
                 });
                 Ok(C::DeleteEntity { level: *level, id })
             }
+            C::AddStairs {
+                level,
+                id,
+                path,
+                width,
+                steps,
+                leads,
+                to,
+                confirmed,
+            } => {
+                let mut s = Stairs {
+                    id: Id(0),
+                    path: path.clone(),
+                    width: *width,
+                    steps: *steps,
+                    leads: *leads,
+                    to: *to,
+                    confirmed: *confirmed,
+                };
+                stairs_fields(&s)?;
+                self.stairs_target(*level, s.to)?;
+                self.lvl(*level)?;
+                s.id = self.fresh(*id)?;
+                let id = s.id;
+                self.lvl_mut(*level)?.stairs.push(s);
+                Ok(C::DeleteEntity { level: *level, id })
+            }
             C::UpdateEntity { level, entity } => self.update(*level, entity),
             C::SetCalibration {
                 level,
@@ -720,6 +785,10 @@ impl Plan {
                         Entity::Sensor(_) => {
                             let s = l.sensors.iter_mut().find(|s| s.id == *id).unwrap();
                             s.at = s.at + *by;
+                        }
+                        Entity::Stairs(_) => {
+                            let s = l.stairs.iter_mut().find(|s| s.id == *id).unwrap();
+                            s.path.iter_mut().for_each(|q| *q = *q + *by);
                         }
                     }
                 }
@@ -793,6 +862,15 @@ impl Plan {
                 }
                 Ok(node)
             }
+        }
+    }
+
+    /// Stairs lead to another level of the plan, if they say where.
+    fn stairs_target(&self, from: Id, to: Option<Id>) -> Result<(), PlanError> {
+        match to {
+            Some(to) if to == from => invalid("stairs can't lead to the floor they are on"),
+            Some(to) => self.lvl(to).map(|_| ()),
+            None => Ok(()),
         }
     }
 
@@ -878,6 +956,13 @@ impl Plan {
             Entity::Sensor(s) => {
                 sensor_fields(self, &s.device, s.at, s.label.as_deref(), Some(s.id))?;
             }
+            Entity::Stairs(s) => {
+                stairs_fields(s)?;
+                // A floor deleted meanwhile doesn't stop other changes.
+                if !matches!(&old, Entity::Stairs(o) if o.to == s.to) {
+                    self.stairs_target(level, s.to)?;
+                }
+            }
         }
         let l = self.lvl_mut(level)?;
         fn put<T: Clone>(v: &mut [T], id: Id, f: impl Fn(&T) -> Id, new: &T) {
@@ -893,6 +978,7 @@ impl Plan {
             Entity::Dimension(d) => put(&mut l.dimensions, d.id, |x| x.id, d),
             Entity::Camera(c) => put(&mut l.cameras, c.id, |x| x.id, c),
             Entity::Sensor(s) => put(&mut l.sensors, s.id, |x| x.id, s),
+            Entity::Stairs(s) => put(&mut l.stairs, s.id, |x| x.id, s),
         }
         Ok(Command::UpdateEntity { level, entity: old })
     }
@@ -910,6 +996,7 @@ impl Plan {
             Entity::Dimension(_) => l.dimensions.retain(|d| d.id != id),
             Entity::Camera(_) => l.cameras.retain(|c| c.id != id),
             Entity::Sensor(_) => l.sensors.retain(|s| s.id != id),
+            Entity::Stairs(_) => l.stairs.retain(|s| s.id != id),
         }
         if !walls.is_empty() || is_node {
             l.walls.retain(|w| !walls.contains(&w.id));
@@ -947,6 +1034,7 @@ impl Plan {
         ids.extend(level.dimensions.iter().map(|e| e.id));
         ids.extend(level.cameras.iter().map(|e| e.id));
         ids.extend(level.sensors.iter().map(|e| e.id));
+        ids.extend(level.stairs.iter().map(|e| e.id));
         let mut sorted = ids.clone();
         sorted.sort();
         if let Some(w) = sorted.windows(2).find(|w| w[0] == w[1]) {
@@ -975,6 +1063,9 @@ impl Plan {
             if level.wall(o.wall).is_none() {
                 return invalid(format!("opening {} is in no wall", o.id));
             }
+        }
+        for s in &level.stairs {
+            stairs_fields(s)?;
         }
         for (i, s) in level.sensors.iter().enumerate() {
             point(s.at, "sensor position")?;
@@ -1012,6 +1103,7 @@ fn explicit_ids(cmd: &Command, out: &mut Vec<u64>) {
         | C::AddOpening { id, .. }
         | C::AddRoom { id, .. }
         | C::AddDimension { id, .. }
+        | C::AddStairs { id, .. }
         | C::PlaceCamera { id, .. }
         | C::PlaceSensor { id, .. } => out.extend(id.map(|i| i.0)),
         C::SplitWall { node, new_wall, .. } => out.extend(node.iter().chain(new_wall).map(|i| i.0)),

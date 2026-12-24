@@ -13,8 +13,8 @@ use std::rc::Rc;
 use argus_plan::outline::{camera_cone, opening_frame};
 use argus_plan::snap::{SensorSpot, SnapKind, SnapOptions, sensor_spot, snap};
 use argus_plan::{
-    Background, Command, End, Entity, Hinge, Id, Level, OpeningKind, Plan, Point, Side, Swing,
-    Versioned, pt,
+    Background, Command, End, Entity, Hinge, Id, Leads, Level, OpeningKind, Plan, Point, Side,
+    Stairs, Swing, Versioned, pt,
 };
 use argus_sensors::{Freshness, Tint};
 use eframe::egui::{
@@ -125,6 +125,7 @@ pub enum Tool {
     Dimension,
     Camera,
     Sensor,
+    Stairs,
     Pan,
     Scale,
 }
@@ -221,12 +222,13 @@ impl Redraw {
 }
 
 impl Tool {
-    const BAR: [(Tool, &'static str, egui::Key); 9] = [
+    const BAR: [(Tool, &'static str, egui::Key); 10] = [
         (Tool::Select, "Select", egui::Key::V),
         (Tool::Wall, "Wall", egui::Key::W),
         (Tool::Door, "Door", egui::Key::D),
         (Tool::Window, "Window", egui::Key::N),
         (Tool::Room, "Room", egui::Key::R),
+        (Tool::Stairs, "Stairs", egui::Key::T),
         (Tool::Dimension, "Dimension", egui::Key::M),
         (Tool::Camera, "Camera", egui::Key::C),
         (Tool::Sensor, "Sensor", egui::Key::S),
@@ -261,6 +263,11 @@ enum Drag {
     },
     PlaceCamera {
         at: Point,
+    },
+    /// A point of a stairs' path.
+    Step {
+        stairs: Id,
+        i: usize,
     },
 }
 
@@ -370,6 +377,9 @@ pub struct PlanView {
     layer_chosen: bool,
     /// What rooms are labelled with, remembered on this device.
     labels: Labels,
+    /// The stairs being drawn, from the bottom step up.
+    steps: Vec<Point>,
+    stairs_width: f64,
     /// Whether the floors were stacked when the view was fitted.
     stacked: bool,
     card: Option<Card>,
@@ -447,6 +457,8 @@ impl PlanView {
             layer: None,
             layer_chosen: false,
             labels: Labels::stored(),
+            steps: Vec::new(),
+            stairs_width: 900.0,
             stacked: false,
             card: None,
             history: None,
@@ -982,6 +994,10 @@ impl PlanView {
                 "picture": matches!(k.snap, calib::Snap::Ready(..)),
                 "image": k.image_rect.map(|r| [r.min.x, r.min.y, r.width(), r.height()]),
             })),
+            "stairs": floors.iter().flat_map(|f| f.level.stairs.iter().map(|s| serde_json::json!({
+                "id": s.id.0, "level": f.level.id.0, "confirmed": s.confirmed,
+                "path": s.path.iter().map(|q| { let q = sp(&f.view, *q); [q.x, q.y] }).collect::<Vec<_>>(),
+            }))).collect::<Vec<_>>(),
             "headings": l.map(|l| l.cameras.iter().map(|c| (c.camera.clone(), c.heading)).collect::<std::collections::BTreeMap<_, _>>()),
             "sensors": sensors_stats,
         })
@@ -1132,8 +1148,12 @@ impl PlanView {
             self.view = None;
         }
         self.editing = on;
+        if !on {
+            self.sel.clear();
+        }
         self.calib = None;
         self.tool = Tool::Select;
+        self.steps.clear();
         self.chain = None;
         self.first_click = None;
         self.typed.clear();
@@ -1380,6 +1400,10 @@ impl PlanView {
             p.vline(x, (cy - 10.0)..=(cy + 10.0), Stroke::new(1.0, LINE));
             x += 12.0;
             for (tool, name, _) in Tool::BAR {
+                // Where the bar is short: H, or dragging with the right button.
+                if tool == Tool::Pan && bar.width() < 1230.0 {
+                    continue;
+                }
                 if pill(ui, &p, &mut x, cy, name, self.tool == tool, id.with(name)).clicked() {
                     self.set_tool(tool);
                 }
@@ -1433,8 +1457,24 @@ impl PlanView {
             if right_pill(ui, &mut rx, "Undo", false, "undo").clicked() && undo {
                 self.undo();
             }
-        } else if can_edit && right_pill(ui, &mut rx, "Edit plan", false, "edit").clicked() {
-            self.set_editing(true);
+        } else if can_edit {
+            if right_pill(ui, &mut rx, "Edit plan", false, "edit").clicked() {
+                self.set_editing(true);
+            }
+            // Stairs the agent drew, for someone who knows them to check.
+            let plan = self.doc.as_ref().map(|d| &d.plan);
+            let unsure = plan.iter().flat_map(|p| &p.levels).find_map(|l| {
+                let s = l.stairs.iter().find(|s| !s.confirmed)?;
+                Some((l.id, s.id))
+            });
+            if let Some((level, stairs)) = unsure
+                && right_pill(ui, &mut rx, "Check stairs", true, "stairs").clicked()
+            {
+                self.level = Some(level);
+                self.set_editing(true);
+                self.sel = vec![stairs];
+                self.view = None;
+            }
         }
         if right_pill(ui, &mut rx, "Fit", false, "fit").clicked() {
             self.fit();
@@ -1443,6 +1483,7 @@ impl PlanView {
 
     fn set_tool(&mut self, t: Tool) {
         self.tool = t;
+        self.steps.clear();
         self.chain = None;
         self.first_click = None;
         self.scale_to = None;
@@ -1476,6 +1517,7 @@ impl PlanView {
         }
         self.edit = None;
         self.chain = None;
+        self.steps.clear();
     }
 
     fn keys(&mut self, ctx: &egui::Context) {
@@ -1535,8 +1577,13 @@ impl PlanView {
                 }
             }
         }
+        if enter && !self.steps.is_empty() {
+            self.finish_stairs();
+        }
         if esc {
-            if !self.typed.is_empty() {
+            if !self.steps.is_empty() {
+                self.steps.clear();
+            } else if !self.typed.is_empty() {
                 self.typed.clear();
             } else if self.chain.is_some() || self.first_click.is_some() || self.drag.is_some() {
                 self.chain = None;
@@ -1706,9 +1753,15 @@ impl PlanView {
                         .clone()
                         .or_else(|| self.sensor_pick.clone())
                         .map(|d| Hint::Sensor(sensor_spot(l, w, radius), d)),
-                    Tool::Wall | Tool::Dimension | Tool::Room | Tool::Camera | Tool::Scale => {
+                    Tool::Wall
+                    | Tool::Stairs
+                    | Tool::Dimension
+                    | Tool::Room
+                    | Tool::Camera
+                    | Tool::Scale => {
                         let from = match self.tool {
                             Tool::Wall => self.chain.map(|c| c.1),
+                            Tool::Stairs => self.steps.last().copied(),
                             Tool::Dimension | Tool::Scale => self.first_click,
                             _ => None,
                         };
@@ -2054,6 +2107,11 @@ impl PlanView {
             return;
         }
         self.card = None;
+        // Stairs go to the floor they lead to.
+        let to = l.stairs.iter().find(|s| s.holds(wp(view, at)));
+        if let Some(to) = to.and_then(|s| s.to) {
+            self.fit_floor(to);
+        }
     }
 
     /// Without a choice by hand, the map shows temperatures once any
@@ -2731,6 +2789,21 @@ impl PlanView {
                     self.wall_to(s.at, closes);
                 }
             }
+            Tool::Stairs => {
+                if resp.secondary_clicked() {
+                    self.finish_stairs();
+                } else if resp.clicked()
+                    && let Some(s) = snapped
+                {
+                    // As close as a finger or a double click lands.
+                    let near = (tol * 1.5).max(100.0);
+                    match self.steps.last() {
+                        // The last point again: done.
+                        Some(q) if q.dist(world.unwrap_or(s.at)) < near => self.finish_stairs(),
+                        _ => self.steps.push(s.at),
+                    }
+                }
+            }
             Tool::Door | Tool::Window => {
                 if resp.clicked()
                     && let Some(Hint::Opening { wall, offset, side }) = hint
@@ -2925,13 +2998,22 @@ impl PlanView {
                 .input(|i| i.pointer.press_origin())
                 .or(resp.interact_pointer_pos());
             let press = origin.map(|p| wp(&view, p)).unwrap_or(w);
+            // A point of selected stairs.
+            let step = self.sel.iter().find_map(|id| {
+                let s = l.stair(*id)?;
+                let i = (0..s.path.len())
+                    .find(|&i| sp(&view, s.path[i]).distance(sp(&view, press)) < 10.0)?;
+                Some(Drag::Step { stairs: s.id, i })
+            });
             // The heading handle of a selected camera.
             let handle = self.sel.iter().find_map(|id| {
                 let c = l.camera(*id)?;
                 let hp = sp(&view, c.at) + heading_vec(c.heading) * 34.0;
                 (hp.distance(sp(&view, press)) < 10.0).then_some(c.id)
             });
-            self.drag = Some(if let Some(camera) = handle {
+            self.drag = Some(if let Some(step) = step {
+                step
+            } else if let Some(camera) = handle {
                 Drag::Heading { camera }
             } else {
                 match plandoc::hit(&l, press, tol) {
@@ -2993,6 +3075,18 @@ impl PlanView {
                     }
                 },
             },
+            Some(Drag::Step { stairs, i }) => l.stair(*stairs).map(|s| {
+                let mut s = s.clone();
+                let from = i.checked_sub(1).or((s.path.len() > 1).then_some(i + 1));
+                let mut opts = self.snap_opts();
+                // Landings rarely sit on walls: keep to the grid and angles.
+                opts.radius = opts.radius.min(60.0);
+                s.path[*i] = snap(&l, w, from.map(|k| s.path[k]), &opts).at;
+                Command::UpdateEntity {
+                    level,
+                    entity: Entity::Stairs(s),
+                }
+            }),
             Some(Drag::Heading { camera }) => l.camera(*camera).map(|c| {
                 let mut c = c.clone();
                 c.heading = argus_plan::geom::norm_deg((c.at.angle_to(w) / 5.0).round() * 5.0);
@@ -3038,6 +3132,50 @@ impl PlanView {
         }
     }
 
+    /// Adds the stairs just drawn. Whoever draws them knows them.
+    fn finish_stairs(&mut self) {
+        let path = std::mem::take(&mut self.steps);
+        if path.len() < 2 {
+            return;
+        }
+        let level = self.level_id();
+        let Some(plan) = self.doc.as_ref().map(|d| &d.plan) else {
+            return;
+        };
+        let up = plan.next_floor(level, Leads::Up);
+        let leads = if up.is_none() && plan.next_floor(level, Leads::Down).is_some() {
+            Leads::Down
+        } else {
+            Leads::Up
+        };
+        let mut s = Stairs {
+            id: Id(plan.next_id),
+            width: self.stairs_width,
+            steps: 1,
+            leads,
+            to: plan.next_floor(level, leads),
+            confirmed: true,
+            path,
+        };
+        // About 250 mm deep each to start with, landings aside.
+        let run: f64 = s.path.windows(2).map(|w| w[0].dist(w[1])).sum();
+        let landings = (s.path.len() - 2) as f64 * s.width;
+        s.steps = ((run - landings) / 250.0).round().clamp(1.0, 60.0) as u32;
+        if self.exec(Command::AddStairs {
+            level,
+            id: Some(s.id),
+            path: s.path,
+            width: s.width,
+            steps: s.steps,
+            leads: s.leads,
+            to: s.to,
+            confirmed: s.confirmed,
+        }) {
+            self.set_tool(Tool::Select);
+            self.sel = vec![s.id];
+        }
+    }
+
     fn draw_hint(
         &self,
         p: &egui::Painter,
@@ -3051,6 +3189,7 @@ impl PlanView {
                 let at = sp(view, s.at);
                 let from = match self.tool {
                     Tool::Wall => self.chain.map(|c| c.1),
+                    Tool::Stairs => self.steps.last().copied(),
                     Tool::Dimension | Tool::Scale => self.first_click,
                     _ => None,
                 };
@@ -3087,6 +3226,14 @@ impl PlanView {
                         StrokeKind::Inside,
                     );
                     p.galley(r.min + vec2(6.0, 3.0), g, TEXT);
+                }
+                for (i, q) in self.steps.iter().enumerate() {
+                    let q = sp(view, *q);
+                    p.circle_filled(q, 4.0, ACCENT);
+                    if i > 0 {
+                        let line = [sp(view, self.steps[i - 1]), q];
+                        p.line_segment(line, Stroke::new(1.0, ACCENT));
+                    }
                 }
                 match s.kind {
                     SnapKind::Node { .. } => {
@@ -3261,6 +3408,11 @@ impl PlanView {
                         });
                 }
                 (0, Tool::Sensor) => self.sensor_tool_props(ui),
+                (0, Tool::Stairs) => {
+                    heading(ui, "Stairs");
+                    hint(ui, "Click the bottom step, then the middle of each landing where they turn, then the top step. Click the last point again or press Enter to finish.");
+                    num(ui, "Width", &mut self.stairs_width, 300.0..=10000.0, " mm", 10.0);
+                }
                 (0, Tool::Dimension) => {
                     heading(ui, "Dimension");
                     hint(ui, "Click two points.");
@@ -3948,7 +4100,7 @@ impl PlanView {
         ui.add_space(8.0);
         hint(
             ui,
-            "Wheel to zoom, right-drag to pan. Ctrl+Z undoes, Ctrl+Shift+Z redoes. Keys: V W D N R M C H pick tools.",
+            "Wheel to zoom, right-drag to pan. Ctrl+Z undoes, Ctrl+Shift+Z redoes. Keys: V W D N R T M C S H pick tools.",
         );
     }
 
@@ -3972,6 +4124,17 @@ impl PlanView {
         let mut e = self.edit.clone().unwrap();
         let level = l.id;
         let mut calibrate: Option<Id> = None;
+        let others: Vec<(Id, String)> = self
+            .doc
+            .iter()
+            .flat_map(|d| &d.plan.levels)
+            .filter(|x| x.id != level)
+            .map(|x| (x.id, x.name.clone()))
+            .collect();
+        let next = |leads| {
+            let plan = self.doc.as_ref().map(|d| &d.plan);
+            plan.and_then(|p| p.next_floor(level, leads))
+        };
         match &mut e {
             Entity::Wall(w) => {
                 heading(ui, "Wall");
@@ -4197,6 +4360,64 @@ impl PlanView {
                 let t = label.trim();
                 s.label = (!t.is_empty()).then(|| t.to_owned());
                 hint(ui, "Drag it to move it; it snaps to a wall face nearby.");
+            }
+            Entity::Stairs(s) => {
+                heading(ui, "Stairs");
+                if s.confirmed {
+                    hint(ui, "You've checked these.");
+                } else {
+                    hint(
+                        ui,
+                        "Drawn from the plan, so please check them: which way is up, where they turn and how many steps this floor shows.",
+                    );
+                    if btn(ui, "These are right").clicked() {
+                        s.confirmed = true;
+                    }
+                }
+                ui.add_space(6.0);
+                let was = s.leads;
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("From here").color(TEXT_2));
+                    ui.selectable_value(&mut s.leads, Leads::Up, "Up");
+                    ui.selectable_value(&mut s.leads, Leads::Down, "Down");
+                });
+                if s.leads != was {
+                    s.to = next(s.leads);
+                }
+                if !others.is_empty() {
+                    let name = |id: Option<Id>| {
+                        others
+                            .iter()
+                            .find(|o| Some(o.0) == id)
+                            .map_or("Not set".to_owned(), |o| o.1.clone())
+                    };
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("To").color(TEXT_2));
+                        egui::ComboBox::from_id_salt("stairs-to")
+                            .selected_text(name(s.to))
+                            .show_ui(ui, |ui| {
+                                for o in &others {
+                                    ui.selectable_value(&mut s.to, Some(o.0), &o.1);
+                                }
+                                ui.selectable_value(&mut s.to, None, "Not set");
+                            });
+                    });
+                }
+                ui.horizontal(|ui| {
+                    let label = egui::RichText::new("Steps")
+                        .font(theme::regular(12.5))
+                        .color(TEXT_2);
+                    ui.add_sized(vec2(96.0, 24.0), egui::Label::new(label));
+                    ui.add(egui::DragValue::new(&mut s.steps).range(1..=60).speed(0.1));
+                });
+                num(ui, "Width", &mut s.width, 300.0..=10000.0, " mm", 10.0);
+                hint(
+                    ui,
+                    "The arrow points the way you walk from this floor. Drag the dots to move the ends and turns.",
+                );
+                if btn(ui, "Swap top and bottom").clicked() {
+                    s.path.reverse();
+                }
             }
             Entity::Node(n) => {
                 heading(ui, "Joint");
@@ -4457,6 +4678,9 @@ fn draw_level(
             }
         }
     }
+    for s in &l.stairs {
+        draw_stairs(p, v, s, hot(s.id), editing && sel.contains(&s.id));
+    }
     // Camera cones under the walls.
     for c in l.cameras.iter().filter(|_| cones) {
         let cone = camera_cone(c, 24);
@@ -4605,6 +4829,73 @@ fn draw_level(
             let h = at + hv * 34.0;
             p.line_segment([at, h], Stroke::new(1.0, ACCENT));
             p.circle_filled(h, 5.0, ACCENT);
+        }
+    }
+}
+
+/// Stairs: their steps, and an arrow the way you walk from this floor.
+/// Dashed until someone has checked them. `handles` shows the path's points.
+fn draw_stairs(p: &egui::Painter, v: &View, s: &Stairs, hot: bool, handles: bool) {
+    let shape = s.shape();
+    let col = if hot { ACCENT } else { TEXT_3 };
+    let thin = Stroke::new(1.0, col);
+    let line = |a: Point, b: Point| {
+        let ends = [sp(v, a), sp(v, b)];
+        if s.confirmed {
+            p.line_segment(ends, thin);
+        } else {
+            p.add(Shape::dashed_line(&ends, thin, 4.0, 3.0));
+        }
+    };
+    for q in &shape.parts {
+        fill_poly(p, v, q, col.gamma_multiply(0.10));
+        // The sides; the ends are step edges, or open onto a landing.
+        line(q[0], q[1]);
+        line(q[3], q[2]);
+    }
+    for (a, b) in &shape.treads {
+        line(*a, *b);
+    }
+    let away: Vec<Pos2> = s.away().iter().map(|q| sp(v, *q)).collect();
+    let col = if hot { ACCENT } else { TEXT_2 };
+    let arrow = Stroke::new(1.5, col);
+    if let [.., a, z] = away[..] {
+        p.add(Shape::line(away.clone(), arrow));
+        p.circle_filled(away[0], 2.5, col);
+        let u = (z - a).normalized() * 7.0;
+        for side in [u.rot90(), -u.rot90()] {
+            p.line_segment([z, z - u + side * 0.6], arrow);
+        }
+        let word = match s.leads {
+            Leads::Up => "Up",
+            Leads::Down => "Down",
+        };
+        let text = if s.confirmed {
+            word.to_owned()
+        } else {
+            format!("{word}?")
+        };
+        // Beside the first step, back the way you come.
+        let back = (away[0] - away[1]).normalized();
+        let align = if back.x > 0.3 {
+            Align2::LEFT_CENTER
+        } else if back.x < -0.3 {
+            Align2::RIGHT_CENTER
+        } else {
+            Align2::CENTER_CENTER
+        };
+        p.text(
+            away[0] + back * 8.0,
+            align,
+            text,
+            theme::semibold(11.0),
+            col,
+        );
+    }
+    if handles {
+        for q in &s.path {
+            p.circle_filled(sp(v, *q), 5.0, ACCENT);
+            p.circle_stroke(sp(v, *q), 5.0, Stroke::new(1.0, BG));
         }
     }
 }

@@ -249,6 +249,7 @@ fn some_id(r: &mut Rng, l: &Level) -> Id {
     ids.extend(l.dimensions.iter().map(|e| e.id));
     ids.extend(l.cameras.iter().map(|e| e.id));
     ids.extend(l.sensors.iter().map(|e| e.id));
+    ids.extend(l.stairs.iter().map(|e| e.id));
     if ids.is_empty() || r.below(20) == 0 {
         return Id(r.next() % 1000); // sometimes a missing one
     }
@@ -266,7 +267,7 @@ fn random_command(r: &mut Rng, p: &Plan) -> Command {
             End::At(r.point())
         }
     };
-    match r.below(18) {
+    match r.below(20) {
         0..=2 => Command::AddWall {
             level,
             id: None,
@@ -386,6 +387,16 @@ fn random_command(r: &mut Rng, p: &Plan) -> Command {
                 level,
                 name: "Upstairs".into(),
             },
+        },
+        18 | 19 => Command::AddStairs {
+            level,
+            id: None,
+            path: (0..r.below(5)).map(|_| r.point()).collect(),
+            width: 900.0,
+            steps: r.below(20) as u32,
+            leads: [Leads::Up, Leads::Down][r.below(2)],
+            to: (r.below(2) == 0).then(|| p.levels[r.below(p.levels.len())].id),
+            confirmed: false,
         },
         17 => Command::PlaceSensor {
             level,
@@ -706,4 +717,71 @@ fn sensors_snap_to_the_near_wall_face() {
     assert_eq!(s.wall, None);
     assert_eq!(s.at, pt(1000.0, 1000.0));
     assert_eq!(snap::sensor_spot(l, pt(4500.0, 10.0), 300.0).wall, None);
+}
+
+#[test]
+fn stairs_are_added_checked_and_undone() {
+    let mut p = Plan::default();
+    let ground = p.levels[0].id;
+    p.apply(&Command::AddLevel {
+        id: Some(Id(50)),
+        name: "First".into(),
+    })
+    .unwrap();
+    assert_eq!(p.next_floor(ground, Leads::Up), Some(Id(50)));
+    assert_eq!(p.next_floor(ground, Leads::Down), None);
+    assert_eq!(p.next_floor(Id(50), Leads::Down), Some(ground));
+    let add = |path: Vec<Point>, steps, to| Command::AddStairs {
+        level: ground,
+        id: Some(Id(60)),
+        path,
+        width: 900.0,
+        steps,
+        leads: Leads::Up,
+        to,
+        confirmed: false,
+    };
+    let path = vec![pt(0.0, 0.0), pt(3000.0, 0.0)];
+    let before = p.clone();
+    for bad in [
+        add(vec![pt(0.0, 0.0)], 9, None),
+        add(vec![pt(0.0, 0.0), pt(5.0, 0.0)], 9, None),
+        add(path.clone(), 0, None),
+        add(path.clone(), 9, Some(ground)),
+        add(path.clone(), 9, Some(Id(999))),
+    ] {
+        assert!(p.apply(&bad).is_err(), "{bad:?}");
+        assert_eq!(p, before);
+    }
+    let undo = p.apply(&add(path, 9, Some(Id(50)))).unwrap();
+    p.apply(&Command::MoveEntities {
+        level: ground,
+        ids: vec![Id(60)],
+        by: pt(10.0, 20.0),
+    })
+    .unwrap();
+    assert_eq!(p.levels[0].stairs[0].path[1], pt(3010.0, 20.0));
+    // Deleting the floor above leaves stairs you can still confirm.
+    p.apply(&Command::DeleteLevel { level: Id(50) }).unwrap();
+    assert!(
+        argus_plan::validate::validate(&p)[0]
+            .message
+            .contains("gone")
+    );
+    let mut s = p.levels[0].stairs[0].clone();
+    s.confirmed = true;
+    p.apply(&Command::UpdateEntity {
+        level: ground,
+        entity: Entity::Stairs(s),
+    })
+    .unwrap();
+    p.apply(&undo).unwrap();
+    assert!(p.levels[0].stairs.is_empty());
+    // Plans from before stairs still load.
+    let json = serde_json::to_value(&p).unwrap();
+    assert!(json["levels"][0].get("stairs").is_none());
+    assert_eq!(
+        serde_json::from_value::<Plan>(json).unwrap().levels,
+        p.levels
+    );
 }

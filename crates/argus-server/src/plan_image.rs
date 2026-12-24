@@ -191,6 +191,22 @@ impl PlanImage {
                 );
             }
         }
+        for s in &b.stairs {
+            let c = Rgb([170, 0, 200]);
+            for w in s.path.windows(2) {
+                line(&mut img, to(w[0]), to(w[1]), 1.5, c);
+            }
+            // An arrowhead at the top.
+            if let [.., a, z] = s.path[..] {
+                let (a, z) = (to(a), to(z));
+                let turn = (z[1] - a[1]).atan2(z[0] - a[0]);
+                for side in [2.6, -2.6] {
+                    let t: f64 = turn + side;
+                    let q = [z[0] + 12.0 * t.cos(), z[1] + 12.0 * t.sin()];
+                    line(&mut img, z, q, 1.5, c);
+                }
+            }
+        }
         for (i, r) in b.rooms.iter().enumerate() {
             label(&mut img, to(r.at), i as u32 + 1, 3, Rgb([200, 0, 40]));
         }
