@@ -1,6 +1,6 @@
 //! The Alerts panel: this device's notifications, the daily brief, alert
 //! rules (the main token adds, edits, tests and deletes them; phones see
-//! them) and recent alerts.
+//! them) and the notifications sent lately, each opening in full.
 
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -32,6 +32,7 @@ fn btn(ui: &mut egui::Ui, label: &str, key: &str) -> egui::Response {
 #[derive(Default)]
 struct Shared {
     rules: Vec<Value>,
+    /// Notifications sent to us, newest first.
     log: Vec<Value>,
     brief: Value,
     push: Option<String>,
@@ -42,7 +43,8 @@ struct Shared {
 }
 
 pub enum AlertAction {
-    Replay { camera: String, t_ms: f64 },
+    /// Show this notification in full.
+    Open(String),
 }
 
 /// A rule's filter being edited, as text fields.
@@ -183,12 +185,12 @@ impl Alerts {
                 }
             };
             let rules = get("/api/alerts/rules").await;
-            let log = get("/api/alerts/log").await;
+            let log = get("/api/notes").await;
             let brief = get("/api/brief").await;
             let push = push_call("state", None).await.ok();
             let mut s = sh.borrow_mut();
             s.rules = rules["rules"].as_array().cloned().unwrap_or_default();
-            s.log = log["log"].as_array().cloned().unwrap_or_default();
+            s.log = log["notes"].as_array().cloned().unwrap_or_default();
             s.brief = brief;
             s.push = push;
             ctx.request_repaint();
@@ -477,7 +479,7 @@ impl Alerts {
                 }
 
                 // Recent alerts.
-                section(ui, "Recent alerts");
+                section(ui, "Recent notifications");
                 let log = self.shared.borrow().log.clone();
                 if log.is_empty() {
                     ui.label(egui::RichText::new("None yet.").color(TEXT_3));
@@ -489,21 +491,17 @@ impl Alerts {
                                 "{} · {} — {}",
                                 when(f["at_ms"].as_f64().unwrap_or(0.0)),
                                 f["title"].as_str().unwrap_or(""),
-                                f["body"].as_str().unwrap_or("")
+                                f["text"].as_str().unwrap_or("").lines().next().unwrap_or("")
                             ))
                             .font(theme::regular(12.5))
                             .color(TEXT),
                         )
+                        .truncate()
                         .sense(Sense::click()),
                     );
                     BUTTONS.with(|b| b.borrow_mut().push((format!("alert-{i}"), [r.rect.min.x, r.rect.min.y, r.rect.width(), r.rect.height()])));
                     if r.clicked() {
-                        // The event's time is in the log entry's url-less
-                        // data: replay from when it fired.
-                        action = Some(AlertAction::Replay {
-                            camera: f["camera"].as_str().unwrap_or("").into(),
-                            t_ms: f["at_ms"].as_f64().unwrap_or(0.0) - 10_000.0,
-                        });
+                        action = f["id"].as_str().map(|id| AlertAction::Open(id.into()));
                     }
                 }
             });

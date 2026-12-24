@@ -460,6 +460,7 @@ impl Reminders {
                         body: r.text.clone(),
                         url: "/?today".into(),
                         tag: format!("reminder-{}", r.id),
+                        ..Default::default()
                     };
                     match (&r.person, &devices) {
                         (Some(p), Some(d)) => {

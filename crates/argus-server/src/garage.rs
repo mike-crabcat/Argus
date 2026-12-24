@@ -1361,6 +1361,7 @@ impl Garage {
                             body,
                             url: "/?garage=1".into(),
                             tag: "garage".into(),
+                            ..Default::default()
                         };
                         tokio::spawn(async move {
                             n.send(&note, None).await;

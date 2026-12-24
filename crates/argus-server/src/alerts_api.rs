@@ -10,6 +10,9 @@
 //!   model), `PUT /api/alerts/rules/{id}`, `DELETE /api/alerts/rules/{id}`,
 //!   `POST /api/alerts/rules/{id}/test` (main token): edit, and try a rule
 //!   on the last 24 h of events.
+//! * `GET /api/notes`, `GET /api/notes/{id}`: what the caller was sent,
+//!   newest first, and one in full with its event (`event`: summary,
+//!   stills) if it is about one. Nobody sees another phone's reminders.
 //! * `GET /api/brief`, `POST /api/brief/run` (main token).
 
 use std::sync::Arc;
@@ -140,6 +143,7 @@ pub async fn push_test(
                 body: "Notifications work on this device.".into(),
                 url: "/".into(),
                 tag: "test".into(),
+                ..Default::default()
             },
             Some(dev.as_deref()),
         )
@@ -172,6 +176,56 @@ pub async fn alert_log(State(st): State<AppState>) -> Response {
         }
         Err(r) => *r,
     }
+}
+
+fn note_json(n: &crate::push::notes::Note) -> serde_json::Value {
+    json!({
+        "id": n.id,
+        "at_ms": n.at_ms,
+        "title": n.title,
+        "text": n.text,
+        "url": n.url,
+        "camera": n.camera,
+    })
+}
+
+pub async fn list_notes(
+    State(st): State<AppState>,
+    device: Option<axum::Extension<DeviceId>>,
+) -> Response {
+    let a = match state(&st) {
+        Ok(a) => a,
+        Err(r) => return *r,
+    };
+    let dev = device.map(|d| d.0.0);
+    let notes = a.notifier.notes.recent(dev.as_deref(), 30);
+    Json(json!({"notes": notes.iter().map(note_json).collect::<Vec<_>>()})).into_response()
+}
+
+pub async fn get_note(
+    State(st): State<AppState>,
+    device: Option<axum::Extension<DeviceId>>,
+    Path(id): Path<String>,
+) -> Response {
+    let a = match state(&st) {
+        Ok(a) => a,
+        Err(r) => return *r,
+    };
+    let dev = device.map(|d| d.0.0);
+    let Some(n) = a.notifier.notes.get(&id, dev.as_deref()) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let mut v = note_json(&n);
+    // Looked up now, not when it was sent: the picture and summary of a
+    // doorbell ring come after its notification.
+    if let (Some(e), Some(rec)) = (n.event, &st.recordings) {
+        let row = rec.index.lock().unwrap().event(e).ok().flatten();
+        if let Some(row) = row {
+            let stills = crate::stills::StillStore::new(&rec.root);
+            v["event"] = crate::search::event_json(&row, &stills);
+        }
+    }
+    Json(v).into_response()
 }
 
 #[derive(Deserialize)]

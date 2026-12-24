@@ -394,10 +394,29 @@ pub struct Engine {
     pub stills: StillStore,
     pub tz: chrono_tz::Tz,
     pub last_id: i64,
-    /// Events waiting for stills before their check: (rule, event, due).
+    /// Events waiting for stills before their check or description: (rule, event, due).
     pub pending: Vec<(String, EventRow, i64)>,
     /// Cameras' `context` lines from the config.
     pub contexts: std::collections::HashMap<String, String>,
+}
+
+/// A notification waits at most this long for its description.
+const DESCRIBE_WAIT: Duration = Duration::from_secs(8);
+
+/// "Person on the doorbell camera, 12:34".
+fn headline(label: &str, camera: &str, local: &str) -> String {
+    let mut c = label.chars();
+    let label: String = c
+        .next()
+        .map(|f| f.to_uppercase().chain(c).collect())
+        .unwrap_or_else(|| "Something".into());
+    let camera = camera.replace(['_', '-'], " ");
+    let camera = camera.trim();
+    if camera.to_lowercase().ends_with("camera") {
+        format!("{label} on the {camera}, {local}")
+    } else {
+        format!("{label} on the {camera} camera, {local}")
+    }
 }
 
 /// Stills are taken up to 5 s in.
@@ -426,6 +445,10 @@ impl Engine {
         }
     }
 
+    fn can_describe(&self) -> bool {
+        self.agent.as_ref().is_some_and(|h| h.agent.is_ok())
+    }
+
     fn cooled(&self, rule_id: &str, now_ms: i64) -> bool {
         self.rules.get(rule_id).is_some_and(|r| {
             r.last_fired_ms
@@ -440,15 +463,18 @@ impl Engine {
             .single()
             .map(|t| t.format("%H:%M").to_string())
             .unwrap_or_default();
-        let body = match &answer {
-            Some(a) => format!("{} on {} at {local}. {a}", e.label, e.camera),
-            None => format!("{} on {} at {local}.", e.label, e.camera),
-        };
+        let answer = answer.filter(|a| !a.trim().is_empty());
+        // What was seen, or failing that which rule it was.
+        let rule_line = format!("Your alert: {}", rule.text);
+        let body = answer.clone().unwrap_or_else(|| rule_line.clone());
         let n = Notification {
-            title: rule.text.clone(),
-            body: body.clone(),
+            title: headline(&e.label, &e.camera, &local),
+            body: crate::push::notes::shorten(&body, 240),
+            full: answer.as_ref().map(|a| format!("{a}\n\n{rule_line}")),
             url: replay_url(&e.camera, e.start_ms),
             tag: format!("rule-{}", rule.id),
+            camera: Some(e.camera.clone()),
+            event: Some(e.id),
         };
         let sent = self.notifier.send(&n, None).await;
         info!(rule = %rule.id, event = e.id, web_push = sent.web_push, "alert fired");
@@ -463,22 +489,62 @@ impl Engine {
         });
     }
 
-    /// Asks the rule's question about the event's stills. None: no.
-    async fn ask(&self, question: &str, e: &EventRow) -> Result<Option<String>, AgentError> {
-        let agent = self
-            .agent
-            .as_ref()
-            .and_then(|h| h.agent.as_ref().ok())
-            .ok_or(AgentError::NotConfigured)?;
+    /// One sentence on what the event's stills show, for a rule with no
+    /// question of its own. None if there is no summary, model, still or
+    /// time for it: the alert then goes out without.
+    async fn describe(&self, e: &EventRow) -> Option<String> {
+        let known = self.index.lock().unwrap().event(e.id).ok().flatten();
+        if let Some(s) = known.and_then(|k| k.summary) {
+            return Some(s.summary);
+        }
+        if self.stills.list(e.id).is_empty() {
+            return None;
+        }
+        let agent = self.agent.as_ref()?.agent.as_ref().ok()?;
+        let tool = Tool {
+            spec: ToolSpec {
+                name: "describe".into(),
+                description: "Say what the pictures show.".into(),
+                parameters: json!({"type": "object", "properties": {
+                    "text": {"type": "string", "description": "One plain, short sentence: who or what, doing what, where."}
+                }, "required": ["text"]}),
+            },
+            run: Box::new(|a: &Value| ToolOutcome::Finish(a.clone())),
+        };
+        let run = agent.run(RunSpec {
+            kind: "alert-describe".into(),
+            camera: Some(e.camera.clone()),
+            system: "You describe home security camera pictures for a phone alert. Say only what \
+                     is visible; don't guess who people are. Call describe once."
+                .into(),
+            user: self.pictures(e, "What do the pictures show?").await,
+            tools: vec![tool],
+        });
+        match tokio::time::timeout(DESCRIBE_WAIT, run).await {
+            Ok(Ok(out)) => out.result?["text"]
+                .as_str()
+                .map(|t| t.trim().to_owned())
+                .filter(|t| !t.is_empty()),
+            Ok(Err(why)) => {
+                warn!(event = e.id, "describing an alert: {why}");
+                None
+            }
+            Err(_) => {
+                warn!(event = e.id, "describing an alert took too long");
+                None
+            }
+        }
+    }
+
+    /// The event for the model: what the camera saw, `ask`, and up to
+    /// three stills.
+    async fn pictures(&self, e: &EventRow, ask: &str) -> Vec<Part> {
         let about = match self.contexts.get(&e.camera) {
             Some(c) => format!(" (it looks at: {c})"),
             None => String::new(),
         };
         let mut user = vec![Part::Text {
-            text: format!(
-                "Camera {}{about} saw: {}. Question: {question}",
-                e.camera, e.label
-            ),
+            text: format!("Camera {}{about} saw: {}. {ask}", e.camera, e.label),
         }];
         for n in self.stills.list(e.id).into_iter().take(3) {
             if let Some(b) = self.stills.for_model(e.id, n).await {
@@ -488,13 +554,24 @@ impl Engine {
                 });
             }
         }
+        user
+    }
+
+    /// Asks the rule's question about the event's stills. None: no.
+    async fn ask(&self, question: &str, e: &EventRow) -> Result<Option<String>, AgentError> {
+        let agent = self
+            .agent
+            .as_ref()
+            .and_then(|h| h.agent.as_ref().ok())
+            .ok_or(AgentError::NotConfigured)?;
+        let user = self.pictures(e, &format!("Question: {question}")).await;
         let tool = Tool {
             spec: ToolSpec {
                 name: "answer".into(),
                 description: "Answer the question.".into(),
                 parameters: json!({"type": "object", "properties": {
                     "yes": {"type": "boolean"},
-                    "reason": {"type": "string", "description": "A few words on what you see."}
+                    "reason": {"type": "string", "description": "One plain, short sentence on what you see: who or what, doing what, where."}
                 }, "required": ["yes"]}),
             },
             run: Box::new(|a: &Value| ToolOutcome::Finish(a.clone())),
@@ -538,7 +615,8 @@ impl Engine {
                 {
                     continue;
                 }
-                if r.filter.check.is_some() {
+                // With a model, wait for stills: to ask, or to describe.
+                if r.filter.check.is_some() || self.can_describe() {
                     self.pending
                         .push((r.id.clone(), e.clone(), e.start_ms + STILLS_READY_MS));
                 } else {
@@ -558,7 +636,12 @@ impl Engine {
             if !r.enabled || self.cooled(&rid, now_ms) {
                 continue;
             }
-            let q = r.filter.check.clone().unwrap_or_default();
+            let Some(q) = r.filter.check.clone() else {
+                let seen = self.describe(&e).await;
+                self.fire(&r, &e, seen, now_ms).await;
+                fired += 1;
+                continue;
+            };
             match self.ask(&q, &e).await {
                 Ok(Some(reason)) => {
                     self.fire(&r, &e, Some(reason), now_ms).await;
@@ -664,6 +747,18 @@ mod tests {
             .is_err()
         );
         assert_eq!(f.describe(), "person on doorbell, 22:00–06:00, Fri");
+    }
+
+    #[test]
+    fn headlines_read_like_a_sentence() {
+        assert_eq!(
+            headline("person", "back_yard", "12:34"),
+            "Person on the back yard camera, 12:34"
+        );
+        assert_eq!(
+            headline("vehicle", "Front camera", "07:05"),
+            "Vehicle on the Front camera, 07:05"
+        );
     }
 
     #[test]

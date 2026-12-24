@@ -189,7 +189,8 @@ a filter (cameras, detections, a local time window, days, and optionally a
 question to ask of the event's stills) that you can see and edit. New
 events are matched against the filter; the model is only asked the rule's
 question, under the spending cap. Each rule fires at most once per
-cooldown; a notification opens the viewer at that event's replay. "Test
+cooldown; a notification opens in full, with the event's picture and a button
+to its replay. "Test
 on last 24 h" shows when a rule would have fired. Only the main token can
 change rules. Alerts can also go to an ntfy topic (`[alerts.ntfy]`).
 

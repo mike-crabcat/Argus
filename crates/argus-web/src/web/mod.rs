@@ -9,6 +9,7 @@ mod garage;
 mod garage_setup;
 mod lists;
 mod nav;
+mod note;
 mod phones;
 mod plan;
 mod plans;
@@ -145,7 +146,7 @@ pub(crate) fn ws_url(path: &str, token: Option<&str>) -> String {
     }
 }
 
-fn urlencode(s: &str) -> String {
+pub(crate) fn urlencode(s: &str) -> String {
     js_sys::encode_uri_component(s).into()
 }
 
