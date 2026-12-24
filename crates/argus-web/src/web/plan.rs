@@ -129,6 +129,22 @@ pub enum Tool {
     Scale,
 }
 
+/// A floor on screen.
+struct Floor {
+    level: Level,
+    /// The map's view, moved to where this floor is.
+    view: View,
+    /// Its extent, in its own coordinates.
+    bounds: Option<(Point, Point)>,
+}
+
+impl Floor {
+    fn rect(&self) -> Option<Rect> {
+        self.bounds
+            .map(|(lo, hi)| Rect::from_two_pos(sp(&self.view, lo), sp(&self.view, hi)))
+    }
+}
+
 /// What the map writes in the rooms.
 #[derive(Clone, Copy, PartialEq)]
 struct Labels {
@@ -354,6 +370,8 @@ pub struct PlanView {
     layer_chosen: bool,
     /// What rooms are labelled with, remembered on this device.
     labels: Labels,
+    /// Whether the floors were stacked when the view was fitted.
+    stacked: bool,
     card: Option<Card>,
     /// The card's history: (device, kind, points).
     history: Option<History>,
@@ -429,6 +447,7 @@ impl PlanView {
             layer: None,
             layer_chosen: false,
             labels: Labels::stored(),
+            stacked: false,
             card: None,
             history: None,
             sensor_rows: Vec::new(),
@@ -710,6 +729,69 @@ impl PlanView {
         self.level.and_then(|id| plan.level(id))
     }
 
+    /// The floors the map shows together, lowest first: all with something
+    /// on them. When there's nothing at all, the current one.
+    fn shown_levels(&self) -> Vec<&Level> {
+        let drawn: Vec<&Level> = self.doc.iter().flat_map(|d| &d.plan.levels).collect();
+        let drawn: Vec<&Level> = drawn
+            .into_iter()
+            .filter(|l| plandoc::bounds(l, false).is_some())
+            .collect();
+        if drawn.is_empty() {
+            self.level().into_iter().collect()
+        } else {
+            drawn
+        }
+    }
+
+    /// Where the floors go on the map (not when editing).
+    fn sheet(&self) -> Option<plandoc::Sheet> {
+        let boxes: Vec<_> = self
+            .shown_levels()
+            .iter()
+            .filter_map(|l| plandoc::bounds(l, false))
+            .collect();
+        plandoc::arrange(&boxes, self.canvas.width(), self.canvas.height())
+    }
+
+    /// What's on screen: the level being edited, or else every floor.
+    fn floors(&self) -> Vec<Floor> {
+        let Some(view) = self.view else {
+            return Vec::new();
+        };
+        let floor = |l: &Level, view| Floor {
+            level: l.clone(),
+            view,
+            bounds: plandoc::bounds(l, false),
+        };
+        match self.sheet().filter(|_| !self.editing) {
+            Some(s) => self
+                .shown_levels()
+                .into_iter()
+                .zip(&s.offsets)
+                .map(|(l, by)| floor(l, view.shifted(*by)))
+                .collect(),
+            None => self.level().map(|l| floor(l, view)).into_iter().collect(),
+        }
+    }
+
+    /// Zooms the map to one of its floors.
+    fn fit_floor(&mut self, id: Id) {
+        let Some(s) = self.sheet() else { return };
+        let to = self
+            .shown_levels()
+            .iter()
+            .zip(&s.offsets)
+            .find(|(l, _)| l.id == id)
+            .and_then(|(l, by)| {
+                let (lo, hi) = plandoc::bounds(l, false)?;
+                Some((pt(lo.x + by.x, lo.y + by.y), pt(hi.x + by.x, hi.y + by.y)))
+            });
+        if let Some((lo, hi)) = to {
+            self.fit_to(lo, hi);
+        }
+    }
+
     fn level_id(&self) -> Id {
         self.level.unwrap_or(Id(0))
     }
@@ -784,9 +866,24 @@ impl PlanView {
     }
 
     fn ensure_bg(&mut self, ctx: &egui::Context) {
-        let Some(bg) = self.level().and_then(|l| l.background.clone()) else {
-            return;
+        let wanted: Vec<Background> = if self.editing {
+            self.level()
+                .and_then(|l| l.background.clone())
+                .into_iter()
+                .collect()
+        } else {
+            self.shown_levels()
+                .iter()
+                .filter_map(|l| l.background.clone())
+                .filter(|b| b.opacity > 0.0)
+                .collect()
         };
+        for bg in wanted {
+            self.load_bg(bg, ctx);
+        }
+    }
+
+    fn load_bg(&mut self, bg: Background, ctx: &egui::Context) {
         if self.bgs.contains_key(&bg.asset) || !self.bg_loading.insert(bg.asset.clone()) {
             return;
         }
@@ -811,6 +908,7 @@ impl PlanView {
     pub fn stats(&self) -> serde_json::Value {
         let d = self.doc.as_ref();
         let l = self.level();
+        let floors = self.floors();
         let sensors_stats = serde_json::json!({
             "loaded": self.sensors.is_some(),
             "devices": self.sensors.as_ref().map_or(0, |s| s.sensors.len()),
@@ -820,14 +918,14 @@ impl PlanView {
             "dragging": self.drag_device,
             "card": self.card.as_ref().map(|c| c.ieee.clone()),
             "rows": self.sensor_rows,
-            "on_screen": self.level().zip(self.view).map(|(l, v)| l.sensors.iter().map(|s| {
-                let p = sp(&v, s.at);
+            "on_screen": floors.iter().flat_map(|f| f.level.sensors.iter().map(|s| {
+                let p = sp(&f.view, s.at);
                 serde_json::json!({ "device": s.device, "x": p.x, "y": p.y })
-            }).collect::<Vec<_>>()),
-            "rooms_on_screen": self.level().zip(self.view).map(|(l, v)| l.rooms.iter().map(|r| {
-                let p = sp(&v, r.at);
-                serde_json::json!({ "room": r.name, "x": p.x, "y": p.y })
-            }).collect::<Vec<_>>()),
+            })).collect::<Vec<_>>(),
+            "rooms_on_screen": floors.iter().flat_map(|f| f.level.rooms.iter().map(|r| {
+                let p = sp(&f.view, r.at);
+                serde_json::json!({ "room": r.name, "level": f.level.id.0, "x": p.x, "y": p.y })
+            })).collect::<Vec<_>>(),
         });
         serde_json::json!({
             "loaded": d.is_some(),
@@ -867,10 +965,14 @@ impl PlanView {
                 "x": p.x, "y": p.y, "camera": self.events[*i].camera, "label": self.events[*i].label,
                 "start_ms": self.events[*i].start_ms,
             })).collect::<Vec<_>>(),
-            "cameras_on_screen": self.level().zip(self.view).map(|(l, v)| l.cameras.iter().map(|c| {
-                let p = sp(&v, c.at);
+            "cameras_on_screen": floors.iter().flat_map(|f| f.level.cameras.iter().map(|c| {
+                let p = sp(&f.view, c.at);
                 serde_json::json!({ "camera": c.camera, "x": p.x, "y": p.y })
-            }).collect::<Vec<_>>()),
+            })).collect::<Vec<_>>(),
+            "floors": floors.iter().map(|f| serde_json::json!({
+                "name": f.level.name,
+                "rect": f.rect().map(|r| [r.min.x, r.min.y, r.width(), r.height()]),
+            })).collect::<Vec<_>>(),
             "window": WINDOWS[self.window].0,
             "paths": self.paths_stats(),
             "calibrating": self.calib.as_ref().map(|k| serde_json::json!({
@@ -965,6 +1067,10 @@ impl PlanView {
                 ctx.request_repaint_after(std::time::Duration::from_millis(500));
             }
         }
+        // Resized, and the floors now fit better the other way.
+        if !self.editing && self.sheet().is_some_and(|s| s.stacked != self.stacked) {
+            self.view = None;
+        }
         if self.view.is_none() {
             self.fit();
         }
@@ -1021,6 +1127,10 @@ impl PlanView {
     }
 
     fn set_editing(&mut self, on: bool) {
+        // The editor has one floor, the map all of them.
+        if on != self.editing && self.shown_levels().len() > 1 {
+            self.view = None;
+        }
         self.editing = on;
         self.calib = None;
         self.tool = Tool::Select;
@@ -1082,10 +1192,21 @@ impl PlanView {
         if r.width() < 10.0 {
             return;
         }
-        let (lo, hi) = self
-            .level()
-            .and_then(|l| plandoc::bounds(l, false))
+        let sheet = self.sheet().filter(|_| !self.editing);
+        self.stacked = sheet.as_ref().is_some_and(|s| s.stacked);
+        let (lo, hi) = sheet
+            .map(|s| (s.min, s.max))
+            .or_else(|| self.level().and_then(|l| plandoc::bounds(l, false)))
             .unwrap_or((pt(-2000.0, -2000.0), pt(18000.0, 13000.0)));
+        self.fit_to(lo, hi);
+    }
+
+    fn fit_to(&mut self, lo: Point, hi: Point) {
+        let mut r = self.canvas;
+        // Stacked floors reach the bottom: keep them off the events legend.
+        if self.stacked {
+            r.max.y -= 52.0;
+        }
         // Phones get the plan as large as fits.
         let floor = if self.editing {
             40.0
@@ -1110,18 +1231,23 @@ impl PlanView {
         let id = ui.scope_id().with("planbar");
         let mut x = bar.left() + 12.0;
         // Levels.
-        let levels: Vec<(Id, String)> = self
-            .doc
-            .as_ref()
-            .map(|d| {
-                d.plan
-                    .levels
-                    .iter()
-                    .map(|l| (l.id, l.name.clone()))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let named = |l: &Level| (l.id, l.name.clone());
+        let levels: Vec<(Id, String)> = if self.editing {
+            let plan = self.doc.as_ref().map(|d| &d.plan);
+            plan.iter().flat_map(|p| &p.levels).map(named).collect()
+        } else {
+            self.shown_levels().into_iter().map(named).collect()
+        };
+        let together = !self.editing && levels.len() > 1;
         for (lid, name) in &levels {
+            // The map shows every floor: a pill zooms to one, Fit back out.
+            if together {
+                if pill(ui, &p, &mut x, cy, name, false, id.with(lid.0)).clicked() {
+                    self.level = Some(*lid);
+                    self.fit_floor(*lid);
+                }
+                continue;
+            }
             let on = Some(*lid) == self.level;
             if pill(ui, &p, &mut x, cy, name, on, id.with(lid.0)).clicked() && !on {
                 self.level = Some(*lid);
@@ -1618,8 +1744,9 @@ impl PlanView {
         if self.editing {
             draw_grid(&p, &view, canvas);
         }
-        let level = self.level().cloned();
-        if let Some(l) = &level {
+        let floors = self.floors();
+        for f in &floors {
+            let (l, view) = (&f.level, f.view);
             if let Some(bg) = &l.background
                 && let Some(t) = self.bgs.get(&bg.asset)
             {
@@ -1654,19 +1781,30 @@ impl PlanView {
             self.draw_sensors(&p, &view, l, &hot, hover);
             self.draw_calib_plan(&p, &view);
         }
-        if !self.editing
-            && let Some(l) = &level
-        {
-            if !self.live {
-                self.draw_events(&p, &view, l, canvas, pointer);
+        if !self.editing && !floors.is_empty() {
+            if floors.len() > 1 {
+                for f in &floors {
+                    if let Some(r) = f.rect() {
+                        p.text(
+                            r.min - vec2(0.0, 12.0),
+                            Align2::LEFT_BOTTOM,
+                            &f.level.name,
+                            theme::semibold(13.0),
+                            TEXT,
+                        );
+                    }
+                }
             }
-            self.draw_paths(&p, &view, l.id);
+            if !self.live {
+                self.draw_events(&p, &floors, canvas, pointer);
+            }
+            self.draw_paths(&p, &floors);
             if resp.clicked()
                 && let Some(at) = resp.interact_pointer_pos()
                 && !self.card_rect.is_some_and(|r| r.contains(at))
                 && !self.tap_path(at)
             {
-                self.map_tap(&view, l, at);
+                self.map_tap(&floors, at);
             }
             self.draw_card(&p, canvas);
             if canvas.width() < 640.0 {
@@ -1728,8 +1866,7 @@ impl PlanView {
     fn draw_events(
         &mut self,
         p: &egui::Painter,
-        view: &View,
-        l: &Level,
+        floors: &[Floor],
         canvas: Rect,
         pointer: Option<Pos2>,
     ) {
@@ -1737,12 +1874,16 @@ impl PlanView {
         let now = super::now_us() as f64 / 1000.0;
         let window = WINDOWS[self.window].1;
         let mut counts: Vec<(String, usize)> = Vec::new();
-        for c in &l.cameras {
+        let cameras = || {
+            floors
+                .iter()
+                .flat_map(|f| f.level.cameras.iter().map(|c| (c, sp(&f.view, c.at))))
+        };
+        for (c, at) in cameras() {
             let mut idx: Vec<usize> = (0..self.events.len())
                 .filter(|&i| self.events[i].camera == c.camera)
                 .collect();
             idx.sort_by_key(|&i| std::cmp::Reverse(self.events[i].start_ms));
-            let at = sp(view, c.at);
             const MAX: usize = 24;
             for (k, &i) in idx.iter().take(MAX).enumerate() {
                 let e = &self.events[i];
@@ -1820,10 +1961,9 @@ impl PlanView {
                 None => line,
             })
         } else {
-            l.cameras
-                .iter()
-                .find(|c| sp(view, c.at).distance(ptr) < 14.0)
-                .map(|c| format!("{} · tap for live view", c.camera))
+            cameras()
+                .find(|(_, at)| at.distance(ptr) < 14.0)
+                .map(|(c, _)| format!("{} · tap for live view", c.camera))
         };
         if let Some(t) = text {
             p.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -1848,7 +1988,7 @@ impl PlanView {
 
     /// A tap on the map: an event marker opens replay there, a camera its
     /// live view.
-    fn map_tap(&mut self, view: &View, l: &Level, at: Pos2) {
+    fn map_tap(&mut self, floors: &[Floor], at: Pos2) {
         // Fingers are blunt: a little more slack than the mouse hint.
         let marker = self
             .markers
@@ -1863,6 +2003,13 @@ impl PlanView {
             });
             return;
         }
+        // The floor tapped, or the nearest.
+        let away = |f: &&Floor| f.rect().map_or(f32::INFINITY, |r| r.distance_to_pos(at));
+        let Some(Floor { level: l, view, .. }) =
+            floors.iter().min_by(|a, b| away(a).total_cmp(&away(b)))
+        else {
+            return;
+        };
         if let Some(c) = l
             .cameras
             .iter()
@@ -2121,7 +2268,15 @@ impl PlanView {
         else {
             return;
         };
-        let Some(l) = self.level().cloned() else {
+        // The floor the sensor is on.
+        let on = |l: &&&Level| l.sensors.iter().any(|x| x.device == s.ieee);
+        let Some(l) = self
+            .shown_levels()
+            .iter()
+            .find(on)
+            .map(|l| (*l).clone())
+            .or_else(|| self.level().cloned())
+        else {
             return;
         };
         let band = self.sensors.as_ref().map(|x| x.band).unwrap_or_default();

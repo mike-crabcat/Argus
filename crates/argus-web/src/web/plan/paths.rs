@@ -3,11 +3,10 @@
 //! age, with a dot where it was last seen; tapping a path replays it from
 //! its start. Live mode shows only what is moving now, polled every second.
 
-use argus_plan::{Id, Point, pt};
+use argus_plan::{Point, pt};
 use eframe::egui::{self, Color32, Pos2, Stroke};
 
-use super::{MapAction, Msg, PlanView, WINDOWS, label_color, sp};
-use crate::plandoc::View;
+use super::{Floor, MapAction, Msg, PlanView, WINDOWS, label_color, sp};
 use crate::web::send;
 
 /// A track's path on the plan.
@@ -84,7 +83,7 @@ impl PlanView {
     }
 
     /// Draws the paths on `level`; remembers them for taps.
-    pub(super) fn draw_paths(&mut self, p: &egui::Painter, view: &View, level: Id) {
+    pub(super) fn draw_paths(&mut self, p: &egui::Painter, floors: &[Floor]) {
         self.path_hits.clear();
         let now = crate::web::now_us() / 1000;
         let window = if self.live {
@@ -93,9 +92,14 @@ impl PlanView {
             WINDOWS[self.window].1
         };
         for (i, t) in self.tracks.iter().enumerate() {
-            if t.level.is_some_and(|l| l != level.0) {
+            // Without a level: on the lowest floor.
+            let floor = match t.level {
+                Some(l) => floors.iter().find(|f| f.level.id.0 == l),
+                None => floors.first(),
+            };
+            let Some(Floor { view, .. }) = floor else {
                 continue;
-            }
+            };
             if self.live && now - t.end_ms > LIVE_MS {
                 continue;
             }
