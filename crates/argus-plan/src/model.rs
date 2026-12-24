@@ -64,6 +64,8 @@ pub struct Level {
     pub cameras: Vec<CameraPlacement>,
     #[serde(default)]
     pub sensors: Vec<SensorPlacement>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stairs: Vec<Stairs>,
     #[serde(default)]
     pub background: Option<Background>,
 }
@@ -216,6 +218,34 @@ pub struct SensorPlacement {
     pub label: Option<String>,
 }
 
+/// Which way stairs go from the floor they are drawn on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Leads {
+    Up,
+    Down,
+}
+
+/// Stairs, as far as this floor's plan shows them. The other floor has its
+/// own.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+pub struct Stairs {
+    pub id: Id,
+    /// The middle of the stairs from the bottom step to the top one,
+    /// walking up. Each corner is a landing as deep as the stairs are wide.
+    pub path: Vec<Point>,
+    pub width: f64,
+    /// Steps drawn here, over all flights.
+    pub steps: u32,
+    pub leads: Leads,
+    /// The level they lead to.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<Id>,
+    /// Someone who knows the house has checked them. Agents leave it false.
+    #[serde(default)]
+    pub confirmed: bool,
+}
+
 /// An image under a level (a scanned plan or a site photo), placed by its
 /// scale, offset and rotation.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -244,6 +274,7 @@ pub enum Entity {
     Dimension(Dimension),
     Camera(CameraPlacement),
     Sensor(SensorPlacement),
+    Stairs(Stairs),
 }
 
 impl Entity {
@@ -256,6 +287,7 @@ impl Entity {
             Entity::Dimension(e) => e.id,
             Entity::Camera(e) => e.id,
             Entity::Sensor(e) => e.id,
+            Entity::Stairs(e) => e.id,
         }
     }
 }
@@ -307,6 +339,17 @@ impl Plan {
         })
     }
 
+    /// The level next to `id` that stairs going this way lead to, taking
+    /// levels to be in order from the lowest.
+    pub fn next_floor(&self, id: Id, leads: Leads) -> Option<Id> {
+        let i = self.levels.iter().position(|l| l.id == id)?;
+        let i = match leads {
+            Leads::Up => i + 1,
+            Leads::Down => i.checked_sub(1)?,
+        };
+        self.levels.get(i).map(|l| l.id)
+    }
+
     /// The level holding entity `id`.
     pub fn level_of(&self, id: Id) -> Option<&Level> {
         self.levels.iter().find(|l| l.entity(id).is_some())
@@ -325,6 +368,7 @@ impl Level {
             dimensions: Vec::new(),
             cameras: Vec::new(),
             sensors: Vec::new(),
+            stairs: Vec::new(),
             background: None,
         }
     }
@@ -351,6 +395,10 @@ impl Level {
         self.sensors.iter().find(|s| s.id == id)
     }
 
+    pub fn stair(&self, id: Id) -> Option<&Stairs> {
+        self.stairs.iter().find(|s| s.id == id)
+    }
+
     /// The room whose outline holds `p` (the smallest, if outlines nest).
     pub fn room_at(&self, p: Point) -> Option<&Room> {
         self.rooms
@@ -373,6 +421,7 @@ impl Level {
             .or_else(|| self.dimension(id).cloned().map(Entity::Dimension))
             .or_else(|| self.camera(id).cloned().map(Entity::Camera))
             .or_else(|| self.sensor(id).cloned().map(Entity::Sensor))
+            .or_else(|| self.stair(id).cloned().map(Entity::Stairs))
     }
 
     /// A wall's end points.

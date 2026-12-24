@@ -17,6 +17,7 @@ pub mod model;
 pub mod outline;
 pub mod rooms;
 pub mod snap;
+pub mod stairs;
 pub mod trace;
 pub mod validate;
 

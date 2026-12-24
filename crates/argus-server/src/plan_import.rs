@@ -81,6 +81,8 @@ struct Revision {
     /// Numbers from the report.
     #[serde(default)]
     remove_openings: Vec<usize>,
+    #[serde(default)]
+    stairs: Option<Vec<trace::TracedStairs>>,
 }
 
 const SYSTEM: &str = "\
@@ -104,6 +106,11 @@ one side of the opening to the other ON the wall line, not the door leaf or its 
 room needs a way in.
 - If a room has its size written in it, give size_mm as [across, down] as drawn (4.0 x 6.0 is \
 metres: 4000, 6000). Written sizes leave out bays and alcoves.
+- Stairs: besides the room they are in, give each staircase in stairs. The path runs along the \
+middle of the flights from the bottom step to the top one, walking UP, with a point in the middle \
+of each landing; stop where this floor's drawing stops showing them. The arrow drawn on stairs \
+usually points up, but on an upper floor it may point down: when the stairs lead down from this \
+floor, the end where you step onto this floor is the TOP. Count the steps in a close_up.
 - Furniture, fixtures, hatching, eaves, dashed lines, dimension lines, roof lines and title \
 blocks are not walls.
 - Use the room names on the plan, in normal capitals (\"Bedroom 2\").
@@ -168,6 +175,8 @@ fn revise_params() -> Value {
             "add_openings": {"type": "array", "items": list("openings")},
             "remove_openings": {"type": "array", "items": {"type": "integer"},
                 "description": "Opening numbers from the last report. To move one, remove it and add it again."},
+            "stairs": {"type": "array", "items": list("stairs"),
+                "description": "All the stairs, in place of those traced before. Leave out to keep them."},
         },
         "$defs": v["$defs"],
     })
@@ -565,6 +574,19 @@ impl Job {
                 o.b[1]
             ));
         }
+        for x in &d.built.stairs {
+            let path: Vec<String> = x
+                .path
+                .iter()
+                .map(|q| format!("{:.0},{:.0}", q[0], q[1]))
+                .collect();
+            s.push_str(&format!(
+                "\nStairs (purple, arrow pointing up the stairs): {}, {} steps, leading {:?} from this floor.",
+                path.join(" to "),
+                x.steps,
+                x.leads
+            ));
+        }
         if !d.built.added.is_empty() {
             s.push_str(
                 "\nThe image's walls have breaks you gave no opening for, so Argus put these in \
@@ -623,6 +645,9 @@ impl Job {
             !r.remove_openings.contains(&i)
         });
         t.openings.extend(r.add_openings);
+        if let Some(stairs) = r.stairs {
+            t.stairs = stairs;
+        }
         self.draw_trace(t)
     }
 
@@ -1237,6 +1262,7 @@ pub mod demo {
             mm: a.dist(b),
         };
         Trace {
+            stairs: Vec::new(),
             rooms,
             openings,
             measures: vec![

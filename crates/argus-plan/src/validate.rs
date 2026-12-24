@@ -67,6 +67,14 @@ pub fn validate(p: &Plan) -> Vec<Issue> {
                 );
             }
         }
+        for s in &l.stairs {
+            if s.to.is_some_and(|to| p.level(to).is_none()) {
+                issue(
+                    vec![s.id],
+                    format!("stairs {} lead to a floor that is gone", s.id),
+                );
+            }
+        }
         for (i, o) in l.openings.iter().enumerate() {
             for q in &l.openings[i + 1..] {
                 if q.wall == o.wall
