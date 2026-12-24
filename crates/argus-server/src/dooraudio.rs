@@ -712,34 +712,59 @@ pub struct GateSettings {
     pub floor_db: f32,
 }
 
-/// Watches the cleaned mic while Argus talks.
+/// Watches the cleaned mic while Argus talks, for the visitor talking
+/// over it.
+///
+/// Leftover echo follows Argus's own words: loud when it says something
+/// loud, quiet in its pauses (and louder still when a small speaker at
+/// full volume distorts, which the canceller can't undo). So the gate
+/// learns how far the cleaned mic sits from what was playing at the same
+/// moment, and counts a moment as the visitor only when the mic is well
+/// above what Argus's own voice explains. Until it has heard a second of
+/// Argus talking, it never stops Argus.
 pub struct Gate {
     s: GateSettings,
-    /// Cleaned levels heard while Argus was talking, newest last.
-    residual: VecDeque<f32>,
+    /// clean_db - played_db while Argus played something audible, newest
+    /// last.
+    excess: VecDeque<f32>,
     loud_ms: u32,
     quiet_ms: u32,
+    /// The last frame's threshold, for the logs.
+    pub last_threshold_db: f32,
 }
+
+/// Frames of Argus talking before the gate may fire (1 s).
+const GATE_WARMUP: usize = 100;
+/// Frames of history it learns from (3 s).
+const GATE_HISTORY: usize = 300;
 
 impl Gate {
     pub fn new(s: GateSettings) -> Self {
         Gate {
             s,
-            residual: VecDeque::new(),
+            excess: VecDeque::new(),
             loud_ms: 0,
             quiet_ms: 0,
+            last_threshold_db: f32::NAN,
         }
     }
 
-    /// The echo left after cancelling: a low percentile of recent levels
-    /// while talking (speech is in bursts; echo is steady under it).
-    pub fn residual_db(&self) -> f32 {
-        if self.residual.len() < 20 {
-            return self.s.floor_db;
+    /// How far the leftover echo sits above what's playing (dB): a high
+    /// percentile, so the loud bits of Argus's own echo don't count as
+    /// the visitor. None while warming up.
+    fn echo_excess(&self) -> Option<f32> {
+        if self.excess.len() < GATE_WARMUP {
+            return None;
         }
-        let mut v: Vec<f32> = self.residual.iter().copied().collect();
+        let mut v: Vec<f32> = self.excess.iter().copied().collect();
         v.sort_by(f32::total_cmp);
-        v[v.len() * 3 / 10].max(self.s.floor_db)
+        Some(v[v.len() * 8 / 10])
+    }
+
+    /// The leftover echo for Argus's typical loudness (dB), for status.
+    pub fn residual_db(&self) -> f32 {
+        self.echo_excess()
+            .map_or(self.s.floor_db, |e| (-20.0 + e).max(self.s.floor_db))
     }
 
     /// Feeds 10 ms; true when the visitor has been talking over Argus long
@@ -750,11 +775,18 @@ impl Gate {
             self.quiet_ms = 0;
             return false;
         }
-        let threshold = self.residual_db() + self.s.margin_db;
-        self.residual.push_back(c.clean_db);
-        if self.residual.len() > 300 {
-            self.residual.pop_front();
+        if c.played_db > self.s.floor_db + 10.0 {
+            self.excess.push_back(c.clean_db - c.played_db);
+            if self.excess.len() > GATE_HISTORY {
+                self.excess.pop_front();
+            }
         }
+        let Some(excess) = self.echo_excess() else {
+            self.last_threshold_db = f32::NAN;
+            return false;
+        };
+        let threshold = (c.played_db + excess).max(self.s.floor_db) + self.s.margin_db;
+        self.last_threshold_db = threshold;
         if c.clean_db > threshold {
             self.loud_ms += 10;
             self.quiet_ms = 0;
@@ -922,35 +954,78 @@ mod tests {
             floor_db: -60.0,
         };
         let mut g = Gate::new(s);
-        let frame = |db: f32| Cleaned {
-            at_us: 0,
-            samples: vec![],
-            mic_db: db,
-            clean_db: db,
-            played_db: -20.0,
+        // Argus's speech rises and falls; its leftover echo follows it,
+        // 25 dB down, with a few dB of wobble.
+        let played = |i: usize| -35.0 + 15.0 * ((i as f32) * 0.21).sin().abs();
+        let frame = |i: usize, visitor: Option<f32>| {
+            let echo = played(i) - 25.0 + (i % 4) as f32;
+            let clean = match visitor {
+                Some(v) => 10.0 * (10f32.powf(echo / 10.0) + 10f32.powf(v / 10.0)).log10(),
+                None => echo,
+            };
+            Cleaned {
+                at_us: 0,
+                samples: vec![],
+                mic_db: clean,
+                clean_db: clean,
+                played_db: played(i),
+            }
         };
-        // A second of leftover echo around -45 dB.
-        for i in 0..100 {
-            assert!(!g.feed(&frame(-45.0 + (i % 3) as f32), true));
+        // Warming up: even a loud start never fires.
+        for i in 0..50 {
+            assert!(!g.feed(&frame(i, Some(-20.0)), true));
+        }
+        // Three seconds of Argus alone, loud words and all: never.
+        for i in 50..350 {
+            assert!(!g.feed(&frame(i, None), true), "echo fired at {i}");
         }
         // A 200 ms cough: not enough.
-        for _ in 0..20 {
-            assert!(!g.feed(&frame(-20.0), true));
+        for i in 350..370 {
+            assert!(!g.feed(&frame(i, Some(-25.0)), true));
         }
-        for _ in 0..30 {
-            assert!(!g.feed(&frame(-45.0), true));
+        for i in 370..400 {
+            assert!(!g.feed(&frame(i, None), true));
         }
         // Real speech, with a short gap: stops Argus after 400 ms of it.
         let mut fired = None;
-        for i in 0..60 {
-            let lvl = if (25..30).contains(&i) { -45.0 } else { -22.0 };
-            if g.feed(&frame(lvl), true) {
-                fired = Some(i);
+        for i in 400..460 {
+            let v = if (425..430).contains(&i) {
+                None
+            } else {
+                Some(-28.0)
+            };
+            if g.feed(&frame(i, v), true) {
+                fired = Some(i - 400);
                 break;
             }
         }
-        assert!(matches!(fired, Some(44..=46)), "{fired:?}");
+        // (A little later than 400 ms of speech: where Argus is loudest,
+        // its echo hides the visitor for a frame or two.)
+        assert!(matches!(fired, Some(44..=55)), "{fired:?}");
         // Not talking: never.
-        assert!(!g.feed(&frame(-10.0), false));
+        assert!(!g.feed(&frame(0, Some(-10.0)), false));
+    }
+
+    #[test]
+    fn distorted_echo_doesnt_count_as_the_visitor() {
+        // At full volume the canceller leaves a lot: echo only 8 dB under
+        // what's playing, jumping about with the words.
+        let mut g = Gate::new(GateSettings {
+            margin_db: 10.0,
+            hold_ms: 400,
+            floor_db: -60.0,
+        });
+        for i in 0..600usize {
+            let played = -40.0 + 25.0 * ((i as f32) * 0.13).sin().abs();
+            let clean = played - 8.0 + (i % 5) as f32;
+            let c = Cleaned {
+                at_us: 0,
+                samples: vec![],
+                mic_db: clean,
+                clean_db: clean,
+                played_db: played,
+            };
+            assert!(!g.feed(&c, true), "fired at {i}");
+        }
     }
 }
