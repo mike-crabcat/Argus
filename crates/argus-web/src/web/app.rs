@@ -33,6 +33,7 @@ use super::{
     UNAUTHORIZED, get_text, now_ms, now_us, page_token, store_token, stored_token,
     strip_token_from_url,
 };
+use crate::note::About;
 use crate::{Camera, CameraList, layout, still_label};
 
 const GAP: f32 = 8.0;
@@ -148,6 +149,9 @@ pub struct App {
     garage_tile: Option<Tile>,
     /// Opened from a garage notification: show the panel once signed in.
     open_garage: bool,
+    /// A tapped notification to show, once signed in.
+    open_note: Option<String>,
+    note: super::note::NotePage,
     /// Signed out: the code another device approves to sign this one in.
     code_signin: CodeSignIn,
     /// The Today screen, and whether it's showing instead of the cameras.
@@ -190,8 +194,9 @@ impl App {
             }
             None => stored_token(),
         };
-        // Notification links: ?t=MS&camera=NAME (replay), ?brief=1 or
-        // ?spend=1.
+        // Notification links: ?note=ID, and older ones: ?t=MS&camera=NAME
+        // (replay), ?brief=1 or ?spend=1.
+        let open_note = note_param();
         let (open_at, show_brief, open_spend, open_garage) = link_params();
         let today = web_sys::window()
             .and_then(|w| w.location().search().ok())
@@ -247,6 +252,8 @@ impl App {
             garage: Garage::default(),
             garage_tile: None,
             open_garage,
+            open_note,
+            note: Default::default(),
             code_signin: CodeSignIn::default(),
             fridge: Fridge::default(),
             today: true,
@@ -373,6 +380,7 @@ impl App {
         self.zigbee.forget();
         self.spend.forget();
         self.garage.forget();
+        self.note.close();
         if let Some(mut t) = self.garage_tile.take() {
             t.release(rs);
         }
@@ -1079,6 +1087,7 @@ impl App {
             },
             "zigbee": self.zigbee.stats(),
             "spend": self.spend.stats(),
+            "note": self.note.stats(),
             "zones": self.zones.stats(),
             "garage": self.garage.stats(),
             "today": self.today,
@@ -1535,6 +1544,25 @@ fn link_params() -> (Option<(f64, String)>, bool, bool, bool) {
     (at, brief, spend, garage)
 }
 
+/// `?note=ID` from a notification's link; taken out of the address bar.
+fn note_param() -> Option<String> {
+    let w = web_sys::window()?;
+    let search = w.location().search().ok()?;
+    let id = web_sys::UrlSearchParams::new_with_str(&search)
+        .ok()?
+        .get("note")
+        .filter(|id| !id.is_empty())?;
+    let rest = crate::without_param(&search, "note");
+    if let (Ok(h), Ok(path)) = (w.history(), w.location().pathname()) {
+        let _ = h.replace_state_with_url(
+            &wasm_bindgen::JsValue::NULL,
+            "",
+            Some(&format!("{path}{rest}")),
+        );
+    }
+    Some(id)
+}
+
 /// ("HH:MM:SS", "YYYY-MM-DD") in the viewer's local time zone.
 fn local_time(ms: f64) -> (String, String) {
     let d = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(ms));
@@ -1948,16 +1976,28 @@ impl eframe::App for App {
         self.phones
             .ui(ctx, self.token.clone(), now_us() as f64 / 1000.0);
         // An event picked in Activity: replay it.
-        let pick = match (search_act, alert_act) {
-            (Some(SearchAction::Replay { camera, t_ms }), _) => Some((camera, t_ms - 3000.0)),
-            (_, Some(AlertAction::Replay { camera, t_ms })) => Some((camera, t_ms)),
-            _ => None,
-        };
-        if let Some((camera, t)) = pick {
+        if let Some(SearchAction::Replay { camera, t_ms }) = search_act {
+            let t = t_ms - 3000.0;
             self.go(ctx, &rs, Place::Cameras);
             let names = self.camera_names();
             self.start_replay(ctx, &rs, t);
             self.set_focus(names.iter().position(|n| *n == camera));
+        }
+        // A tapped notification, in full, whichever screen we were on.
+        if let Some(AlertAction::Open(id)) = alert_act {
+            self.open_note = Some(id);
+        }
+        if let Some(id) = super::note::tapped() {
+            self.open_note = Some(id);
+        }
+        if signed_in && let Some(id) = self.open_note.take() {
+            self.note.show(&id, self.token.clone(), ctx);
+        }
+        match self.note.ui(ctx, inset) {
+            Some(About::Replay { camera, t_ms }) => self.open_at = Some((t_ms, camera)),
+            Some(About::Garage) => self.open_setting(ctx, &rs, Setting::Garage),
+            Some(About::Spend) => self.open_setting(ctx, &rs, Setting::Spend),
+            Some(About::Nothing) | None => {}
         }
         // Opened from a notification: replay that event once cameras are in.
         if let Some((t, camera)) = self.open_at.clone()

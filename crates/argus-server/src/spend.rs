@@ -219,6 +219,7 @@ fn feature_name(kind: &str) -> String {
     match kind {
         "event-summary" => "Event summaries".into(),
         "alert-check" => "Alert checks".into(),
+        "alert-describe" => "Alert descriptions".into(),
         "alert-compile" => "Alert rules".into(),
         "daily-brief" => "Daily brief".into(),
         "event-search" => "Search".into(),
@@ -268,6 +269,7 @@ pub fn due_notices(agent: &Agent, now_ms: i64) -> Vec<Notification> {
             ),
             url: "/?spend=1".into(),
             tag: "spend".into(),
+            ..Default::default()
         });
     }
     let (spent, cap) = agent.spend();
@@ -286,6 +288,7 @@ pub fn due_notices(agent: &Agent, now_ms: i64) -> Vec<Notification> {
                     ),
                     url: "/?spend=1".into(),
                     tag: "spend".into(),
+                    ..Default::default()
                 });
             }
         } else if cfg.cap_warning_percent > 0.0
@@ -299,6 +302,7 @@ pub fn due_notices(agent: &Agent, now_ms: i64) -> Vec<Notification> {
                 body: format!("${spent:.2} of the ${cap:.2} cap for {m}."),
                 url: "/?spend=1".into(),
                 tag: "spend".into(),
+                ..Default::default()
             });
         }
     }

@@ -15,7 +15,48 @@ async function registration() {
   return navigator.serviceWorker.register("/sw.js", { scope: "/" }).then(() => navigator.serviceWorker.ready);
 }
 
+// Which notification to show in full: the app takes it with takeOpened().
+let opened = "";
+if ("serviceWorker" in navigator) {
+  navigator.serviceWorker.addEventListener("message", (e) => {
+    if (e.data && e.data.argusOpen) opened = e.data.argusOpen;
+  });
+}
+
+// iOS doesn't say which notification brought a running app to the front,
+// so work it out (see shown.js). Older ones are left alone: the app was
+// probably just opened.
+const TAP_WITHIN_MS = 60 * 60 * 1000;
+async function findTapped() {
+  const reg = await navigator.serviceWorker.getRegistration("/");
+  if (!reg || document.visibilityState !== "visible") return;
+  const present = (await reg.getNotifications()).map((n) => (n.data && n.data.id) || "");
+  const list = await argusShown.read();
+  const id = argusShown.tapped(list, present, Date.now() - TAP_WITHIN_MS);
+  if (!id) return;
+  // Everything gone from Notification Center has now been dealt with.
+  await argusShown.remove(list.filter((x) => !present.includes(x.id)).map((x) => x.id));
+  opened = id;
+}
+if (isIos() && standalone() && "serviceWorker" in navigator) {
+  const look = () => {
+    // iOS may take a moment to remove the tapped one.
+    for (const ms of [0, 400, 1500]) setTimeout(() => findTapped().catch(() => {}), ms);
+  };
+  document.addEventListener("visibilitychange", look);
+  look();
+}
+
 window.argusPush = {
+  takeOpened() {
+    const id = opened;
+    opened = "";
+    return id;
+  },
+  // The app shows this one already.
+  seen(id) {
+    argusShown.remove([id]).catch(() => {});
+  },
   // "unsupported", "ios-needs-home-screen", "denied", "off" or "on".
   async state() {
     if (!("serviceWorker" in navigator) || !("PushManager" in window) || !("Notification" in window)) {

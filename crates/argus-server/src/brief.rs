@@ -224,14 +224,16 @@ pub async fn run_once(
     store
         .add(b.clone())
         .map_err(|e| AgentError::Other(e.to_string()))?;
-    let body: String = b.text.chars().take(240).collect();
+    let body = crate::push::notes::shorten(&b.text, 240);
     notifier
         .send(
             &Notification {
                 title: "Daily brief".into(),
                 body,
+                full: Some(b.text.clone()),
                 url: "/?brief=1".into(),
                 tag: "brief".into(),
+                ..Default::default()
             },
             None,
         )

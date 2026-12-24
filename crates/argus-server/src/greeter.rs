@@ -1000,12 +1000,14 @@ impl Greeter {
                         body: note.1,
                         url,
                         tag: "doorbell".into(),
+                        camera: Some(camera),
+                        event: Some(id),
+                        ..Default::default()
                     };
                     tokio::spawn(async move {
                         n.send(&note, None).await;
                     });
                 }
-                let _ = id;
                 json!({"told": true, "reply": "The house has been told. Tell the visitor, and wait for the house's reply."})
             }
             "end_call" => {

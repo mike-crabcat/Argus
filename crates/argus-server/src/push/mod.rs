@@ -4,6 +4,7 @@
 //! Each subscription belongs to the token that made it: a phone's device
 //! id, or the main token. Revoking a phone drops its subscriptions.
 
+pub mod notes;
 pub mod webpush;
 
 use std::path::{Path, PathBuf};
@@ -14,17 +15,30 @@ use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use tracing::{info, warn};
 
+use notes::{Audience, Note, Notes};
 use webpush::Vapid;
 
-/// What a notification says and opens.
-#[derive(Clone, Debug, Serialize, PartialEq)]
+/// What a notification says, and what it is about.
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct Notification {
     pub title: String,
+    /// What fits on a lock screen.
     pub body: String,
-    /// Path in the viewer to open, e.g. `/?t=1700000000000&camera=door`.
+    /// The whole text, if `body` is only the start of it.
+    pub full: Option<String>,
+    /// Path in the viewer for what it is about, offered as a button once
+    /// it is opened, e.g. `/?t=1700000000000&camera=door`.
     pub url: String,
     /// Same tag replaces an earlier notification.
     pub tag: String,
+    pub camera: Option<String>,
+    /// The event it is about, for its picture and summary.
+    pub event: Option<i64>,
+}
+
+/// The viewer path that shows a notification in full.
+pub fn note_url(id: &str) -> String {
+    format!("/?note={id}")
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -133,6 +147,7 @@ pub struct Sent {
 pub struct Notifier {
     pub vapid: Vapid,
     pub subs: Subs,
+    pub notes: Notes,
     http: reqwest::Client,
     /// VAPID contact (a URL or mailto:).
     subject: String,
@@ -166,6 +181,7 @@ impl Notifier {
         Ok(Notifier {
             vapid: Vapid::load_or_create(root)?,
             subs: Subs::open(root)?,
+            notes: Notes::open(root)?,
             http: reqwest::Client::builder()
                 .timeout(Duration::from_secs(15))
                 .build()?,
@@ -209,10 +225,33 @@ impl Notifier {
     }
 
     /// Sends to every subscription (or only `device`'s: Some(None) for
-    /// the main token's) and to ntfy. Gone subscriptions are dropped.
+    /// the main token's) and to ntfy. Gone subscriptions are dropped. It
+    /// is kept in full first, and opens that when tapped.
     pub async fn send(&self, n: &Notification, only: Option<Option<&str>>) -> Sent {
         let mut sent = Sent::default();
-        let payload = serde_json::to_vec(n).unwrap_or_default();
+        let id = crate::alerts::new_id();
+        self.notes.add(Note {
+            id: id.clone(),
+            at_ms: argus_store::upload::now_ms(),
+            title: n.title.clone(),
+            text: n.full.clone().unwrap_or_else(|| n.body.clone()),
+            url: n.url.clone(),
+            camera: n.camera.clone(),
+            event: n.event,
+            to: match only {
+                None => Audience::Everyone,
+                Some(d) => Audience::Only(d.map(String::from)),
+            },
+        });
+        let url = note_url(&id);
+        let payload = serde_json::to_vec(&serde_json::json!({
+            "id": id,
+            "title": n.title,
+            "body": n.body,
+            "url": url,
+            "tag": n.tag,
+        }))
+        .unwrap_or_default();
         for s in self.subs.all() {
             if let Some(dev) = only
                 && s.device.as_deref() != dev
@@ -237,13 +276,13 @@ impl Notifier {
             }
         }
         if only.is_none() {
-            sent.ntfy = self.ntfy(n).await;
+            sent.ntfy = self.ntfy(n, &url).await;
         }
         info!(web_push = sent.web_push, ntfy = sent.ntfy, title = %n.title, "notification sent");
         sent
     }
 
-    async fn ntfy(&self, n: &Notification) -> bool {
+    async fn ntfy(&self, n: &Notification, path: &str) -> bool {
         let Some((url, token)) = &self.ntfy else {
             return false;
         };
@@ -254,7 +293,7 @@ impl Notifier {
             .header("Tags", "rotating_light")
             .body(n.body.clone());
         if let Some(base) = &self.public_url {
-            r = r.header("Click", format!("{}{}", base.trim_end_matches('/'), n.url));
+            r = r.header("Click", format!("{}{path}", base.trim_end_matches('/')));
         }
         if let Some(t) = token {
             r = r.bearer_auth(t);
@@ -374,6 +413,8 @@ mod tests {
             body: "A courier leaves a parcel.".into(),
             url: "/?t=1700000000000&camera=doorbell".into(),
             tag: "rule-1".into(),
+            full: Some("A courier leaves a parcel. They wave.".into()),
+            ..Default::default()
         };
         let sent = n.send(&note, None).await;
         assert_eq!(
@@ -397,9 +438,12 @@ mod tests {
         );
         let (_, h, body) = seen.iter().find(|x| x.0 == "ntfy").unwrap();
         assert_eq!(h["title"], "Person at the front door");
+        let kept = &n.notes.recent(None, 1)[0];
+        assert_eq!(kept.text, "A courier leaves a parcel. They wave.");
+        assert_eq!(kept.url, note.url);
         assert_eq!(
-            h["click"],
-            "https://nvr.example:8444/?t=1700000000000&camera=doorbell"
+            h["click"].to_str().unwrap(),
+            format!("https://nvr.example:8444/?note={}", kept.id)
         );
         assert_eq!(h["authorization"], "Bearer tk_secret");
         assert_eq!(body.as_slice(), b"A courier leaves a parcel.");
