@@ -1253,6 +1253,7 @@ impl Built {
                 name: r.name.clone(),
                 at,
                 polygon: None,
+                show_name: None,
             };
             let enclosed = drawn
                 && !r.outdoor

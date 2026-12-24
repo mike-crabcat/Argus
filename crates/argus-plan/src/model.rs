@@ -142,6 +142,32 @@ pub struct Room {
     pub at: Point,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub polygon: Option<Vec<Point>>,
+    /// Whether the map shows the name. Not set: only for rooms people talk
+    /// about, see [`Room::shows_name`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub show_name: Option<bool>,
+}
+
+/// Rooms smaller than this (m²) go without their name on the map.
+const SMALL_ROOM: f64 = 3.0;
+
+impl Room {
+    /// Whether the map shows this room's name, given its area in m². Unless
+    /// the user chose, wardrobes, halls, cupboards and the like go without.
+    pub fn shows_name(&self, area: Option<f64>) -> bool {
+        const PLAIN: [&str; 21] = [
+            "bir", "wir", "robe", "robes", "wardrobe", "hall", "hallway", "passage", "corridor",
+            "landing", "cupboard", "cupd", "closet", "linen", "store", "storage", "pantry",
+            "stair", "stairs", "recess", "void",
+        ];
+        self.show_name.unwrap_or_else(|| {
+            let name = self.name.to_lowercase().replace(['\'', '’'], "");
+            let plain = name
+                .split(|c: char| !c.is_alphabetic())
+                .any(|w| PLAIN.contains(&w));
+            !plain && area.is_none_or(|a| a >= SMALL_ROOM)
+        })
+    }
 }
 
 /// A measured line between two points, drawn `offset` mm to its left.

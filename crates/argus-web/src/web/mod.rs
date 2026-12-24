@@ -82,6 +82,21 @@ fn local_storage() -> Option<web_sys::Storage> {
     web_sys::window()?.local_storage().ok().flatten()
 }
 
+/// A yes-or-no choice remembered in this browser.
+pub(crate) fn stored_choice(key: &str) -> Option<bool> {
+    local_storage()?
+        .get_item(key)
+        .ok()
+        .flatten()
+        .map(|v| v == "1")
+}
+
+pub(crate) fn store_choice(key: &str, on: bool) {
+    if let Some(s) = local_storage() {
+        let _ = s.set_item(key, if on { "1" } else { "0" });
+    }
+}
+
 /// The token remembered in this browser, if any.
 pub(crate) fn stored_token() -> Option<String> {
     local_storage()?
