@@ -42,16 +42,52 @@ the code in `crates/argus-plan` and checked by its tests.
   background image and returns `{"id": "...", "width": W, "height": H}`.
   `GET /api/plan/assets/{id}` serves it.
 
-- `POST /api/plan/import` with `{"asset": "...", "level": 1}` and
-  `POST /api/plan/ask` with `{"text": "...", "level": 1}` have the agent
+- `POST /api/plan/ask` with `{"text": "...", "level": 1}` has the agent
   (if configured) draft a command batch. It gets this schema as its one
   tool; Argus applies its batch to a copy of the plan and sends refusals
   back for it to fix. The answer is `{"commands": [...], "summary": "...",
   "warnings": [...], "run": {...}}`. Nothing is saved: send the commands
   to `/api/plan/commands` to keep them.
 
+- `POST /api/plan/import` with `{"asset": "...", "level": 1}` has the agent
+  draw a level from an uploaded plan. It takes minutes, so the answer is
+  `{"job": 3}`; `GET /api/plan/import/3` then gives `{"doing": "..."}` until
+  it is done (`?seen=...` waits for that text to change), and after that
+  the same answer as `ask`, plus `questions` for the user and the `trace`.
+  Send the `asset` and `trace` back with `answers`
+  (`[{"question": "...", "answer": "..."}]`) or `notes` to have it improve
+  that drawing. See [How the agent draws a plan](#how-the-agent-draws-a-plan).
+
 Reading needs any valid token, including a phone's. Changing the plan needs
 the main token.
+
+## How the agent draws a plan
+
+Models are good at saying where a room is on a picture and poor at listing
+walls that meet, so the agent never writes wall commands for an import.
+
+1. It gets the image and up to two others uploaded before, each with a
+   labelled grid, and traces the cleanest one that shows this floor.
+2. It gives a few written sizes and where they are. Argus works out the
+   scale, sends sizes that disagree back, and finds the solid walls in the
+   image.
+3. It traces room outlines, doors and windows in image pixels. Argus
+   (`crates/argus-plan/src/trace.rs`) moves the outlines onto the walls it
+   found, makes one wall of every shared edge, and fits doors and windows to
+   the breaks in the walls. Breaks nobody traced become a window outside, a
+   door inside, or no wall at all.
+4. It sees the result drawn over the image, with what looks wrong: walls it
+   missed, rooms that overlap or have no way in, areas no room covers. It
+   corrects these, and compares close-ups before it may finish.
+
+Drawing and `ask` use the model configured in `[agent]`, unless another one
+is picked for floor plans under Edit plan > Agent > Change model (`PUT
+/api/agent/plan-model`). It must take pictures and tools.
+
+The new drawing replaces the level's walls, openings and rooms. Cameras,
+sensors and dimensions stay, and the drawing is placed so its walls land on
+the old ones where they match. Plans without solid black walls (a pencil
+sketch) work too, but then doors and windows are only what the agent traced.
 
 ## Commands
 

@@ -107,7 +107,7 @@ summarize = true                     # let the agent summarise this camera's eve
 # [agent]
 # provider = "openai"
 # base_url = "https://openrouter.ai/api/v1"
-# model = "vendor/model-name"
+# model = "vendor/model-name"     # for floor plans the app can pick another
 # api_key_file = "/home/you/.config/argus/agent-key"
 # monthly_cap_usd = 10           # resets at local midnight on the 1st
 # daily_budget_usd = 0.5         # push a warning above this (0: off); never stops calls

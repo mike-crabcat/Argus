@@ -313,6 +313,7 @@ pub async fn compile(
                 text: format!("Cameras:\n{places}\n\nThe rule: {text}"),
             }],
             tools: vec![tool],
+            limits: Default::default(),
         })
         .await?;
     let v = out
@@ -519,6 +520,7 @@ impl Engine {
                 .into(),
             user: self.pictures(e, "What do the pictures show?").await,
             tools: vec![tool],
+            limits: Default::default(),
         });
         match tokio::time::timeout(DESCRIBE_WAIT, run).await {
             Ok(Ok(out)) => out.result?["text"]
@@ -585,6 +587,7 @@ impl Engine {
                     .into(),
                 user,
                 tools: vec![tool],
+                limits: Default::default(),
             })
             .await?;
         let v = out.result.unwrap_or_default();

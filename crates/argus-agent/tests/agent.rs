@@ -76,6 +76,7 @@ fn spec<'a>(tools: Vec<Tool<'a>>) -> RunSpec<'a> {
             },
         ],
         tools,
+        limits: Default::default(),
     }
 }
 
@@ -241,6 +242,7 @@ async fn openai_compatible_client() {
         json_schema: Some(("answer".into(), json!({"type": "object"}))),
         max_tokens: Some(100),
         temperature: None,
+        ..Default::default()
     };
     let resp = client.chat(&req).await.unwrap();
     assert_eq!(resp.message.tool_calls[0].name, "add");

@@ -229,6 +229,7 @@ impl Worker {
                             .into(),
                     user,
                     tools: vec![summary_tool()],
+                    limits: Default::default(),
                 })
                 .await;
             match r {

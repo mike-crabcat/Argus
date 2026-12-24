@@ -128,6 +128,14 @@ pub struct ChatRequest {
     pub json_schema: Option<(String, serde_json::Value)>,
     pub max_tokens: Option<u32>,
     pub temperature: Option<f32>,
+    /// Wait this long for the answer, not the provider's usual time.
+    #[serde(skip)]
+    pub timeout: Option<std::time::Duration>,
+    /// Another of the provider's models, if not its usual one.
+    pub model: Option<String>,
+    /// Think longer, where the service has a setting for it.
+    #[serde(skip)]
+    pub think_hard: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]

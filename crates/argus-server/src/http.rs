@@ -33,13 +33,16 @@
 //! * `GET /api/plan`, `PUT /api/plan`, `POST /api/plan/commands`,
 //!   `POST /api/plan/assets`, `GET /api/plan/assets/{id}`: the floor plan
 //!   (see [`crate::plan`] and docs/plan-commands.md).
-//! * `POST /api/plan/import` (`{asset, level}`), `POST /api/plan/ask`
+//! * `POST /api/plan/import` (`{asset, level}`) with `GET
+//!   /api/plan/import/{job}` to follow it, `POST /api/plan/ask`
 //!   (`{text, level}`): the agent drafts plan commands (main token only;
 //!   nothing is saved until the editor sends them).
 //! * `/api/push/...`, `/api/alerts/...`, `/api/brief`: notifications,
 //!   alert rules and the daily brief (see [`crate::alerts_api`]).
 //! * `GET /api/agent/status`: whether a model is set up; spending for the
 //!   main token.
+//! * `PUT /api/agent/plan-model` (`{model}`): the model for floor plan
+//!   work, if not the configured one (main token only).
 //! * `GET /api/agent/spend?days=30&day=YYYY-MM-DD`: model spend per local
 //!   day, by feature and camera (main token only; see [`crate::spend`]).
 //! * `/api/zigbee/...`: Argus's Zigbee network (see [`crate::zigbee`]).
@@ -243,6 +246,10 @@ pub fn router(state: AppState) -> Router {
         )
         .route("/api/plan/assets/{id}", get(crate::plan::get_asset))
         .route("/api/agent/status", get(crate::agent::status))
+        .route(
+            "/api/agent/plan-model",
+            axum::routing::put(crate::agent::put_plan_model),
+        )
         .route("/api/agent/spend", get(crate::spend::get_spend))
         .route("/api/push/key", get(crate::alerts_api::push_key))
         .route(
@@ -276,8 +283,9 @@ pub fn router(state: AppState) -> Router {
         )
         .route(
             "/api/plan/import",
-            axum::routing::post(crate::plan_agent::import),
+            axum::routing::post(crate::plan_import::import),
         )
+        .route("/api/plan/import/{job}", get(crate::plan_import::progress))
         .route("/api/plan/ask", axum::routing::post(crate::plan_agent::ask))
         .route("/api/sensors", get(crate::sensors::http::list))
         .route(

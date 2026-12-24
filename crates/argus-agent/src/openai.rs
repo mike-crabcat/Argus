@@ -43,7 +43,8 @@ impl OpenAiCompat {
     /// The request body (public for tests).
     pub fn body(&self, req: &ChatRequest) -> Value {
         let messages: Vec<Value> = req.messages.iter().map(message_json).collect();
-        let mut body = json!({ "model": self.model, "messages": messages });
+        let mut body =
+            json!({ "model": req.model.as_ref().unwrap_or(&self.model), "messages": messages });
         if !req.tools.is_empty() {
             body["tools"] = req
                 .tools
@@ -68,6 +69,11 @@ impl OpenAiCompat {
             // As written (0.2, not f32's 0.20000000298...): some providers
             // (Z.AI's GLM) refuse more than two decimals.
             body["temperature"] = (((t as f64) * 100.0).round() / 100.0).into();
+        }
+        // Only OpenRouter takes this for every model; others refuse
+        // settings they don't know.
+        if req.think_hard && self.url.contains("openrouter.ai/") {
+            body["reasoning"] = json!({ "effort": "medium" });
         }
         body
     }
@@ -192,6 +198,9 @@ impl ModelProvider for OpenAiCompat {
                 .post(&self.url)
                 .header("Content-Type", "application/json")
                 .body(self.body(req).to_string());
+            if let Some(t) = req.timeout {
+                r = r.timeout(t);
+            }
             if let Some(k) = &self.key {
                 r = r.bearer_auth(k);
             }

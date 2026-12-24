@@ -15,6 +15,8 @@ use crate::{AgentError, ChatRequest, Message, ModelProvider, Part, Role, ToolSpe
 pub enum ToolOutcome {
     /// Text for the model (results, or what to fix); the loop goes on.
     Reply(String),
+    /// Text and pictures for the model to look at; the loop goes on.
+    Show(String, Vec<Part>),
     /// The run's result; the loop ends.
     Finish(Value),
 }
@@ -33,6 +35,27 @@ pub struct RunSpec<'a> {
     pub system: String,
     pub user: Vec<Part>,
     pub tools: Vec<Tool<'a>>,
+    pub limits: Limits,
+}
+
+/// What a hard job needs instead of the configured settings.
+#[derive(Clone, Debug, Default)]
+pub struct Limits {
+    /// Another model of the same provider, if not the configured one.
+    pub model: Option<String>,
+    /// The most one answer may be, thinking included. OpenRouter holds
+    /// credit for the longest possible answer before each call, which with a
+    /// dear model and no limit comes to dollars, and refuses the call when
+    /// there isn't that much left.
+    pub max_tokens: Option<u32>,
+    /// Model calls allowed, if not the configured `max_steps`.
+    pub max_steps: Option<usize>,
+    /// How long to wait for one answer, if not the configured
+    /// `timeout_seconds`.
+    pub timeout: Option<std::time::Duration>,
+    /// Have the model think longer before each answer, where the service
+    /// lets us ask.
+    pub think_hard: bool,
 }
 
 #[derive(Debug)]
@@ -101,13 +124,17 @@ impl Agent {
                 .collect::<Vec<_>>()
                 .join("\n")
         );
+        let model = spec.limits.model.clone();
+        let model_name = model
+            .clone()
+            .unwrap_or_else(|| self.provider.model().to_owned());
         let store_err = |e: anyhow::Error| AgentError::Other(format!("agent log: {e}"));
         let id = self
             .store
             .start_for(
                 &spec.kind,
                 spec.camera.as_deref(),
-                self.provider.model(),
+                &model_name,
                 &clip(&prompt, 20_000),
                 now_ms(),
             )
@@ -121,13 +148,14 @@ impl Agent {
                 tool_call_id: None,
             },
         ];
+        let max_steps = spec.limits.max_steps.unwrap_or(self.cfg.max_steps).max(1);
         let tool_specs: Vec<ToolSpec> = spec.tools.iter().map(|t| t.spec.clone()).collect();
         let mut usage = Usage::default();
         let mut run_cost = 0.0_f64;
         let mut log: Vec<Value> = Vec::new();
         let mut text = String::new();
         let result = 'run: {
-            for step in 0..self.cfg.max_steps.max(1) {
+            for step in 0..max_steps {
                 let (spent, cap) = self.spend();
                 if spent >= cap {
                     break 'run Err(AgentError::CapReached { spent, cap });
@@ -136,8 +164,11 @@ impl Agent {
                     messages: messages.clone(),
                     tools: tool_specs.clone(),
                     json_schema: None,
-                    max_tokens: None,
+                    max_tokens: spec.limits.max_tokens,
                     temperature: Some(0.2),
+                    timeout: spec.limits.timeout,
+                    model: model.clone(),
+                    think_hard: spec.limits.think_hard,
                 };
                 let resp = match self.provider.chat(&req).await {
                     Ok(r) => r,
@@ -158,7 +189,7 @@ impl Agent {
                     day: String::new(),
                     feature: spec.kind.clone(),
                     camera: spec.camera.clone(),
-                    model: self.provider.model().to_owned(),
+                    model: model_name.clone(),
                     input_tokens: resp.usage.input_tokens as i64,
                     cached_tokens: resp.usage.cached_tokens as i64,
                     output_tokens: resp.usage.output_tokens as i64,
@@ -176,6 +207,7 @@ impl Agent {
                 let calls = resp.message.tool_calls.clone();
                 messages.push(resp.message);
                 let mut finished = None;
+                let mut shown: Vec<Part> = Vec::new();
                 for call in &calls {
                     let outcome = match spec.tools.iter_mut().find(|t| t.spec.name == call.name) {
                         Some(t) => (t.run)(&call.arguments),
@@ -185,6 +217,10 @@ impl Agent {
                     };
                     let (reply, done) = match outcome {
                         ToolOutcome::Reply(r) => (r, None),
+                        ToolOutcome::Show(r, parts) => {
+                            shown.extend(parts);
+                            (r, None)
+                        }
                         ToolOutcome::Finish(v) => ("Done.".to_string(), Some(v)),
                     };
                     entry["calls"].as_array_mut().unwrap().push(json!({
@@ -196,6 +232,16 @@ impl Agent {
                     if done.is_some() {
                         finished = done;
                     }
+                }
+                // Not every provider takes pictures in a tool's answer, so
+                // they follow in a message of their own.
+                if !shown.is_empty() {
+                    messages.push(Message {
+                        role: Role::User,
+                        parts: shown,
+                        tool_calls: Vec::new(),
+                        tool_call_id: None,
+                    });
                 }
                 log.push(entry);
                 let _ = self.store.update(
@@ -209,7 +255,7 @@ impl Agent {
                     break 'run Ok((finished, step + 1));
                 }
             }
-            Err(AgentError::TooManySteps(self.cfg.max_steps))
+            Err(AgentError::TooManySteps(max_steps))
         };
         let c = run_cost;
         match result {
