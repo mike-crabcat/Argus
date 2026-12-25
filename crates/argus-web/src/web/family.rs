@@ -1932,6 +1932,18 @@ impl Family {
                     }
                 });
         });
+        if s["model"]
+            .as_str()
+            .is_some_and(|m| m.starts_with("gpt-live"))
+        {
+            note(
+                ui,
+                "With GPT-Live the greeter also sees the doorbell's video while it talks (it goes \
+                 to OpenAI for the call), and it handles being talked over itself. About US 7 \
+                 cents a minute.",
+                TEXT_3,
+            );
+        }
         row(
             ui,
             "announce_fridge",

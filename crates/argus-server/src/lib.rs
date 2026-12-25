@@ -19,6 +19,7 @@ pub mod home;
 pub mod http;
 pub mod lists;
 pub mod live;
+pub mod livecall;
 pub mod mqtt;
 pub mod plan;
 pub mod plan_agent;

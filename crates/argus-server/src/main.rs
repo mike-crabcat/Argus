@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use argus_server::config::Config;
 use argus_server::live::{Live, LiveStream};
 use argus_server::recorder;
@@ -79,6 +79,27 @@ enum DoorbellCommand {
         /// Save the recording here (WAV).
         #[arg(long)]
         out: Option<PathBuf>,
+    },
+    /// Open a GPT-Live call with the doorbell's video (and its mic), ask
+    /// the model something, and print what it says. Plays nothing at the
+    /// door; the video goes to OpenAI for the length of the call.
+    LiveTest {
+        #[arg(long, default_value = "doorbell")]
+        camera: String,
+        #[arg(long, default_value_t = 20)]
+        seconds: u64,
+        #[arg(
+            long,
+            default_value = "Describe briefly what you can see in the video."
+        )]
+        ask: String,
+        /// Send no video.
+        #[arg(long)]
+        no_video: bool,
+        /// Use the door greeter's own session (greeting, tools), answering
+        /// its tool calls with a plain "done".
+        #[arg(long)]
+        greeter: bool,
     },
     /// Play a sound out of the doorbell while recording its mic, and say
     /// how the mic behaved. MAKES A SOUND AT THE DOOR.
@@ -180,6 +201,125 @@ async fn doorbell_cli(cfg: &Config, cmd: DoorbellCommand) -> Result<()> {
             );
             let f = c.talk_ability().await?;
             println!("{f:#?}");
+            Ok(())
+        }
+        DoorbellCommand::LiveTest {
+            camera,
+            seconds,
+            ask,
+            no_video,
+            greeter,
+        } => {
+            let cam = cfg
+                .cameras
+                .iter()
+                .find(|c| c.name == camera)
+                .with_context(|| format!("no camera {camera:?}"))?;
+            let url = cam
+                .streams
+                .get("sub")
+                .or_else(|| cam.streams.get("main"))
+                .context("the camera has no stream")?
+                .clone();
+            let voice =
+                argus_server::voice::Voice::open(&cfg.storage.root, argus_server::voice::API_URL)?;
+            let key = voice
+                .settings()
+                .api_key
+                .context("no OpenAI key in Set up")?;
+            // The stream's video config first, for the SDP.
+            let (tx, mut src) = tokio::sync::mpsc::channel(256);
+            let ingest = tokio::spawn(async move { argus_ingest::run(&url, tx).await });
+            let mut vcfg = None;
+            let mut early = Vec::new();
+            while vcfg.is_none() {
+                match tokio::time::timeout(Duration::from_secs(10), src.recv()).await {
+                    Ok(Some(argus_ingest::SourceEvent::Config(c))) => vcfg = Some(c),
+                    Ok(Some(e)) => early.push(e),
+                    _ => bail!("no video from {camera}"),
+                }
+            }
+            let vcfg = vcfg.unwrap();
+            let video = (!no_video).then(|| argus_server::livecall::VideoIn {
+                profile_level_id: argus_server::livecall::H264Feed::profile_level_id(&vcfg),
+            });
+            let session = if greeter {
+                let g = argus_server::greeter::Settings::default();
+                argus_server::greeter::live_session(
+                    &g,
+                    &voice.settings(),
+                    argus_server::greeter::instructions(&g, None, false),
+                    false,
+                )
+            } else {
+                serde_json::json!({
+                    "model": argus_server::voice::LIVE_MODEL,
+                    "instructions": "You are testing a doorbell camera link. Answer in one or two short sentences.",
+                    "input": [{"role": "developer", "content": [{"type": "input_text", "text": ask}]}],
+                })
+            };
+            let http = reqwest::Client::new();
+            let mut call = argus_server::livecall::LiveCall::open(
+                &http,
+                argus_server::voice::API_URL,
+                &key,
+                &session,
+                video,
+            )
+            .await?;
+            println!("session {} (video: {})", call.id, call.has_video());
+            let mut feed = argus_server::livecall::H264Feed::new(&vcfg).context("no avcC")?;
+            let end = tokio::time::Instant::now() + Duration::from_secs(seconds);
+            let mut said = String::new();
+            let mut frames = 0u32;
+            let mut heard = 0usize;
+            let silence = vec![0f32; 320];
+            let mut tick = tokio::time::interval(Duration::from_millis(20));
+            loop {
+                tokio::select! {
+                    _ = tokio::time::sleep_until(end) => break,
+                    _ = tick.tick() => { call.send_sound(&silence).await?; }
+                    e = src.recv() => match e {
+                        Some(argus_ingest::SourceEvent::Frame(f)) => {
+                            if let Some((b, d)) = feed.frame(f.pts_90k, f.keyframe, &f.data) {
+                                call.send_video(b, d).await?;
+                                frames += 1;
+                            }
+                        }
+                        Some(_) => {}
+                        None => bail!("the camera stream ended"),
+                    },
+                    s = call.sound.recv() => { heard += s.map_or(0, |s| s.len()); }
+                    e = call.events.recv() => {
+                        let Some(e) = e else { break };
+                        let t = e["type"].as_str().unwrap_or("");
+                        match t {
+                            "session.output_transcript.delta" => said.push_str(e["delta"].as_str().unwrap_or("")),
+                            "error" => println!("error: {}", e["error"]),
+                            "response.event" => {
+                                let ev = &e["event"];
+                                if ev["type"] == "response.output_item.done" && ev["item"]["type"] == "function_call" {
+                                    println!("tool {} {}", ev["item"]["name"], ev["item"]["arguments"]);
+                                    call.send(&serde_json::json!({"type": "response.item.create", "event_id": format!("o-{}", ev["item"]["call_id"].as_str().unwrap_or("")),
+                                        "item": {"type": "function_call_output", "call_id": ev["item"]["call_id"], "output": "{\"face\":\"clear\",\"advice\":\"Their face is clearly in view: no need to ask.\"}"}})).await?;
+                                } else if ev["type"] == "response.completed" {
+                                    call.send(&serde_json::json!({"type": "response.create", "event_id": format!("g-{}", frames)})).await?;
+                                }
+                            }
+                            "session.input_transcript.delta" | "session.usage.updated" => {}
+                            _ => println!("event {t}"),
+                        }
+                    }
+                }
+            }
+            drop(early);
+            println!(
+                "sent {frames} video frames; heard {:.1} s of its voice",
+                heard as f32 / 16_000.0
+            );
+            println!("it said: {}", said.trim());
+            call.close().await;
+            ingest.abort();
             Ok(())
         }
         DoorbellCommand::Listen {
