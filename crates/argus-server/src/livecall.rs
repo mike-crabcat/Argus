@@ -51,14 +51,22 @@ pub struct VideoIn {
     pub profile_level_id: String,
 }
 
+/// Which OpenAI API the call is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Endpoint {
+    /// GPT-Live: `POST /v1/live/sessions`, JSON.
+    Live,
+    /// Realtime: `POST /v1/realtime/calls`, the offer and the session as a
+    /// multipart form.
+    Realtime,
+}
+
 /// What the call delivers.
 pub struct LiveCall {
     pc: Box<dyn PeerConnection>,
     dc: Arc<dyn DataChannel>,
-    audio: Arc<TrackLocalStaticSample>,
-    audio_ssrc: u32,
+    out: OpusOut,
     video: Option<(Arc<TrackLocalStaticSample>, u32)>,
-    enc: Mutex<(opus::Encoder, Vec<i16>)>,
     /// Data channel events from OpenAI, parsed.
     pub events: mpsc::UnboundedReceiver<Value>,
     /// OpenAI's voice, decoded, 16 kHz.
@@ -89,44 +97,17 @@ impl PeerConnectionEventHandler for Handler {
     }
 
     async fn on_track(&self, track: Arc<dyn TrackRemote>) {
-        if track.kind().await != RtpCodecKind::Audio {
-            return;
+        if track.kind().await == RtpCodecKind::Audio {
+            decode_track(track, self.sound.clone());
         }
-        let tx = self.sound.clone();
-        tokio::spawn(async move {
-            let mut dec = match opus::Decoder::new(RATE, opus::Channels::Mono) {
-                Ok(d) => d,
-                Err(e) => {
-                    warn!("live call: Opus decoder: {e}");
-                    return;
-                }
-            };
-            // Up to 120 ms a packet.
-            let mut pcm = vec![0i16; RATE as usize / 1000 * 120];
-            while let Some(ev) = track.poll().await {
-                if let TrackRemoteEvent::OnRtpPacket(p) = ev {
-                    if p.payload.is_empty() {
-                        continue;
-                    }
-                    match dec.decode(&p.payload, &mut pcm, false) {
-                        Ok(n) => {
-                            let s: Vec<f32> = pcm[..n]
-                                .iter()
-                                .map(|x| crate::dooraudio::from_i16(*x))
-                                .collect();
-                            if tx.send(s).is_err() {
-                                return;
-                            }
-                        }
-                        Err(e) => debug!("live call: Opus: {e}"),
-                    }
-                }
-            }
-        });
     }
 }
 
-fn track(kind: RtpCodecKind, codec: &RTCRtpCodec, ssrc: u32) -> Result<TrackLocalStaticSample> {
+pub(crate) fn track(
+    kind: RtpCodecKind,
+    codec: &RTCRtpCodec,
+    ssrc: u32,
+) -> Result<TrackLocalStaticSample> {
     Ok(TrackLocalStaticSample::new(
         Instant::now(),
         MediaStreamTrack::new(
@@ -156,21 +137,21 @@ impl LiveCall {
         session: &Value,
         video: Option<VideoIn>,
     ) -> Result<LiveCall> {
+        Self::open_on(Endpoint::Live, http, api, key, session, video).await
+    }
+
+    /// As [`open`](Self::open), on either API.
+    pub async fn open_on(
+        endpoint: Endpoint,
+        http: &reqwest::Client,
+        api: &str,
+        key: &str,
+        session: &Value,
+        video: Option<VideoIn>,
+    ) -> Result<LiveCall> {
         let mut media = MediaEngine::default();
-        let opus_codec = RTCRtpCodec {
-            mime_type: MIME_TYPE_OPUS.to_owned(),
-            clock_rate: 48000,
-            channels: 2,
-            sdp_fmtp_line: "minptime=10;useinbandfec=1".to_owned(),
-            rtcp_feedback: vec![],
-        };
-        media.register_codec(
-            RTCRtpCodecParameters {
-                rtp_codec: opus_codec.clone(),
-                payload_type: OPUS_PT,
-            },
-            RtpCodecKind::Audio,
-        )?;
+        let opus_codec = opus_codec();
+        register_opus(&mut media)?;
         let h264_codec = video.as_ref().map(|v| RTCRtpCodec {
             mime_type: MIME_TYPE_H264.to_owned(),
             clock_rate: 90000,
@@ -231,12 +212,38 @@ impl LiveCall {
             .await
             .context("no local description")?;
 
-        let body = json!({"session": session, "transport": {"type": "webrtc", "sdp": local.sdp}});
-        let resp = http
-            .post(format!("{}/live/sessions", api.trim_end_matches('/')))
+        let api = api.trim_end_matches('/');
+        let req = match endpoint {
+            Endpoint::Live => {
+                let body =
+                    json!({"session": session, "transport": {"type": "webrtc", "sdp": local.sdp}});
+                http.post(format!("{api}/live/sessions"))
+                    .header("content-type", "application/json")
+                    .body(body.to_string())
+            }
+            Endpoint::Realtime => {
+                let boundary = "argus-relay-5c2e81a4";
+                let mut body = String::new();
+                for (name, kind, value) in [
+                    ("sdp", "application/sdp", local.sdp.clone()),
+                    ("session", "application/json", session.to_string()),
+                ] {
+                    body.push_str(&format!(
+                        "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\
+                         Content-Type: {kind}\r\n\r\n{value}\r\n"
+                    ));
+                }
+                body.push_str(&format!("--{boundary}--\r\n"));
+                http.post(format!("{api}/realtime/calls"))
+                    .header(
+                        "content-type",
+                        format!("multipart/form-data; boundary={boundary}"),
+                    )
+                    .body(body)
+            }
+        };
+        let resp = req
             .bearer_auth(key)
-            .header("content-type", "application/json")
-            .body(body.to_string())
             .send()
             .await
             .context("reaching OpenAI")?;
@@ -250,17 +257,21 @@ impl LiveCall {
                 .unwrap_or(text.as_str());
             bail!("OpenAI said {status}: {}", &msg[..msg.len().min(300)]);
         }
-        let answer = v
-            .pointer("/transport/sdp")
-            .and_then(Value::as_str)
-            .context("OpenAI's answer had no SDP")?;
+        let (answer, id) = match endpoint {
+            Endpoint::Live => (
+                v.pointer("/transport/sdp")
+                    .and_then(Value::as_str)
+                    .context("OpenAI's answer had no SDP")?
+                    .to_owned(),
+                v.pointer("/session/id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+            ),
+            Endpoint::Realtime => (text.clone(), String::new()),
+        };
         debug!(answer, "live call: answer");
-        let id = v
-            .pointer("/session/id")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_owned();
-        pc.set_remote_description(RTCSessionDescription::answer(answer.to_owned())?)
+        pc.set_remote_description(RTCSessionDescription::answer(answer)?)
             .await?;
 
         let (ev_tx, events) = mpsc::unbounded_channel();
@@ -287,14 +298,11 @@ impl LiveCall {
             }
         });
 
-        let enc = opus::Encoder::new(RATE, opus::Channels::Mono, opus::Application::Voip)?;
         Ok(LiveCall {
             pc,
             dc,
-            audio,
-            audio_ssrc,
+            out: OpusOut::new(audio, audio_ssrc)?,
             video: video_track,
-            enc: Mutex::new((enc, Vec::new())),
             events,
             sound,
             state,
@@ -314,30 +322,7 @@ impl LiveCall {
         if !self.connected() {
             return Ok(()); // nothing can go out before the call is up
         }
-        let packets = {
-            let mut g = self.enc.lock().unwrap();
-            let (enc, pending) = &mut *g;
-            pending.extend(samples.iter().map(|s| crate::dooraudio::to_i16(*s)));
-            let mut out = Vec::new();
-            let mut buf = [0u8; 1500];
-            while pending.len() >= FRAME {
-                let frame: Vec<i16> = pending.drain(..FRAME).collect();
-                let n = enc.encode(&frame, &mut buf)?;
-                out.push(Bytes::copy_from_slice(&buf[..n]));
-            }
-            out
-        };
-        for p in packets {
-            self.audio
-                .sample_writer(self.audio_ssrc, OPUS_PT)
-                .write_sample(&Sample {
-                    data: p,
-                    duration: Duration::from_millis(20),
-                    ..Sample::new(Instant::now())
-                })
-                .await?;
-        }
-        Ok(())
+        self.out.send(samples).await
     }
 
     /// Whether the call is up (media can flow).
@@ -385,6 +370,107 @@ impl LiveCall {
         .await;
         let _ = self.pc.close().await;
     }
+}
+
+/// Opus as both ends use it.
+pub(crate) fn opus_codec() -> RTCRtpCodec {
+    RTCRtpCodec {
+        mime_type: MIME_TYPE_OPUS.to_owned(),
+        clock_rate: 48000,
+        channels: 2,
+        sdp_fmtp_line: "minptime=10;useinbandfec=1".to_owned(),
+        rtcp_feedback: vec![],
+    }
+}
+
+pub(crate) fn register_opus(media: &mut MediaEngine) -> Result<()> {
+    media.register_codec(
+        RTCRtpCodecParameters {
+            rtp_codec: opus_codec(),
+            payload_type: OPUS_PT,
+        },
+        RtpCodecKind::Audio,
+    )?;
+    Ok(())
+}
+
+/// Sound out on an Opus track: 16 kHz in, 20 ms frames out.
+pub(crate) struct OpusOut {
+    track: Arc<TrackLocalStaticSample>,
+    ssrc: u32,
+    enc: Mutex<(opus::Encoder, Vec<i16>)>,
+}
+
+impl OpusOut {
+    pub(crate) fn new(track: Arc<TrackLocalStaticSample>, ssrc: u32) -> Result<Self> {
+        let enc = opus::Encoder::new(RATE, opus::Channels::Mono, opus::Application::Voip)?;
+        Ok(OpusOut {
+            track,
+            ssrc,
+            enc: Mutex::new((enc, Vec::new())),
+        })
+    }
+
+    pub(crate) async fn send(&self, samples: &[f32]) -> Result<()> {
+        let packets = {
+            let mut g = self.enc.lock().unwrap();
+            let (enc, pending) = &mut *g;
+            pending.extend(samples.iter().map(|s| crate::dooraudio::to_i16(*s)));
+            let mut out = Vec::new();
+            let mut buf = [0u8; 1500];
+            while pending.len() >= FRAME {
+                let frame: Vec<i16> = pending.drain(..FRAME).collect();
+                let n = enc.encode(&frame, &mut buf)?;
+                out.push(Bytes::copy_from_slice(&buf[..n]));
+            }
+            out
+        };
+        for p in packets {
+            self.track
+                .sample_writer(self.ssrc, OPUS_PT)
+                .write_sample(&Sample {
+                    data: p,
+                    duration: Duration::from_millis(20),
+                    ..Sample::new(Instant::now())
+                })
+                .await?;
+        }
+        Ok(())
+    }
+}
+
+/// Decodes a remote Opus track to 16 kHz chunks on `tx`, until it ends.
+pub(crate) fn decode_track(track: Arc<dyn TrackRemote>, tx: mpsc::UnboundedSender<Vec<f32>>) {
+    tokio::spawn(async move {
+        let mut dec = match opus::Decoder::new(RATE, opus::Channels::Mono) {
+            Ok(d) => d,
+            Err(e) => {
+                warn!("live call: Opus decoder: {e}");
+                return;
+            }
+        };
+        // Up to 120 ms a packet.
+        let mut pcm = vec![0i16; RATE as usize / 1000 * 120];
+        while let Some(ev) = track.poll().await {
+            if let TrackRemoteEvent::OnRtpPacket(p) = ev {
+                if p.payload.is_empty() {
+                    continue;
+                }
+                match dec.decode(&p.payload, &mut pcm, false) {
+                    Ok(n) => {
+                        let s: Vec<f32> = pcm[..n]
+                            .iter()
+                            .map(|x| crate::dooraudio::from_i16(*x))
+                            .collect();
+                        if tx.send(s).is_err() {
+                            return;
+                        }
+                    }
+                    Err(e) => debug!("live call: Opus: {e}"),
+                }
+            }
+        }
+    });
 }
 
 /// Turns a camera's frames (length-prefixed NAL units) into what the

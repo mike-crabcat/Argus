@@ -49,6 +49,9 @@
     // Argus was last heard, the level meter on its sound, and tool calls
     // waiting per piece of helper work.
     _live: false,
+    // The call goes through Argus, whose echo filter cleans the mic: the
+    // mic stays on while Argus talks, so people can talk over it.
+    _relay: false,
     _heardAt: 0,
     _meter: null,
     _jobs: {},
@@ -162,6 +165,7 @@
         const text = await r.text();
         mark("answer");
         this._live = r.headers.get("x-argus-voice") === "live";
+        this._relay = r.headers.get("x-argus-relay") === "1";
         if (!r.ok && this._live && warm) {
           // GPT-Live: no warm-up. The next tap connects.
           this._quiet_stop();
@@ -261,7 +265,7 @@
 
     // The mic is live only when talking and Argus isn't.
     _apply() {
-      const on = !this._held && !this._muted;
+      const on = !this._held && (!this._muted || this._relay);
       if (this._mic) this._mic.getAudioTracks().forEach((t) => { t.enabled = on; });
     },
 

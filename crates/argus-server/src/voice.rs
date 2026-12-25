@@ -70,6 +70,11 @@ pub struct Settings {
     pub model: String,
     #[serde(default = "default_voice")]
     pub voice: String,
+    /// Calls go through Argus, whose echo filter takes Argus's own voice
+    /// out of the phone's mic, so people can talk over it on loudspeaker
+    /// (a trial; off, the browser mutes its mic while Argus talks).
+    #[serde(default)]
+    pub relay: bool,
 }
 
 fn default_model() -> String {
@@ -86,6 +91,7 @@ impl Default for Settings {
             api_key: None,
             model: default_model(),
             voice: default_voice(),
+            relay: false,
         }
     }
 }
@@ -98,6 +104,8 @@ pub struct SettingsEdit {
     pub model: Option<String>,
     #[serde(default)]
     pub voice: Option<String>,
+    #[serde(default)]
+    pub relay: Option<bool>,
 }
 
 /// The voice settings and the way to OpenAI.
@@ -144,6 +152,7 @@ impl Voice {
             "configured": s.api_key.is_some(),
             "model": s.model,
             "voice": s.voice,
+            "relay": s.relay,
             "models": MODELS,
             "voices": VOICES,
         })
@@ -175,6 +184,9 @@ impl Voice {
             anyhow::ensure!(VOICES.contains(&v.as_str()), "no voice called {v}");
             next.voice = v.clone();
         }
+        if let Some(r) = e.relay {
+            next.relay = r;
+        }
         let tmp = self.path.with_extension("json.tmp");
         std::fs::write(&tmp, serde_json::to_vec_pretty(&next)?)?;
         #[cfg(unix)]
@@ -186,6 +198,35 @@ impl Voice {
         *cur = next;
         drop(cur);
         Ok(self.status())
+    }
+
+    /// Starts a call relayed through Argus (see [`crate::voicerelay`]):
+    /// Argus calls OpenAI itself and answers the browser's offer.
+    pub async fn relay_call(&self, offer: &str, session: &Value, live: bool) -> Result<String> {
+        let key = self
+            .settings()
+            .api_key
+            .context("voice isn't set up: add an OpenAI key in Set up")?;
+        anyhow::ensure!(offer.starts_with("v="), "that isn't a WebRTC offer");
+        let endpoint = if live {
+            crate::livecall::Endpoint::Live
+        } else {
+            crate::livecall::Endpoint::Realtime
+        };
+        let up = crate::livecall::LiveCall::open_on(
+            endpoint, &self.http, &self.api, &key, session, None,
+        )
+        .await?;
+        crate::voicerelay::answer(
+            offer,
+            up,
+            crate::dooraudio::EchoSettings {
+                enabled: true,
+                delay_ms: None,
+                noise_suppression: true,
+            },
+        )
+        .await
     }
 
     /// Starts a GPT-Live call: `POST /v1/live/sessions` with the offer and
@@ -1120,17 +1161,27 @@ pub mod http {
             .unwrap_or(chrono_tz::UTC);
         let settings = v.settings();
         let instructions = super::instructions(now_ms(), tz, &who, &people, &lists);
-        let answer = if live {
-            v.live_call(&offer, &super::live_session(&settings, instructions))
-                .await
+        let session = if live {
+            super::live_session(&settings, instructions)
         } else {
-            v.call(&offer, &super::session(&settings, instructions))
-                .await
+            super::session(&settings, instructions)
+        };
+        let answer = if settings.relay {
+            v.relay_call(&offer, &session, live).await
+        } else if live {
+            v.live_call(&offer, &session).await
+        } else {
+            v.call(&offer, &session).await
         };
         let kind = if live { "live" } else { "realtime" };
+        let relay = if settings.relay { "1" } else { "0" };
         match answer {
             Ok(answer) => (
-                [("content-type", "application/sdp"), ("x-argus-voice", kind)],
+                [
+                    ("content-type", "application/sdp"),
+                    ("x-argus-voice", kind),
+                    ("x-argus-relay", relay),
+                ],
                 answer,
             )
                 .into_response(),

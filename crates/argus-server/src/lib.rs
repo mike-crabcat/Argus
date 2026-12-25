@@ -39,6 +39,7 @@ pub mod summaries;
 pub mod timearg;
 pub mod triggers;
 pub mod voice;
+pub mod voicerelay;
 pub mod voices;
 pub mod wake;
 pub mod weather;
