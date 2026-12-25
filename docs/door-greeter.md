@@ -36,6 +36,21 @@ next to its mic, so:
 Every step is a setting under "Talking and listening". Turning "Visitors
 can talk over Argus" off makes Argus deaf while it talks instead.
 
+## GPT-Live and the doorbell's video
+
+Choose GPT-Live (`gpt-live-1.2`) as the greeter's model in the Door
+greeter card (or for Talk, with the greeter on "Same as Talk"). Argus then
+joins a WebRTC call to OpenAI itself: the doorbell's cleaned mic goes up,
+GPT-Live's voice comes back to the doorbell's speaker, and the doorbell's
+own H.264 sub stream goes up as it is, with no re-encoding, so the model
+can see the porch while it talks. GPT-Live greets first, decides when to
+talk, and stops when the visitor talks over it, so the talk-over gate and
+truncation above don't apply. Its helper model runs the door's tools.
+About US 7 cents a minute with video, plus the helper.
+
+The video goes to OpenAI for the length of each call. Faces are still
+recognised only on Argus.
+
 ## Privacy
 
 - Visitors are never enrolled: their face is compared with the
@@ -51,6 +66,8 @@ can talk over Argus" off makes Argus deaf while it talks instead.
 ```
 argus doorbell ability            # logs in, prints what the speaker takes; silent
 argus doorbell listen --seconds 5 # records the mic; silent
+argus doorbell live-test           # a GPT-Live call with the doorbell's video; says what it sees; silent at the door
+argus doorbell live-test --greeter # the same with the greeter's session (it greets; tools answered "done")
 argus doorbell talk-test          # plays beeps at the door and records the mic
 argus doorbell talk-test --say "Hello, this is a test." --volume 70
 ```

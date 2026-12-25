@@ -114,6 +114,29 @@ garage door.
 
 Cost is a rough guess until it's been measured: about US$0.50 to US$1.50
 for ten minutes of talking on the full model, a third of that on mini.
+
+### GPT-Live
+
+**Settings > Voice > Model** also offers GPT-Live (`gpt-live-1.2`),
+OpenAI's newer conversational model. It decides for itself when to talk,
+and it hands lists, reminders and the calendar to a helper model
+(`gpt-6-luna`, billed separately), which uses the same tools. A waiting
+GPT-Live call is billed by the minute (about US 2 cents), so with it the
+fridge and phones don't keep a call ready: they connect when someone
+talks, a second or so later. Talking costs about US 5 cents a minute plus
+the helper. GPT-Live doesn't say when it has finished a reply, so the
+browser listens to the call's own sound and keeps its mic off while Argus
+is audible.
+
+### Talking over Argus on loudspeaker (trial)
+
+Phones on loudspeaker (iPhones above all) let Argus's voice back into
+their own mic, which is why the mic is off while Argus talks. With **Let
+people talk over Argus on loudspeaker** on, a call goes through Argus
+instead: Argus answers the phone's call, makes its own to OpenAI, and runs
+the phone's mic through the doorbell's echo canceller, so the mic can stay
+on. Events pass through unchanged, so everything else works as before. The
+phone must be able to reach Argus directly (at home, or over Tailscale).
 Microphones need HTTPS (or `localhost`), the same as notifications.
 
 ## Wake word
