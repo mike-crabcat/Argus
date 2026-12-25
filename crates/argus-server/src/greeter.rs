@@ -617,7 +617,13 @@ impl Greeter {
         let speaker = Speaker::open(conn, played.clone()).await?;
         let voice = w.voice.settings();
         let key = voice.api_key.clone().context("no OpenAI key in Set up")?;
-        let model = s.model.clone().unwrap_or(voice.model.clone());
+        // The app's model when the greeter has none of its own; GPT-Live
+        // calls run elsewhere (see call_live), so not that one here.
+        let model = s
+            .model
+            .clone()
+            .unwrap_or(voice.model.clone())
+            .replace(crate::voice::LIVE_MODEL, crate::voice::DEFAULT_MODEL);
         let ws = connect(&w.api_url, &key, &model).await?;
         let (mut ws_tx, mut ws_rx) = ws.split();
         let session = session(&s, &voice, instructions(&s, household.as_deref(), test));

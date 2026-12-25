@@ -492,7 +492,10 @@ impl Family {
         });
         note(
             ui,
-            "Best is the most capable; Mini costs about a third as much.",
+            "Best is the most capable; Mini costs about a third as much. GPT-Live talks \
+             more naturally and hands lists, reminders and the calendar to a helper model; \
+             it costs about US 5 cents a minute plus the helper, and the fridge connects \
+             when you talk instead of staying ready.",
             TEXT_3,
         );
         if pill(ui, "Turn off voice", "voice-off", Kind::Danger, true).clicked() {
@@ -2097,7 +2100,9 @@ fn note(ui: &mut egui::Ui, text: &str, color: Color32) {
 }
 
 fn model_label(m: &str) -> String {
-    if m.ends_with("-mini") {
+    if m.starts_with("gpt-live") {
+        format!("GPT-Live ({m})")
+    } else if m.ends_with("-mini") {
         format!("Mini ({m})")
     } else {
         format!("Best ({m})")
