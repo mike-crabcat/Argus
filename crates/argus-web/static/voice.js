@@ -18,6 +18,7 @@
   // its own output, and counts it done after this long below SPEAK_LEVEL.
   const LIVE_QUIET_MS = 700;
   const SPEAK_LEVEL = 0.01; // RMS of the call's sound, 0..1
+  const LIVE_MAX_MS = 10 * 60000; // a GPT-Live call never runs longer
 
   const v = {
     // "idle", "warming" / "warm" (connecting / connected in the background,
@@ -187,6 +188,12 @@
             }
           }
           if (idle > QUIET_MS && this.state === "listening") this.stop();
+          // GPT-Live: a call stuck "thinking" (a helper turn that never
+          // finished) or one that just runs on still ends.
+          if (this._live && this._pc && !this._held) {
+            if (idle > QUIET_MS && this.state === "thinking") this.stop();
+            if (Date.now() - this._since > LIVE_MAX_MS) this.stop();
+          }
         }, 1000);
       } catch (e) {
         if (this._held) {
@@ -398,7 +405,9 @@
     },
 
     _live_event(ev) {
-      this._touch();
+      // Only talk and work count as activity: GPT-Live also sends usage
+      // updates every few seconds, which kept quiet calls open for good.
+      if (/transcript|delegation|response\.event/.test(ev.type || "")) this._touch();
       switch (ev.type) {
         case "session.input_transcript.delta":
           if (ev.delta) this._say("you", ev.delta, true);

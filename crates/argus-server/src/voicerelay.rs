@@ -149,6 +149,11 @@ async fn relay(
     });
     info!("voice relay: a call through Argus's echo filter");
     let mut tick = tokio::time::interval(Duration::from_millis(100));
+    // When anyone last said or did anything (us), and when the call began:
+    // Argus ends a call that has gone quiet or run long, whatever the
+    // device does.
+    let begun = now_us();
+    let mut active = now_us();
     let mut stats = TalkOver::default();
     let mut up_open = false;
     let mut backlog: Vec<String> = Vec::new();
@@ -183,6 +188,9 @@ async fn relay(
                     }
                     Some("argus.closed") => break,
                     _ => {
+                        if is_activity(&e) {
+                            active = now_us();
+                        }
                         stats.event(&e);
                         let _ = dc.send_text(&e.to_string()).await;
                     }
@@ -198,6 +206,18 @@ async fn relay(
             }
             _ = tick.tick() => {
                 stats.tick();
+                let now = now_us();
+                // Only GPT-Live bills a waiting call; a Realtime one may
+                // wait (the fridge keeps one ready).
+                let live = up.endpoint == crate::livecall::Endpoint::Live;
+                if live && now - active > QUIET_US {
+                    info!("voice relay: nothing said for a while; hanging up");
+                    break;
+                }
+                if live && now - begun > MAX_US {
+                    info!("voice relay: the call ran out of time");
+                    break;
+                }
                 let s = state.borrow_and_update().clone();
                 let u = up.state.borrow().clone();
                 if ["failed", "closed", "disconnected"].contains(&s.as_str())
@@ -220,6 +240,23 @@ async fn relay(
     up.close().await;
     let _ = pc.close().await;
     Ok(())
+}
+
+/// A relayed call with nothing said for this long ends (us).
+const QUIET_US: i64 = 90_000_000;
+/// ...and none runs longer than this.
+const MAX_US: i64 = 15 * 60_000_000;
+
+/// Whether an event from OpenAI is someone talking or Argus working (not
+/// usage, rate limits or acknowledgements, which come by themselves).
+fn is_activity(e: &Value) -> bool {
+    let t = e["type"].as_str().unwrap_or("");
+    t.contains("transcript")
+        || t.contains("speech_started")
+        || t.starts_with("session.delegation")
+        || t == "response.event"
+        || t == "response.created"
+        || t.starts_with("response.function_call")
 }
 
 /// What happened when the person talked while Argus did, for the logs:
@@ -305,6 +342,35 @@ impl TalkOver {
         } else if now_us() - at > 3_000_000 {
             self.open = None;
             info!("voice relay: Argus kept talking over them");
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_activity;
+    use serde_json::json;
+
+    #[test]
+    fn usage_updates_dont_keep_a_call_open() {
+        for t in [
+            "session.usage.updated",
+            "rate_limits.updated",
+            "session.instructions.appended",
+            "session.started",
+        ] {
+            assert!(!is_activity(&json!({"type": t})), "{t}");
+        }
+        for t in [
+            "session.input_transcript.delta",
+            "session.output_transcript.delta",
+            "input_audio_buffer.speech_started",
+            "conversation.item.input_audio_transcription.completed",
+            "response.output_audio_transcript.delta",
+            "session.delegation.created",
+            "response.event",
+        ] {
+            assert!(is_activity(&json!({"type": t})), "{t}");
         }
     }
 }
