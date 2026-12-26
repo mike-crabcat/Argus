@@ -136,6 +136,8 @@ people talk over Argus on loudspeaker** on, a call goes through Argus
 instead: Argus answers the phone's call, makes its own to OpenAI, and runs
 the phone's mic through the doorbell's echo canceller, so the mic can stay
 on. Events pass through unchanged, so everything else works as before. The
+browser's own echo cancelling is off on these calls: it turns the mic
+right down while sound plays, which also hides someone talking over Argus. The
 phone must be able to reach Argus directly (at home, or over Tailscale).
 Microphones need HTTPS (or `localhost`), the same as notifications.
 
