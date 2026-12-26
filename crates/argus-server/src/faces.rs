@@ -63,6 +63,18 @@ const MAX_SAMPLES: usize = 30;
 /// Pictures taken per event, one a second.
 const PASS_FRAMES: u32 = 8;
 const PASS_EVERY: Duration = Duration::from_secs(1);
+/// How far back a pass looks first, and how often in that time (us).
+const LOOK_BACK_US: i64 = 5_000_000;
+const LOOK_BACK_EVERY_US: i64 = 250_000;
+
+/// What a pass has seen so far.
+#[derive(Default)]
+struct PassState {
+    frames: Vec<(Option<String>, f32)>,
+    best: Option<(f32, Vec<f32>, Vec<u8>)>,
+    written: Option<(Option<String>, Level)>,
+    done: bool,
+}
 /// Smaller faces (eye to eye, in pixels) are too small to tell apart.
 const MIN_EYES: f32 = 18.0;
 /// At enrolment the face should fill more of the picture.
@@ -408,6 +420,8 @@ pub struct Faces {
     results: Mutex<HashMap<i64, Who>>,
     changed: Notify,
     sources: Mutex<HashMap<String, Arc<dyn StillSource>>>,
+    /// Cameras' last seconds of video, for looking back.
+    recent: Mutex<HashMap<String, Arc<crate::recent::RecentVideo>>>,
     home: OnceLock<Arc<crate::home::Home>>,
     http: reqwest::Client,
     /// Time between pictures in a pass ([`PASS_EVERY`]; shorter in tests).
@@ -464,6 +478,7 @@ impl Faces {
             results: Mutex::new(HashMap::new()),
             changed: Notify::new(),
             sources: Mutex::new(HashMap::new()),
+            recent: Mutex::new(HashMap::new()),
             home: OnceLock::new(),
             every: Mutex::new(PASS_EVERY),
             http: reqwest::Client::builder()
@@ -879,81 +894,124 @@ impl Faces {
     async fn pass(&self, camera: &str, source: Arc<dyn StillSource>) -> Result<()> {
         let t0 = tokio::time::Instant::now();
         let every = *self.every.lock().unwrap();
-        let mut frames: Vec<(Option<String>, f32)> = Vec::new();
-        let mut best: Option<(f32, Vec<f32>, Vec<u8>)> = None;
-        let mut written: Option<(Option<String>, Level)> = None;
-        for n in 0..PASS_FRAMES {
-            tokio::time::sleep_until(t0 + every * n).await;
-            let shot = match source.grab().await {
-                Ok(j) => j,
-                Err(e) => {
-                    debug!(camera, "faces: no picture: {e:#}");
-                    continue;
-                }
-            };
-            let p = tokio::task::spawn_blocking(move || picture(&shot)).await??;
-            let found = match self.analyze(p.clone()).await {
-                Ok(f) => f,
-                Err(e) => {
-                    warn!(camera, "faces: {e:#}");
+        let mut st = PassState::default();
+        // First the seconds before the event: cameras report a person late,
+        // often as they turn away.
+        let recent = self.recent.lock().unwrap().get(camera).cloned();
+        if let Some(r) = recent {
+            let since = crate::recorder::now_us() - LOOK_BACK_US;
+            let pics =
+                tokio::task::spawn_blocking(move || r.pictures(since, LOOK_BACK_EVERY_US)).await?;
+            debug!(camera, pictures = pics.len(), "faces: looking back");
+            for p in pics {
+                if self.consider(camera, p, &mut st, false).await? {
                     break;
                 }
-            };
-            let Some(f) = found
-                .iter()
-                .find(|f| f.face.eye_distance() >= MIN_EYES && f.sharp >= MIN_SHARP)
-            else {
-                continue;
-            };
-            let (person, score) = match self.identify(&f.emb) {
-                Some((p, s)) => (Some(p), s),
-                None => (None, 0.0),
-            };
-            frames.push((person, score));
-            // The face shown is the best match's (or the biggest).
-            let size = f.face.eye_distance();
-            let rank = score.max(0.0) * 100.0 + size / 1000.0;
-            if best.as_ref().is_none_or(|b| rank > b.0) {
-                let face_jpeg = face_jpeg(&p, &f.face)?;
-                best = Some((rank, f.emb.clone(), face_jpeg));
-            }
-            let (who, level, top) = decide(&frames, &self.settings());
-            let now = (who.clone(), level);
-            if written.as_ref() != Some(&now) || n + 1 == PASS_FRAMES {
-                let w = Who {
-                    person: who,
-                    level,
-                    score: top,
-                    frames: frames.len() as u32,
-                    confirmed: false,
-                    name: None,
-                    emb: best.as_ref().map(|b| b.1.clone()).unwrap_or_default(),
-                };
-                let ids = self
-                    .passes
-                    .lock()
-                    .unwrap()
-                    .get(camera)
-                    .cloned()
-                    .unwrap_or_default();
-                for id in ids {
-                    self.put_who(id, &w, best.as_ref().map(|b| b.2.as_slice()))?;
-                }
-                written = Some(now);
-            }
-            if level == Level::Sure && frames.len() >= 3 {
-                break;
             }
         }
-        if let Some((who, level)) = &written {
+        if !st.done {
+            for n in 0..PASS_FRAMES {
+                tokio::time::sleep_until(t0 + every * n).await;
+                let shot = match source.grab().await {
+                    Ok(j) => j,
+                    Err(e) => {
+                        debug!(camera, "faces: no picture: {e:#}");
+                        continue;
+                    }
+                };
+                let p = tokio::task::spawn_blocking(move || picture(&shot)).await??;
+                if self
+                    .consider(camera, p, &mut st, n + 1 == PASS_FRAMES)
+                    .await?
+                {
+                    break;
+                }
+            }
+        }
+        if let Some((who, level)) = &st.written {
             info!(
                 camera,
                 who = who.as_deref().unwrap_or("someone"),
                 ?level,
+                looks = st.frames.len(),
                 "faces: seen"
             );
         }
         Ok(())
+    }
+
+    /// One picture of a pass: its best face, scored, and the event's
+    /// `who.json` updated when the answer changes. True to stop.
+    async fn consider(
+        &self,
+        camera: &str,
+        p: Picture,
+        st: &mut PassState,
+        last: bool,
+    ) -> Result<bool> {
+        let found = match self.analyze(p.clone()).await {
+            Ok(f) => f,
+            Err(e) => {
+                warn!(camera, "faces: {e:#}");
+                st.done = true;
+                return Ok(true);
+            }
+        };
+        let Some(f) = found
+            .iter()
+            .find(|f| f.face.eye_distance() >= MIN_EYES && f.sharp >= MIN_SHARP)
+        else {
+            return Ok(false);
+        };
+        let (person, score) = match self.identify(&f.emb) {
+            Some((p, s)) => (Some(p), s),
+            None => (None, 0.0),
+        };
+        st.frames.push((person, score));
+        // The face shown is the best match's (or the biggest).
+        let size = f.face.eye_distance();
+        let rank = score.max(0.0) * 100.0 + size / 1000.0;
+        if st.best.as_ref().is_none_or(|b| rank > b.0) {
+            let face_jpeg = face_jpeg(&p, &f.face)?;
+            st.best = Some((rank, f.emb.clone(), face_jpeg));
+        }
+        let (who, level, top) = decide(&st.frames, &self.settings());
+        let now = (who.clone(), level);
+        if st.written.as_ref() != Some(&now) || last {
+            let w = Who {
+                person: who,
+                level,
+                score: top,
+                frames: st.frames.len() as u32,
+                confirmed: false,
+                name: None,
+                emb: st.best.as_ref().map(|b| b.1.clone()).unwrap_or_default(),
+            };
+            let ids = self
+                .passes
+                .lock()
+                .unwrap()
+                .get(camera)
+                .cloned()
+                .unwrap_or_default();
+            for id in ids {
+                self.put_who(id, &w, st.best.as_ref().map(|b| b.2.as_slice()))?;
+            }
+            st.written = Some(now);
+        }
+        if level == Level::Sure && st.frames.len() >= 3 {
+            st.done = true;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Where `camera`'s last seconds of video are kept, for looking back.
+    pub fn add_recent(&self, camera: &str, recent: Arc<crate::recent::RecentVideo>) {
+        self.recent
+            .lock()
+            .unwrap()
+            .insert(camera.to_owned(), recent);
     }
 
     /// Someone says event `id` shows `person` (or, with None, not who Argus

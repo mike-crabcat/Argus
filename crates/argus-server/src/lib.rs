@@ -26,6 +26,7 @@ pub mod plan_agent;
 pub mod plan_image;
 pub mod plan_import;
 pub mod push;
+pub mod recent;
 pub mod recorder;
 pub mod reminders;
 pub mod reolink;
