@@ -67,6 +67,11 @@ const SNAP_WAIT: Duration = Duration::from_secs(3);
 /// After Snap fails, the video is used at once for this long before the
 /// camera is asked again, so stills aren't late.
 const SNAP_REST: Duration = Duration::from_secs(5 * 60);
+/// ...and, once it has failed this many times running, for
+/// [`SNAP_REST_LONG`]: a camera whose snapshots stay broken (the doorbell,
+/// since 22 December) shouldn't cost every visit its first seconds.
+const SNAP_FAILS_LONG: u32 = 3;
+const SNAP_REST_LONG: Duration = Duration::from_secs(6 * 3600);
 /// A keyframe older than this isn't a picture of the event (the camera has
 /// dropped off).
 const KEYFRAME_MAX_AGE_US: i64 = 15_000_000;
@@ -80,6 +85,8 @@ pub struct VideoBacked {
     live: Arc<crate::live::Live>,
     /// Until when Snap is left alone, having failed.
     resting: Mutex<Option<tokio::time::Instant>>,
+    /// Snap failures in a row.
+    fails: Mutex<u32>,
 }
 
 impl VideoBacked {
@@ -89,6 +96,7 @@ impl VideoBacked {
             snaps,
             live,
             resting: Mutex::new(None),
+            fails: Mutex::new(0),
         }
     }
 
@@ -119,6 +127,7 @@ impl VideoBacked {
                 let e = match r {
                     Ok(jpeg) => {
                         *self.resting.lock().unwrap_or_else(|e| e.into_inner()) = None;
+                        *self.fails.lock().unwrap_or_else(|e| e.into_inner()) = 0;
                         if resting.is_some() {
                             tracing::info!(camera = %self.camera, "camera snapshots work again");
                         }
@@ -126,8 +135,18 @@ impl VideoBacked {
                     }
                     Err(e) => e,
                 };
+                let fails = {
+                    let mut f = self.fails.lock().unwrap_or_else(|e| e.into_inner());
+                    *f += 1;
+                    *f
+                };
+                let rest = if fails >= SNAP_FAILS_LONG {
+                    SNAP_REST_LONG
+                } else {
+                    SNAP_REST
+                };
                 *self.resting.lock().unwrap_or_else(|e| e.into_inner()) =
-                    Some(tokio::time::Instant::now() + SNAP_REST);
+                    Some(tokio::time::Instant::now() + rest);
                 if resting.is_none() {
                     warn!(camera = %self.camera, "camera snapshots fail; using its video: {e:#}");
                 }
