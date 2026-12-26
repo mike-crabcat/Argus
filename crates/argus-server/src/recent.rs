@@ -143,6 +143,9 @@ mod tests {
         // Frames 15..29 span 14/15 s: pictures at 0, 0.25, 0.5, 0.75 s on.
         assert_eq!(pics.len(), 4, "{}", pics.len());
         assert!(pics[0].wall_us >= since);
-        assert!(pics.windows(2).all(|w| w[1].wall_us - w[0].wall_us >= 250_000));
+        assert!(
+            pics.windows(2)
+                .all(|w| w[1].wall_us - w[0].wall_us >= 250_000)
+        );
     }
 }
