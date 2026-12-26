@@ -75,6 +75,8 @@ pub struct LiveCall {
     pub state: watch::Receiver<String>,
     /// OpenAI's session id.
     pub id: String,
+    /// The API the call is on.
+    pub endpoint: Endpoint,
 }
 
 struct Handler {
@@ -307,6 +309,7 @@ impl LiveCall {
             sound,
             state,
             id,
+            endpoint,
         })
     }
 
