@@ -674,6 +674,11 @@ async fn run(cfg: Config) -> Result<()> {
     let voices = argus_server::voices::Voices::open(&cfg.storage.root)?;
     for (name, source) in &snapshots {
         faces.add_source(name, source.clone());
+        // The main stream's last seconds, so a face check can look back
+        // (a few MB a camera; which cameras look for faces can change).
+        if let Some(stream) = live.get(name, "main").or_else(|| live.get(name, "sub")) {
+            faces.add_recent(name, argus_server::recent::RecentVideo::spawn(stream));
+        }
         let faces = faces.clone();
         let name = name.clone();
         let stills = still_starters.remove(&name);
