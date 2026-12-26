@@ -148,7 +148,8 @@ async fn relay(
         }
     });
     info!("voice relay: a call through Argus's echo filter");
-    let mut tick = tokio::time::interval(Duration::from_millis(500));
+    let mut tick = tokio::time::interval(Duration::from_millis(100));
+    let mut stats = TalkOver::default();
     let mut up_open = false;
     let mut backlog: Vec<String> = Vec::new();
     loop {
@@ -159,10 +160,12 @@ async fn relay(
             }
             c = canceller.out.recv() => {
                 let Some(c) = c else { break };
+                stats.mic(&c);
                 up.send_sound(&c.samples).await?;
             }
             s = up.sound.recv() => {
                 let Some(s) = s else { break };
+                stats.voice(&s);
                 played.lock().unwrap().push(now_us(), &s);
                 out.send(&s).await?;
             }
@@ -179,7 +182,10 @@ async fn relay(
                         }
                     }
                     Some("argus.closed") => break,
-                    _ => { let _ = dc.send_text(&e.to_string()).await; }
+                    _ => {
+                        stats.event(&e);
+                        let _ = dc.send_text(&e.to_string()).await;
+                    }
                 }
             }
             t = phone.recv() => {
@@ -191,6 +197,7 @@ async fn relay(
                 }
             }
             _ = tick.tick() => {
+                stats.tick();
                 let s = state.borrow_and_update().clone();
                 let u = up.state.borrow().clone();
                 if ["failed", "closed", "disconnected"].contains(&s.as_str())
@@ -201,11 +208,103 @@ async fn relay(
             }
         }
     }
+    let (mic, clean) = stats.levels();
     info!(
+        talked_over = stats.overlaps,
+        argus_stopped = stats.stopped,
+        mic_db_while_argus_talked = mic,
+        cleaned_db_while_argus_talked = clean,
         echo_delay_ms = canceller.delay_us.lock().unwrap().map(|d| d / 1000),
         "voice relay: call over"
     );
     up.close().await;
     let _ = pc.close().await;
     Ok(())
+}
+
+/// What happened when the person talked while Argus did, for the logs:
+/// levels in and out of the echo filter while Argus talked, how often the
+/// model heard the person over it, and whether Argus stopped. No words
+/// are kept.
+#[derive(Default)]
+struct TalkOver {
+    /// When Argus's voice was last audible (us).
+    voice_at: i64,
+    /// Sums of mic and cleaned dB while Argus talked, and how many frames.
+    mic_db: f64,
+    clean_db: f64,
+    frames: u32,
+    overlaps: u32,
+    stopped: u32,
+    /// An overlap being watched: when, and the levels then.
+    open: Option<(i64, f32, f32)>,
+    last: (f32, f32),
+}
+
+impl TalkOver {
+    fn talking(&self) -> bool {
+        now_us() - self.voice_at < 300_000
+    }
+
+    fn voice(&mut self, s: &[f32]) {
+        if s.iter().any(|x| x.abs() > 0.003) {
+            self.voice_at = now_us();
+        }
+    }
+
+    fn mic(&mut self, c: &crate::dooraudio::Cleaned) {
+        self.last = (c.mic_db, c.clean_db);
+        if self.talking() {
+            self.mic_db += c.mic_db as f64;
+            self.clean_db += c.clean_db as f64;
+            self.frames += 1;
+        }
+    }
+
+    fn levels(&self) -> (Option<f32>, Option<f32>) {
+        if self.frames == 0 {
+            return (None, None);
+        }
+        let n = self.frames as f64;
+        (
+            Some((self.mic_db / n) as f32),
+            Some((self.clean_db / n) as f32),
+        )
+    }
+
+    /// An event from OpenAI: speech heard while Argus talks is the person
+    /// talking over it.
+    fn event(&mut self, e: &Value) {
+        let heard = match e["type"].as_str() {
+            Some("input_audio_buffer.speech_started") => true,
+            Some("session.input_transcript.delta") => {
+                e["delta"].as_str().is_some_and(|d| !d.trim().is_empty())
+            }
+            _ => false,
+        };
+        if heard && self.talking() && self.open.is_none() {
+            self.overlaps += 1;
+            self.open = Some((now_us(), self.last.0, self.last.1));
+            info!(
+                mic_db = self.last.0,
+                cleaned_db = self.last.1,
+                "voice relay: heard the person while Argus talked"
+            );
+        }
+    }
+
+    fn tick(&mut self) {
+        let Some((at, ..)) = self.open else { return };
+        if !self.talking() {
+            self.stopped += 1;
+            self.open = None;
+            info!(
+                after_ms = (now_us() - at) / 1000,
+                "voice relay: Argus stopped for them"
+            );
+        } else if now_us() - at > 3_000_000 {
+            self.open = None;
+            info!("voice relay: Argus kept talking over them");
+        }
+    }
 }
