@@ -122,8 +122,16 @@
         if (!navigator.mediaDevices || !window.RTCPeerConnection) {
           throw new Error("This browser can't do voice (needs HTTPS and a microphone).");
         }
+        // Calls through Argus's echo filter take the mic raw: the
+        // browser's own echo cancelling turns the mic right down while
+        // Argus plays, which also drowns out someone talking over it.
+        let filtered = false;
+        try {
+          const auth0 = this._token ? { Authorization: "Bearer " + this._token } : {};
+          filtered = !!(await (await fetch("/api/voice", { headers: auth0 })).json()).relay;
+        } catch (_) {}
         this._mic = await navigator.mediaDevices.getUserMedia({
-          audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
+          audio: { echoCancellation: !filtered, noiseSuppression: true, autoGainControl: true },
         });
         mark("mic");
         this._apply();
