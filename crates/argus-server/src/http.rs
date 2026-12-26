@@ -61,6 +61,10 @@
 //!   [`crate::calendar`]).
 //! * `/api/garage/...`: the garage door: state, open, close, stop (any
 //!   token; see [`crate::garage`]).
+//! * `/api/assistants/...`: other agents that may use this house (main
+//!   token only; see [`crate::assistants`]).
+//! * `POST /api/mcp`: the MCP server those agents use, with their own keys
+//!   (see [`crate::mcp`]).
 //! * Anything else: static files from `[http] web_root` (the browser app),
 //!   if configured. These need no token; the API does.
 //!
@@ -149,6 +153,8 @@ pub struct AppState {
     pub voices: Option<Arc<crate::voices::Voices>>,
     /// What counts as an event, per camera. None disables `/api/zones`.
     pub zones: Option<Arc<crate::zones::Zones>>,
+    /// Other agents that may use this house. None disables `/api/mcp`.
+    pub assistants: Option<Arc<crate::assistants::Assistants>>,
 }
 
 /// Who made a request, set by the auth middleware.
@@ -445,6 +451,15 @@ pub fn router(state: AppState) -> Router {
             "/api/faces/events/{id}/confirm",
             axum::routing::post(crate::faces::http::confirm),
         )
+        .route(
+            "/api/assistants",
+            get(crate::assistants::http::list).post(crate::assistants::http::create),
+        )
+        .route(
+            "/api/assistants/{id}",
+            axum::routing::put(crate::assistants::http::edit)
+                .delete(crate::assistants::http::remove),
+        )
         .route("/api/zones", get(crate::zones::http::list))
         .route(
             "/api/zones/{camera}",
@@ -522,7 +537,13 @@ pub fn router(state: AppState) -> Router {
     let pairing = Router::new()
         .route("/api/pair", axum::routing::post(start_pairing))
         .route("/api/pair/{secret}", get(poll_pairing));
+    // Assistants' keys work here and nowhere else.
+    let mcp = Router::new().route(
+        crate::mcp::PATH,
+        axum::routing::post(crate::mcp::http::post),
+    );
     api.merge(pairing)
+        .merge(mcp)
         .route("/healthz", get(healthz))
         .fallback(static_file)
         .with_state(state)

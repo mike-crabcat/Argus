@@ -134,6 +134,8 @@ pub enum Setting {
     Phones,
     Voice,
     Spend,
+    /// Other agents that may use this house.
+    Assistants,
     Stats,
     SignOut,
     /// Teach Argus this phone's person's face.
@@ -155,6 +157,7 @@ impl Setting {
             Setting::Voice => "Voice",
             Setting::Phones => "Phones & tablets",
             Setting::Spend => "Agent spend",
+            Setting::Assistants => "Assistants",
             Setting::Stats => "Video stats",
             Setting::SignOut => "Sign out",
             Setting::Face => "Your face",
@@ -173,6 +176,7 @@ impl Setting {
             Setting::Voice => "set-voice",
             Setting::Phones => "set-phones",
             Setting::Spend => "set-spend",
+            Setting::Assistants => "set-assistants",
             Setting::Stats => "set-stats",
             Setting::SignOut => "sign-out",
             Setting::Face => "set-face",
@@ -191,6 +195,7 @@ impl Setting {
             Setting::Voice => Icon::Mic,
             Setting::Phones => Icon::Phone,
             Setting::Spend => Icon::Coin,
+            Setting::Assistants => Icon::Robot,
             Setting::Stats => Icon::Chip,
             Setting::SignOut => Icon::Exit,
             Setting::Face => Icon::People,
@@ -208,7 +213,7 @@ impl Setting {
             | Setting::Phones
             | Setting::Face
             | Setting::VoicePrint => "FAMILY",
-            Setting::Voice | Setting::Spend => "AGENT",
+            Setting::Voice | Setting::Assistants | Setting::Spend => "AGENT",
             Setting::Stats | Setting::SignOut => "SYSTEM",
         }
     }
@@ -277,6 +282,7 @@ enum Icon {
     Chip,
     Exit,
     Mic,
+    Robot,
     Search,
     Gear,
 }
@@ -424,6 +430,15 @@ fn icon(p: &Painter, which: Icon, c: Pos2, s: f32, col: Color32) {
                 (19.0, 11.0),
             ]);
             line(&[(12.0, 18.0), (12.0, 21.5)]);
+        }
+        Icon::Robot => {
+            rect(4.0, 8.0, 20.0, 19.5, 3.0);
+            line(&[(12.0, 8.0), (12.0, 4.5)]);
+            line(&[(9.5, 16.2), (14.5, 16.2)]);
+            p.circle_filled(pt(12.0, 3.8), 1.3 * k, col);
+            for x in [8.8, 15.2] {
+                p.circle_filled(pt(x, 12.6), 1.2 * k, col);
+            }
         }
         Icon::Search => {
             p.circle_stroke(pt(11.0, 11.0), 6.5 * k, st);

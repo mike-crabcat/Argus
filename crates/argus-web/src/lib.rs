@@ -9,6 +9,7 @@
 //! The browser-only parts are compiled for `wasm32` only; the layout and
 //! statistics helpers below are plain Rust and tested natively.
 
+pub mod assistants;
 pub mod calendar;
 pub mod garage;
 pub mod home;

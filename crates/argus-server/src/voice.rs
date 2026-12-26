@@ -320,6 +320,9 @@ pub struct Speaker {
     /// Who Argus recognised by voice on a shared device (the fridge):
     /// id, name, and whether it's sure (or only "probably").
     pub heard: Option<(String, String, bool)>,
+    /// Another agent asking on someone's behalf (its id): what it does is
+    /// signed with this, and it is never "me".
+    pub assistant: Option<String>,
     /// Voices have been taught, so the shared device can tell who's who.
     pub voices: bool,
 }
@@ -645,7 +648,11 @@ pub mod tool {
     use super::*;
     use crate::http::AppState;
 
-    fn person_id(st: &AppState, speaker: &Speaker, name: Option<&str>) -> Result<Option<String>> {
+    pub(crate) fn person_id(
+        st: &AppState,
+        speaker: &Speaker,
+        name: Option<&str>,
+    ) -> Result<Option<String>> {
         let Some(name) = name.map(str::trim).filter(|n| !n.is_empty()) else {
             return Ok(None);
         };
@@ -672,7 +679,7 @@ pub mod tool {
             .with_context(|| format!("there's nobody called {name} in the household"))
     }
 
-    fn person_name(st: &AppState, id: Option<&str>) -> Option<String> {
+    pub(crate) fn person_name(st: &AppState, id: Option<&str>) -> Option<String> {
         st.home.as_ref()?.person(id?).map(|p| p.name)
     }
 
@@ -722,11 +729,27 @@ pub mod tool {
             .unwrap_or(chrono_tz::UTC)
     }
 
-    fn when_words(ms: i64, tz: Tz) -> String {
+    pub(crate) fn when_words(ms: i64, tz: Tz) -> String {
         tz.timestamp_millis_opt(ms)
             .single()
             .map(|t| t.format("%a %-d %b %-I:%M %p").to_string())
             .unwrap_or_default()
+    }
+
+    /// Where a person's new events go: their calendar, else the family's,
+    /// else any that Argus can write to.
+    pub(crate) fn pick_calendar(
+        c: &crate::calendar::Calendars,
+        person: Option<&str>,
+    ) -> Result<crate::calendar::Calendar> {
+        let mut cals = c.calendars();
+        cals.retain(|x| x.can_write);
+        cals.iter()
+            .find(|x| x.person.as_deref() == person)
+            .or_else(|| cals.iter().find(|x| x.person.is_none()))
+            .or_else(|| cals.first())
+            .cloned()
+            .context("Argus can't add to any calendar yet")
     }
 
     /// Runs one tool; the answer is JSON for the model to speak from.
@@ -737,7 +760,10 @@ pub mod tool {
         args: &Value,
         now: i64,
     ) -> Result<Value> {
-        let by = speaker.me().map(|p| p.0.to_owned());
+        let by = speaker
+            .assistant
+            .clone()
+            .or_else(|| speaker.me().map(|p| p.0.to_owned()));
         let tz = tz(st);
         let s = |k: &str| args.get(k).and_then(Value::as_str);
         match name {
@@ -930,18 +956,7 @@ pub mod tool {
                     Some(p) => person_id(st, speaker, Some(p))?,
                     None => None,
                 };
-                let cals = c.calendars();
-                let cal = cals
-                    .iter()
-                    .filter(|x| x.can_write)
-                    .find(|x| x.person == person)
-                    .or_else(|| {
-                        cals.iter()
-                            .filter(|x| x.can_write)
-                            .find(|x| x.person.is_none())
-                    })
-                    .or_else(|| cals.iter().find(|x| x.can_write))
-                    .context("Argus can't add to any calendar yet")?;
+                let cal = pick_calendar(c, person.as_deref())?;
                 let start = s("start").context("when does it start?")?.trim();
                 let mut edit = crate::calendar::EventEdit {
                     calendar: Some(cal.id.clone()),

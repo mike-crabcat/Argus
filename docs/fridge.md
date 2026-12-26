@@ -261,7 +261,8 @@ Lists: `GET|POST /api/lists` (`?after=version` long-polls),
 `PUT|DELETE /api/lists/{id}`, `POST /api/lists/{id}/items`,
 `PUT|DELETE /api/lists/{id}/items/{item}`, `POST /api/lists/{id}/clear`.
 Reminders: `GET|POST /api/reminders`, `PUT|DELETE /api/reminders/{id}`.
-See `crates/argus-server/src/lists.rs` and `reminders.rs`.
+See `crates/argus-server/src/lists.rs` and `reminders.rs`. Other agents use
+these and the calendar over MCP: see [assistants.md](assistants.md).
 
 Voice: `GET /api/voice`, `PUT /api/voice/settings` (main token only),
 `POST /api/voice/call` (an SDP offer in, the answer out) and

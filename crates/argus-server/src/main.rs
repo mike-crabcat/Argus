@@ -943,6 +943,9 @@ async fn run(cfg: Config) -> Result<()> {
             faces: Some(faces.clone()),
             voices: Some(voices.clone()),
             zones: Some(zones.clone()),
+            assistants: Some(Arc::new(argus_server::assistants::Assistants::open(
+                &cfg.storage.root,
+            )?)),
             wake: Some(Arc::new(argus_server::wake::Wake::open(
                 &cfg.storage.root,
                 argus_server::wake::RELEASES_URL,

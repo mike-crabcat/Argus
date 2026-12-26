@@ -65,7 +65,7 @@ screen), **Plans** (calendar and lists), **Cameras** (live and replay on one
 timeline), **Map** and **Activity** (events, search, alerts and the daily
 brief). Computers and wide tablets get a rail on the left with the places,
 then Settings (garage door, Zigbee, house, family, calendar, phones, voice,
-agent spend, video stats), then the door, today's spend and the cameras at its foot;
+assistants, agent spend, video stats), then the door, today's spend and the cameras at its foot;
 Ctrl/⌘K opens a palette that goes to any place, camera or setting or
 searches events, and keys 1–5 switch places. Phones get a tab bar at the
 bottom and their Settings behind the initial at the top right. The fridge
@@ -73,6 +73,12 @@ tablet gets a dock: Home, Plans, Talk, Cameras and Garage. When something
 needs you (the garage left open 10 minutes, the agent over its daily
 budget) a strip says so under the header, with a button to the fix. The app
 reopens on the place you were last.
+
+### Assistants
+
+Another agent of yours can use Argus for you over MCP: keep the calendar,
+lists and reminders, read the activity and briefs, look at a camera. Add it
+in **Settings > Assistants**, and see [docs/assistants.md](docs/assistants.md).
 
 ### Phones
 

@@ -8,11 +8,11 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use eframe::egui::{self, Color32, CornerRadius, Rect, Sense, Stroke, StrokeKind, pos2, vec2};
+use eframe::egui::{self, Color32, CornerRadius, Rect, Sense, Stroke, vec2};
 use serde_json::{Value, json};
 
-use super::phones::{Kind, draw_pill};
-use super::theme::{self, ACCENT, ALERT, BG, LINE, SURFACE, TEXT, TEXT_2, TEXT_3};
+use super::phones::{Kind, draw_pill, draw_switch};
+use super::theme::{self, ACCENT, ALERT, BG, LINE, TEXT, TEXT_2, TEXT_3};
 use super::{get_text, request};
 use crate::calendar::CalStatus;
 use crate::home::{HomeInfo, Night, PALETTE, Place, PlaceList, ROLES, colour_rgb, parse_hm};
@@ -43,44 +43,17 @@ fn pill(ui: &mut egui::Ui, label: &str, key: &str, kind: Kind, enabled: bool) ->
     r
 }
 
-/// An on/off switch, with "On" or "Off" beside it so the state reads at a
-/// glance: lit with the knob to the right when on, dim with the knob to the
-/// left when off. Clicking it (or its word) flips it.
+/// A switch ([`draw_switch`]), remembered for scripts.
 fn switch(ui: &mut egui::Ui, on: bool, key: &str) -> egui::Response {
-    let word = if on { "On" } else { "Off" };
-    let galley = ui.painter().layout_no_wrap(
-        word.to_owned(),
-        theme::semibold(13.0),
-        if on { TEXT } else { TEXT_2 },
-    );
-    let track = vec2(44.0, 24.0);
-    let size = vec2(track.x + 8.0 + 26.0, track.y);
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    let r = Rect::from_min_size(rect.min, track);
-    let t = ui.ctx().animate_bool_with_time(ui.id().with(key), on, 0.12);
-    let p = ui.painter();
-    let radius = CornerRadius::same(12);
-    p.rect_filled(r, radius, if on { ACCENT } else { SURFACE });
-    p.rect_stroke(
-        r,
-        radius,
-        Stroke::new(1.0, if on { ACCENT } else { TEXT_3 }),
-        StrokeKind::Inside,
-    );
-    let x = egui::lerp((r.left() + 12.0)..=(r.right() - 12.0), t);
-    p.circle_filled(pos2(x, r.center().y), 8.0, if on { BG } else { TEXT_2 });
-    p.galley(
-        pos2(r.right() + 8.0, rect.center().y - galley.size().y / 2.0),
-        galley,
-        TEXT,
-    );
+    let resp = draw_switch(ui, on, key);
+    let rect = resp.rect;
     BUTTONS.with(|b| {
         b.borrow_mut().push((
             key.to_owned(),
             [rect.min.x, rect.min.y, rect.width(), rect.height()],
         ))
     });
-    resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+    resp
 }
 
 #[derive(Default)]

@@ -12,6 +12,16 @@ pub struct ListsInfo {
     pub lists: Vec<List>,
     #[serde(default)]
     pub version: u64,
+    /// Assistants, to say which of them added something.
+    #[serde(default)]
+    pub assistants: Option<Vec<Helper>>,
+}
+
+/// An assistant's id and name.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct Helper {
+    pub id: String,
+    pub name: String,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
