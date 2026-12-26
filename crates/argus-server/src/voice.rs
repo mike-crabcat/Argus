@@ -24,7 +24,10 @@
 //! * `GET /api/voice` (any token): set up?, model, voice, the choices.
 //! * `PUT /api/voice/settings` (main token): `{api_key, model, voice}`;
 //!   an empty key turns voice off.
-//! * `POST /api/voice/call` (any token): SDP offer in, SDP answer out.
+//! * `POST /api/voice/call` (any token): SDP offer in, SDP answer out;
+//!   `x-argus-voice: realtime|live` says which API the call is on.
+//!   `?warm=1` (a background warm-up) is refused with GPT-Live, which
+//!   bills a waiting call by the minute.
 //! * `POST /api/voice/tool` (any token): `{name, arguments}` →
 //!   `{output}`.
 
@@ -42,8 +45,19 @@ use serde_json::{Value, json};
 pub const API_URL: &str = "https://api.openai.com/v1";
 pub const DEFAULT_MODEL: &str = "gpt-realtime-2.1";
 pub const DEFAULT_VOICE: &str = "marin";
-/// The models offered in Set up: the full one and the cheaper mini.
-pub const MODELS: &[&str] = &["gpt-realtime-2.1", "gpt-realtime-2.1-mini"];
+/// The models offered in Set up: the full one, the cheaper mini, and
+/// GPT-Live (OpenAI's newer conversational model, which hands tools to a
+/// helper model and can see video).
+pub const MODELS: &[&str] = &["gpt-realtime-2.1", "gpt-realtime-2.1-mini", LIVE_MODEL];
+/// GPT-Live, the one with video.
+pub const LIVE_MODEL: &str = "gpt-live-1.2";
+/// The model GPT-Live hands tool work to (billed separately).
+pub const LIVE_HELPER: &str = "gpt-6-luna";
+
+/// Whether `model` is a GPT-Live model (its own API: `/v1/live/...`).
+pub fn is_live(model: &str) -> bool {
+    model.starts_with("gpt-live")
+}
 pub const VOICES: &[&str] = &[
     "marin", "cedar", "alloy", "ash", "ballad", "coral", "echo", "sage", "shimmer", "verse",
 ];
@@ -56,6 +70,11 @@ pub struct Settings {
     pub model: String,
     #[serde(default = "default_voice")]
     pub voice: String,
+    /// Calls go through Argus, whose echo filter takes Argus's own voice
+    /// out of the phone's mic, so people can talk over it on loudspeaker
+    /// (a trial; off, the browser mutes its mic while Argus talks).
+    #[serde(default)]
+    pub relay: bool,
 }
 
 fn default_model() -> String {
@@ -72,6 +91,7 @@ impl Default for Settings {
             api_key: None,
             model: default_model(),
             voice: default_voice(),
+            relay: false,
         }
     }
 }
@@ -84,6 +104,8 @@ pub struct SettingsEdit {
     pub model: Option<String>,
     #[serde(default)]
     pub voice: Option<String>,
+    #[serde(default)]
+    pub relay: Option<bool>,
 }
 
 /// The voice settings and the way to OpenAI.
@@ -130,6 +152,7 @@ impl Voice {
             "configured": s.api_key.is_some(),
             "model": s.model,
             "voice": s.voice,
+            "relay": s.relay,
             "models": MODELS,
             "voices": VOICES,
         })
@@ -161,6 +184,9 @@ impl Voice {
             anyhow::ensure!(VOICES.contains(&v.as_str()), "no voice called {v}");
             next.voice = v.clone();
         }
+        if let Some(r) = e.relay {
+            next.relay = r;
+        }
         let tmp = self.path.with_extension("json.tmp");
         std::fs::write(&tmp, serde_json::to_vec_pretty(&next)?)?;
         #[cfg(unix)]
@@ -172,6 +198,69 @@ impl Voice {
         *cur = next;
         drop(cur);
         Ok(self.status())
+    }
+
+    /// Starts a call relayed through Argus (see [`crate::voicerelay`]):
+    /// Argus calls OpenAI itself and answers the browser's offer.
+    pub async fn relay_call(&self, offer: &str, session: &Value, live: bool) -> Result<String> {
+        let key = self
+            .settings()
+            .api_key
+            .context("voice isn't set up: add an OpenAI key in Set up")?;
+        anyhow::ensure!(offer.starts_with("v="), "that isn't a WebRTC offer");
+        let endpoint = if live {
+            crate::livecall::Endpoint::Live
+        } else {
+            crate::livecall::Endpoint::Realtime
+        };
+        let up = crate::livecall::LiveCall::open_on(
+            endpoint, &self.http, &self.api, &key, session, None,
+        )
+        .await?;
+        crate::voicerelay::answer(
+            offer,
+            up,
+            crate::dooraudio::EchoSettings {
+                enabled: true,
+                delay_ms: None,
+                noise_suppression: true,
+            },
+        )
+        .await
+    }
+
+    /// Starts a GPT-Live call: `POST /v1/live/sessions` with the offer and
+    /// the session as JSON; returns OpenAI's SDP answer.
+    pub async fn live_call(&self, offer: &str, session: &Value) -> Result<String> {
+        let key = self
+            .settings()
+            .api_key
+            .context("voice isn't set up: add an OpenAI key in Set up")?;
+        anyhow::ensure!(offer.starts_with("v="), "that isn't a WebRTC offer");
+        let body = json!({"session": session, "transport": {"type": "webrtc", "sdp": offer}});
+        let resp = self
+            .http
+            .post(format!("{}/live/sessions", self.api))
+            .bearer_auth(key)
+            .header("content-type", "application/json")
+            .body(body.to_string())
+            .send()
+            .await
+            .context("reaching OpenAI")?;
+        let status = resp.status();
+        let text = resp.text().await?;
+        let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        if !status.is_success() {
+            let msg = v
+                .pointer("/error/message")
+                .and_then(Value::as_str)
+                .unwrap_or(text.as_str());
+            bail!("OpenAI said {status}: {}", &msg[..msg.len().min(300)]);
+        }
+        v.pointer("/transport/sdp")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .context("OpenAI's answer had no SDP")
     }
 
     /// Starts a call: sends the browser's offer and the session to OpenAI,
@@ -412,6 +501,49 @@ pub fn session(settings: &Settings, instructions: String) -> Value {
         "tools": tools(),
         "tool_choice": "auto",
     })
+}
+
+/// The GPT-Live session for a call from the app or the fridge. GPT-Live
+/// does the talking; the tools go to a helper model ([`LIVE_HELPER`]),
+/// which is told the same things about the house. The browser runs the
+/// helper's tool calls through `POST /api/voice/tool`, as with Realtime.
+pub fn live_session(settings: &Settings, instructions: String) -> Value {
+    json!({
+        "model": LIVE_MODEL,
+        "instructions": format!(
+            "{instructions}\n\
+             Anything about lists, reminders, the calendar, the weather or the house goes \
+             to your helper, which has the tools; say a few words while it works if it \
+             takes a moment."
+        ),
+        "audio": {"output": {"voice": settings.voice}},
+        "delegation": {
+            "type": "responses",
+            "responses": {
+                "model": LIVE_HELPER,
+                "instructions": format!(
+                    "You do the work behind Argus's voice: use the tools to answer or to \
+                     change lists, reminders and the calendar, then reply in a sentence the \
+                     voice can say. Never guess what a tool would say.\n\n{instructions}"
+                ),
+                "tools": live_tools(),
+                "tool_choice": "auto",
+                "parallel_tool_calls": true,
+            },
+        },
+    })
+}
+
+/// The tools in the shape Responses takes (the same as Realtime's, with
+/// `strict` off: the schemas have optional fields).
+pub fn live_tools() -> Value {
+    let mut t = tools();
+    if let Some(a) = t.as_array_mut() {
+        for f in a {
+            f["strict"] = json!(false);
+        }
+    }
+    t
 }
 
 /// What the model is told at the start of each call.
@@ -997,12 +1129,24 @@ pub mod http {
     pub async fn call(
         State(st): State<AppState>,
         device: Option<axum::Extension<DeviceId>>,
+        axum::extract::Query(q): axum::extract::Query<std::collections::HashMap<String, String>>,
         offer: String,
     ) -> Response {
         let v = match voice(&st) {
             Ok(v) => v,
             Err(r) => return r.into_response(),
         };
+        let live = super::is_live(&v.settings().model);
+        // GPT-Live bills a waiting call by the minute: no warm-ups. The
+        // header tells the browser which kind of call this is.
+        if live && q.get("warm").is_some_and(|w| w == "1") {
+            return (
+                StatusCode::CONFLICT,
+                [("x-argus-voice", "live")],
+                "GPT-Live calls aren't warmed up",
+            )
+                .into_response();
+        }
         let who = speaker(&st, device);
         let people = st.home.as_ref().map(|h| h.people()).unwrap_or_default();
         let lists: Vec<String> = st
@@ -1016,12 +1160,31 @@ pub mod http {
             .map(|r| r.tz())
             .unwrap_or(chrono_tz::UTC);
         let settings = v.settings();
-        let session = super::session(
-            &settings,
-            super::instructions(now_ms(), tz, &who, &people, &lists),
-        );
-        match v.call(&offer, &session).await {
-            Ok(answer) => ([("content-type", "application/sdp")], answer).into_response(),
+        let instructions = super::instructions(now_ms(), tz, &who, &people, &lists);
+        let session = if live {
+            super::live_session(&settings, instructions)
+        } else {
+            super::session(&settings, instructions)
+        };
+        let answer = if settings.relay {
+            v.relay_call(&offer, &session, live).await
+        } else if live {
+            v.live_call(&offer, &session).await
+        } else {
+            v.call(&offer, &session).await
+        };
+        let kind = if live { "live" } else { "realtime" };
+        let relay = if settings.relay { "1" } else { "0" };
+        match answer {
+            Ok(answer) => (
+                [
+                    ("content-type", "application/sdp"),
+                    ("x-argus-voice", kind),
+                    ("x-argus-relay", relay),
+                ],
+                answer,
+            )
+                .into_response(),
             Err(e) => (StatusCode::BAD_GATEWAY, format!("{e:#}")).into_response(),
         }
     }
@@ -1070,6 +1233,36 @@ pub mod http {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_calls_hand_the_tools_to_the_helper() {
+        let s = Settings {
+            model: LIVE_MODEL.into(),
+            ..Settings::default()
+        };
+        assert!(is_live(&s.model) && !is_live(DEFAULT_MODEL));
+        let v = live_session(&s, "It is Monday.".into());
+        assert_eq!(v["model"], LIVE_MODEL);
+        assert_eq!(v["audio"]["output"]["voice"], DEFAULT_VOICE);
+        let d = &v["delegation"];
+        assert_eq!(d["type"], "responses");
+        assert_eq!(d["responses"]["model"], LIVE_HELPER);
+        assert!(
+            d["responses"]["instructions"]
+                .as_str()
+                .unwrap()
+                .contains("It is Monday.")
+        );
+        let names: Vec<&str> = d["responses"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|t| t["name"].as_str().unwrap())
+            .collect();
+        assert!(names.contains(&"read_list"));
+        // GPT-Live's own session has no tools: the helper has them.
+        assert!(v.get("tools").is_none());
+    }
 
     #[test]
     fn local_times_and_matching() {

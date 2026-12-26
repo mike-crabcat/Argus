@@ -617,7 +617,15 @@ impl Greeter {
         let speaker = Speaker::open(conn, played.clone()).await?;
         let voice = w.voice.settings();
         let key = voice.api_key.clone().context("no OpenAI key in Set up")?;
+        // The app's model when the greeter has none of its own.
         let model = s.model.clone().unwrap_or(voice.model.clone());
+        if crate::voice::is_live(&model) {
+            return self
+                .call_live(
+                    camera, id, &s, w, &key, &voice, speaker, played, household, actions, test,
+                )
+                .await;
+        }
         let ws = connect(&w.api_url, &key, &model).await?;
         let (mut ws_tx, mut ws_rx) = ws.split();
         let session = session(&s, &voice, instructions(&s, household.as_deref(), test));
@@ -801,6 +809,255 @@ impl Greeter {
             t.abort();
         }
         let _ = ws_tx.send(Message::Close(None)).await;
+        speaker.drain(Duration::from_secs(5)).await;
+        speaker.close().await;
+        info!(camera, "greeter: done");
+        result
+    }
+
+    /// The call on GPT-Live: one WebRTC call carries the doorbell's
+    /// cleaned mic and its video to OpenAI and the voice back. GPT-Live
+    /// decides when to talk and stops when the visitor talks over it, so
+    /// none of the Realtime turn-taking applies; the tools go to its
+    /// helper model, and Argus runs them as before.
+    #[allow(clippy::too_many_arguments)]
+    async fn call_live(
+        self: &Arc<Self>,
+        camera: &str,
+        id: i64,
+        s: &Settings,
+        w: &Wiring,
+        key: &str,
+        voice: &crate::voice::Settings,
+        speaker: Speaker,
+        played: SharedPlayed,
+        household: Option<String>,
+        mut actions: mpsc::UnboundedReceiver<Action>,
+        test: bool,
+    ) -> Result<()> {
+        let video_stream = if test {
+            None
+        } else {
+            w.live
+                .get(camera, "sub")
+                .or_else(|| w.live.get(camera, "main"))
+        };
+        let vcfg = video_stream.as_ref().and_then(|v| v.video_config());
+        let video = vcfg.as_ref().map(|c| crate::livecall::VideoIn {
+            profile_level_id: crate::livecall::H264Feed::profile_level_id(c),
+        });
+        let session = live_session(s, voice, instructions(s, household.as_deref(), test), test);
+        let http = reqwest::Client::new();
+        let mut call =
+            crate::livecall::LiveCall::open(&http, &w.api_url, key, &session, video).await?;
+        let mut canceller = Canceller::start(
+            EchoSettings {
+                enabled: s.echo_cancel,
+                delay_ms: s.echo_delay_ms,
+                noise_suppression: s.noise_suppression,
+            },
+            played.clone(),
+        )?;
+        let mic_task = if test {
+            None
+        } else {
+            Some(spawn_mic(&w.live, camera, &canceller)?)
+        };
+        let faces_task = if test {
+            None
+        } else {
+            Some(self.clone().spawn_faces(camera.to_owned()))
+        };
+        let mut frames = video_stream.as_ref().map(|v| v.subscribe());
+        let mut feed = vcfg.as_ref().and_then(crate::livecall::H264Feed::new);
+
+        let started = chrono::Utc::now().timestamp_millis();
+        self.set(|st| {
+            st.state = "talking".into();
+            st.started_ms = Some(started);
+        });
+        info!(
+            camera,
+            video = call.has_video(),
+            "greeter: answering the door (GPT-Live)"
+        );
+
+        let mut st = CallState::new(s);
+        let mut jobs: HashMap<String, (u32, bool)> = HashMap::new();
+        // Lines being transcribed: who, text, when the last piece came.
+        let mut heard = (String::new(), 0i64);
+        let mut said = (String::new(), 0i64);
+        let mut last_voice = 0i64;
+        let max = tokio::time::sleep(Duration::from_secs(s.max_call_s as u64));
+        tokio::pin!(max);
+        let mut tick = tokio::time::interval(Duration::from_millis(250));
+
+        let result: Result<()> = loop {
+            tokio::select! {
+                _ = &mut max => {
+                    info!("greeter: the call ran out of time");
+                    break Ok(());
+                }
+                a = actions.recv() => {
+                    let Some(a) = a else { break Ok(()) };
+                    if a == Action::End {
+                        break Ok(());
+                    }
+                    st.answered = true;
+                    st.last_activity = now_us();
+                    self.line("house", a.told().split('.').next().unwrap_or(""));
+                    call.send(&json!({
+                        "type": "session.instructions.append", "event_id": format!("argus-house-{}", now_us()),
+                        "delegation_id": null,
+                        "content": format!("[The house replied] {}", a.told()),
+                    })).await?;
+                }
+                c = canceller.out.recv() => {
+                    let Some(c) = c else { break Err(anyhow::anyhow!("the mic stopped")) };
+                    // Half duplex if talking over is off: silence while Argus talks.
+                    let quiet = !s.talk_over && speaker.busy();
+                    if quiet {
+                        call.send_sound(&vec![0.0; c.samples.len()]).await?;
+                    } else {
+                        call.send_sound(&c.samples).await?;
+                    }
+                }
+                v = async {
+                    match &mut frames {
+                        Some(rx) => match rx.recv().await {
+                            Ok(e) => Some(Some(e)),
+                            // Fell behind: skip ahead (the next keyframe
+                            // carries on).
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => Some(None),
+                            Err(_) => None,
+                        },
+                        None => std::future::pending().await,
+                    }
+                } => {
+                    match v {
+                        Some(Some(StreamEvent::Frame(f))) => {
+                            if let Some(feed) = &mut feed
+                                && let Some((b, d)) = feed.frame(f.pts_90k, f.keyframe, &f.data)
+                            {
+                                call.send_video(b, d).await?;
+                            }
+                        }
+                        Some(Some(StreamEvent::Config(c))) => feed = crate::livecall::H264Feed::new(&c),
+                        Some(_) => {}
+                        None => frames = None,
+                    }
+                }
+                pcm = call.sound.recv() => {
+                    let Some(pcm) = pcm else { break Err(anyhow::anyhow!("OpenAI hung up")) };
+                    if pcm.iter().any(|x| x.abs() > 0.003) {
+                        last_voice = now_us();
+                        st.spoke = true;
+                        st.last_activity = now_us();
+                    }
+                    // OpenAI sends silence between replies: keep the
+                    // doorbell's own idle filler instead.
+                    if now_us() - last_voice < 300_000 {
+                        speaker.say(pcm);
+                    }
+                }
+                e = call.events.recv() => {
+                    let Some(e) = e else { break Err(anyhow::anyhow!("OpenAI hung up")) };
+                    let t = e["type"].as_str().unwrap_or("");
+                    match t {
+                        "session.input_transcript.delta" => {
+                            let d = e["delta"].as_str().unwrap_or("");
+                            if !said.0.is_empty() {
+                                let t = std::mem::take(&mut said.0);
+                                st.said(&t);
+                                self.line("argus", &t);
+                            }
+                            heard.0.push_str(d);
+                            heard.1 = now_us();
+                            if !d.trim().is_empty() { st.last_activity = now_us(); }
+                        }
+                        "session.output_transcript.delta" => {
+                            if !heard.0.is_empty() {
+                                let h = std::mem::take(&mut heard.0);
+                                if goodbye(&h) { info!("greeter: the visitor said goodbye"); st.ending = true; }
+                                self.line("visitor", &h);
+                            }
+                            said.0.push_str(e["delta"].as_str().unwrap_or(""));
+                            said.1 = now_us();
+                            st.last_activity = now_us();
+                        }
+                        "response.event" => {
+                            let ev = &e["event"];
+                            let job = e["delegation_id"].as_str().unwrap_or("?").to_owned();
+                            if ev["type"] == "response.output_item.done" && ev["item"]["type"] == "function_call" {
+                                let item = &ev["item"];
+                                let name = item["name"].as_str().unwrap_or("");
+                                let args: Value = serde_json::from_str(item["arguments"].as_str().unwrap_or("{}")).unwrap_or_default();
+                                let result = self.tool(name, &args, &mut st, s, w, id).await;
+                                info!(tool = name, "greeter: {}", result);
+                                call.send(&json!({
+                                    "type": "response.item.create",
+                                    "event_id": format!("argus-out-{}", item["call_id"].as_str().unwrap_or("")),
+                                    "item": {"type": "function_call_output", "call_id": item["call_id"], "output": result.to_string()},
+                                })).await?;
+                                jobs.entry(job.clone()).or_insert((0, false)).0 += 1;
+                            } else if matches!(ev["type"].as_str(), Some("response.completed" | "response.done")) {
+                                if let Some(j) = jobs.get_mut(&job) { j.1 = true; }
+                            }
+                            // Every answer in and the helper's turn over: carry on.
+                            if jobs.get(&job).is_some_and(|j| j.1) {
+                                jobs.remove(&job);
+                                if !st.ending {
+                                    call.send(&json!({"type": "response.create", "event_id": format!("argus-go-{}", now_us())})).await?;
+                                }
+                            }
+                        }
+                        "error" => warn!("greeter: OpenAI: {}", e["error"]["message"].as_str().unwrap_or("?")),
+                        "session.closed" | "argus.closed" => break Ok(()),
+                        _ => {}
+                    }
+                }
+                _ = tick.tick() => {
+                    let delay = *canceller.delay_us.lock().unwrap();
+                    self.set(|x| x.echo_delay_ms = delay.map(|d| d / 1000));
+                    let now = now_us();
+                    // Lines end after a pause.
+                    if !heard.0.is_empty() && now - heard.1 > 1_200_000 {
+                        let h = std::mem::take(&mut heard.0);
+                        if goodbye(&h) { info!("greeter: the visitor said goodbye"); st.ending = true; }
+                        self.line("visitor", &h);
+                    }
+                    if !said.0.is_empty() && now - said.1 > 1_200_000 {
+                        let t = std::mem::take(&mut said.0);
+                        st.said(&t);
+                        self.line("argus", &t);
+                    }
+                    let quiet_for = now - last_voice.max(speaker.state().sent_until_us);
+                    if (st.ending || (test && st.spoke)) && !speaker.busy() && quiet_for > 1_500_000 {
+                        break Ok(());
+                    }
+                    if call.state.borrow().as_str() == "failed" {
+                        break Err(anyhow::anyhow!("the call to OpenAI dropped"));
+                    }
+                    if !speaker.busy() {
+                        let idle = if st.answered { ANSWERED_IDLE_US } else { IDLE_US };
+                        if now - st.last_activity.max(speaker.state().sent_until_us) > idle {
+                            info!("greeter: nobody's talking any more");
+                            break Ok(());
+                        }
+                    }
+                }
+            }
+        };
+        for (t, who) in [(heard.0, "visitor"), (said.0, "argus")] {
+            self.line(who, &t);
+        }
+        if let Some(t) = mic_task {
+            t.abort();
+        }
+        if let Some(t) = faces_task {
+            t.abort();
+        }
+        call.close().await;
         speaker.drain(Duration::from_secs(5)).await;
         speaker.close().await;
         info!(camera, "greeter: done");
@@ -1418,6 +1675,59 @@ where
 }
 
 /// The Realtime session for the door.
+/// The GPT-Live session: it greets first, sees the doorbell's video, and
+/// hands the door's tools to the helper model.
+pub fn live_session(
+    s: &Settings,
+    voice: &crate::voice::Settings,
+    instructions: String,
+    test: bool,
+) -> Value {
+    let greet = format!(
+        "Someone is at the door. Greet them now, saying exactly: \"{}\"{}",
+        s.greeting.trim(),
+        if test {
+            " Then say nothing more."
+        } else {
+            " Then listen."
+        }
+    );
+    json!({
+        "model": crate::voice::LIVE_MODEL,
+        "instructions": format!(
+            "{instructions}\n\
+             You can see the doorbell camera's video. Use it to understand the visit (a parcel in \
+             their hands, a uniform, that they've walked away), but don't read out small print, \
+             and don't comment on how anyone looks. The tools (see_visitor, tell_house, end_call) \
+             are your helper's: ask it when you need one."
+        ),
+        "input": [{"role": "developer", "content": [{"type": "input_text", "text": greet}]}],
+        "audio": {"output": {"voice": s.voice.clone().unwrap_or(voice.voice.clone())}},
+        "delegation": {
+            "type": "responses",
+            "responses": {
+                "model": crate::voice::LIVE_HELPER,
+                "instructions": format!(
+                    "You run the door's tools for the voice that answers the door. Call the tool \
+                     the voice asks for and reply in a short sentence it can say.\n\n{instructions}"
+                ),
+                "tools": live_tools(),
+                "tool_choice": "auto",
+            },
+        },
+    })
+}
+
+fn live_tools() -> Value {
+    let mut t = tools();
+    if let Some(a) = t.as_array_mut() {
+        for f in a {
+            f["strict"] = json!(false);
+        }
+    }
+    t
+}
+
 pub fn session(s: &Settings, voice: &crate::voice::Settings, instructions: String) -> Value {
     json!({
         "type": "realtime",

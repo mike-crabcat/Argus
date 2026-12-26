@@ -14,6 +14,10 @@
   const FRESH_MS = 10 * 60000;
   const RETRY_MS = 60000; // after a failed warm-up, wait this long
   const MUTE_MAX_MS = 20000; // the mic comes back on if Argus goes quiet this long
+  // GPT-Live doesn't say when it has finished speaking: Argus listens to
+  // its own output, and counts it done after this long below SPEAK_LEVEL.
+  const LIVE_QUIET_MS = 700;
+  const SPEAK_LEVEL = 0.01; // RMS of the call's sound, 0..1
 
   const v = {
     // "idle", "warming" / "warm" (connecting / connected in the background,
@@ -41,6 +45,16 @@
     _held: false,
     _stoppedAt: 0,
     _failedAt: 0,
+    // The call is on GPT-Live (the server says so), and its state: when
+    // Argus was last heard, the level meter on its sound, and tool calls
+    // waiting per piece of helper work.
+    _live: false,
+    // The call goes through Argus, whose echo filter cleans the mic: the
+    // mic stays on while Argus talks, so people can talk over it.
+    _relay: false,
+    _heardAt: 0,
+    _meter: null,
+    _jobs: {},
     _keep: false,
     _since: 0,
     // How long each step of the last connect took, ms from the start.
@@ -55,6 +69,8 @@
     // call it again whenever voice is idle.
     async warm(token, keep) {
       if (this._pc || this.state !== "idle") return this.state;
+      // GPT-Live bills a waiting call: no warm-ups.
+      if (this._live) return this.state;
       // Not straight after a call (the tap on Done would warm up another),
       // nor soon after a warm-up failed.
       if (Date.now() - this._stoppedAt < 5000) return this.state;
@@ -117,7 +133,10 @@
         audio.style.display = "none";
         document.body.appendChild(audio);
         this._audio = audio;
-        pc.ontrack = (e) => { audio.srcObject = e.streams[0]; };
+        pc.ontrack = (e) => {
+          audio.srcObject = e.streams[0];
+          this._listen_to(e.streams[0]);
+        };
         pc.onconnectionstatechange = () => {
           if (["failed", "closed"].includes(pc.connectionState) && this._pc === pc) {
             if (this.state === "warming" || this.state === "warm") this._quiet_stop();
@@ -138,18 +157,26 @@
         const offer = await pc.createOffer();
         await pc.setLocalDescription(offer);
         const auth = this._token ? { Authorization: "Bearer " + this._token } : {};
-        const r = await fetch("/api/voice/call", {
+        const r = await fetch("/api/voice/call" + (warm ? "?warm=1" : ""), {
           method: "POST",
           headers: { ...auth, "Content-Type": "application/sdp" },
           body: offer.sdp,
         });
         const text = await r.text();
         mark("answer");
+        this._live = r.headers.get("x-argus-voice") === "live";
+        this._relay = r.headers.get("x-argus-relay") === "1";
+        if (!r.ok && this._live && warm) {
+          // GPT-Live: no warm-up. The next tap connects.
+          this._quiet_stop();
+          return;
+        }
         if (!r.ok) throw new Error(text || "Argus couldn't start the voice call.");
         await pc.setRemoteDescription({ type: "answer", sdp: text });
         this._touch();
         this._timer = setInterval(() => {
           const idle = Date.now() - this._last;
+          if (this._live) this._live_tick();
           // A missed "stopped" event mustn't leave the mic off.
           if (this._muted && idle > MUTE_MAX_MS) this._mic_on();
           if (this.state === "warm") {
@@ -183,6 +210,13 @@
     stop() {
       clearInterval(this._timer);
       this._timer = null;
+      if (this._live) this._send({ type: "session.close" });
+      if (this._meter) {
+        clearInterval(this._meter.timer);
+        try { this._meter.ctx.close(); } catch (_) {}
+        this._meter = null;
+      }
+      this._jobs = {};
       if (this._dc) try { this._dc.close(); } catch (_) {}
       if (this._pc) try { this._pc.close(); } catch (_) {}
       if (this._mic) this._mic.getTracks().forEach((t) => t.stop());
@@ -199,8 +233,18 @@
     // Stops Argus mid-sentence and listens again.
     interrupt() {
       if (this.state !== "speaking" && !this._muted) return;
-      this._send({ type: "response.cancel" });
-      this._send({ type: "output_audio_buffer.clear" });
+      if (this._live) {
+        // GPT-Live has no cancel: told to stop, it stops.
+        this._send({
+          type: "session.instructions.append",
+          event_id: "argus-stop-" + Date.now(),
+          delegation_id: null,
+          content: "The person tapped to cut you off: stop talking now and listen.",
+        });
+      } else {
+        this._send({ type: "response.cancel" });
+        this._send({ type: "output_audio_buffer.clear" });
+      }
       this._partial = null;
       this._mic_on();
       this.state = "listening";
@@ -221,7 +265,7 @@
 
     // The mic is live only when talking and Argus isn't.
     _apply() {
-      const on = !this._held && !this._muted;
+      const on = !this._held && (!this._muted || this._relay);
       if (this._mic) this._mic.getAudioTracks().forEach((t) => { t.enabled = on; });
     },
 
@@ -273,7 +317,125 @@
       this._send({ type: "response.create" });
     },
 
+    // A level meter on the call's sound (GPT-Live): how Argus knows it is
+    // speaking, to keep the mic off meanwhile.
+    _listen_to(stream) {
+      if (this._meter) return;
+      try {
+        const Ctx = window.AudioContext || window.webkitAudioContext;
+        const ctx = new Ctx();
+        const src = ctx.createMediaStreamSource(stream);
+        const an = ctx.createAnalyser();
+        an.fftSize = 1024;
+        src.connect(an);
+        const buf = new Float32Array(an.fftSize);
+        const meter = { ctx, an, buf, level: 0, timer: null };
+        meter.timer = setInterval(() => {
+          if (ctx.state === "suspended") ctx.resume().catch(() => {});
+          an.getFloatTimeDomainData(buf);
+          let sum = 0;
+          for (let i = 0; i < buf.length; i++) sum += buf[i] * buf[i];
+          meter.level = Math.sqrt(sum / buf.length);
+          if (this._live && meter.level > SPEAK_LEVEL) this._heard();
+          if (this._live) this._live_tick();
+        }, 100);
+        this._meter = meter;
+      } catch (_) {
+        // No meter: the captions alone mark Argus speaking.
+      }
+    },
+
+    // Argus is speaking (GPT-Live): mic off.
+    _heard() {
+      this._heardAt = Date.now();
+      this._touch();
+      this._mic_off();
+      if (this.state !== "speaking") this.state = "speaking";
+    },
+
+    // Argus has gone quiet for a moment: listen again.
+    _live_tick() {
+      if (this.state === "speaking" && Date.now() - this._heardAt > LIVE_QUIET_MS) {
+        this._mic_on();
+        this._partial = null;
+        this.state = Object.keys(this._jobs).length ? "thinking" : "listening";
+      }
+    },
+
+    // A tool the helper model asked for (GPT-Live): run it, send back the
+    // answer, and once the helper's turn is over and every answer is in,
+    // let it carry on.
+    async _live_tool(id, item) {
+      const job = this._jobs[id] || (this._jobs[id] = { waiting: 0, done: false });
+      job.waiting++;
+      this.state = "thinking";
+      let output;
+      try {
+        const auth = this._token ? { Authorization: "Bearer " + this._token } : {};
+        const r = await fetch("/api/voice/tool", {
+          method: "POST",
+          headers: { ...auth, "Content-Type": "application/json" },
+          body: JSON.stringify({ name: item.name, arguments: item.arguments || "{}" }),
+        });
+        output = r.ok ? (await r.json()).output : JSON.stringify({ error: await r.text() });
+      } catch (e) {
+        output = JSON.stringify({ error: "Argus didn't answer: " + e });
+      }
+      this._send({
+        type: "response.item.create",
+        event_id: "argus-out-" + item.call_id,
+        item: { type: "function_call_output", call_id: item.call_id, output },
+      });
+      job.waiting--;
+      this._live_resume(id);
+    },
+
+    _live_resume(id) {
+      const job = this._jobs[id];
+      if (!job || job.waiting > 0 || !job.done) return;
+      delete this._jobs[id];
+      this._send({ type: "response.create", event_id: "argus-go-" + Date.now() });
+    },
+
+    _live_event(ev) {
+      this._touch();
+      switch (ev.type) {
+        case "session.input_transcript.delta":
+          if (ev.delta) this._say("you", ev.delta, true);
+          if (this.state !== "speaking") this.state = "listening";
+          break;
+        case "session.output_transcript.delta":
+          this._heard();
+          this._say("argus", ev.delta || "", true);
+          break;
+        case "session.delegation.created":
+          this.state = "thinking";
+          break;
+        case "response.event": {
+          const e = ev.event || {};
+          const id = ev.delegation_id || "?";
+          if (e.type === "response.output_item.done" && e.item && e.item.type === "function_call") {
+            this._live_tool(id, e.item);
+          } else if (e.type === "response.completed" || e.type === "response.done") {
+            const job = this._jobs[id];
+            if (job) {
+              job.done = true;
+              this._live_resume(id);
+            }
+          }
+          break;
+        }
+        case "session.closed":
+          if (this._pc) this._quiet_stop();
+          break;
+        case "error":
+          this.error = (ev.error && ev.error.message) || "The voice model reported an error.";
+          break;
+      }
+    },
+
     _event(ev) {
+      if (this._live) return this._live_event(ev);
       this._touch();
       switch (ev.type) {
         case "input_audio_buffer.speech_started":

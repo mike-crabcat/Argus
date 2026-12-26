@@ -492,7 +492,30 @@ impl Family {
         });
         note(
             ui,
-            "Best is the most capable; Mini costs about a third as much.",
+            "Best is the most capable; Mini costs about a third as much. GPT-Live talks \
+             more naturally and hands lists, reminders and the calendar to a helper model; \
+             it costs about US 5 cents a minute plus the helper, and the fridge connects \
+             when you talk instead of staying ready.",
+            TEXT_3,
+        );
+        let relay = v["relay"] == true;
+        let mut on = relay;
+        if ui
+            .checkbox(
+                &mut on,
+                egui::RichText::new("Let people talk over Argus on loudspeaker (trial)")
+                    .font(theme::regular(13.0))
+                    .color(TEXT),
+            )
+            .changed()
+        {
+            change = Some(json!({ "relay": on }));
+        }
+        note(
+            ui,
+            "Calls go through Argus, whose echo filter takes its own voice out of the phone's \
+             mic, instead of the phone muting its mic while Argus talks. It may answer a little \
+             slower. Turn it off if Argus starts cutting itself off.",
             TEXT_3,
         );
         if pill(ui, "Turn off voice", "voice-off", Kind::Danger, true).clicked() {
@@ -1929,6 +1952,18 @@ impl Family {
                     }
                 });
         });
+        if s["model"]
+            .as_str()
+            .is_some_and(|m| m.starts_with("gpt-live"))
+        {
+            note(
+                ui,
+                "With GPT-Live the greeter also sees the doorbell's video while it talks (it goes \
+                 to OpenAI for the call), and it handles being talked over itself. About US 7 \
+                 cents a minute.",
+                TEXT_3,
+            );
+        }
         row(
             ui,
             "announce_fridge",
@@ -2097,7 +2132,9 @@ fn note(ui: &mut egui::Ui, text: &str, color: Color32) {
 }
 
 fn model_label(m: &str) -> String {
-    if m.ends_with("-mini") {
+    if m.starts_with("gpt-live") {
+        format!("GPT-Live ({m})")
+    } else if m.ends_with("-mini") {
         format!("Mini ({m})")
     } else {
         format!("Best ({m})")
