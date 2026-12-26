@@ -494,7 +494,9 @@ pub mod http {
             l.wait(after, Duration::from_secs(25)).await;
         }
         let (all, version) = l.all();
-        Json(json!({ "lists": all, "version": version })).into_response()
+        // Whose names to show next to what assistants added.
+        let helpers = st.assistants.as_ref().map(|a| a.names());
+        Json(json!({ "lists": all, "version": version, "assistants": helpers })).into_response()
     }
 
     #[derive(serde::Deserialize)]

@@ -5,6 +5,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use argus_server::assistants::Assistants;
 use argus_server::calendar::{Calendars, Google};
 use argus_server::home::Home;
 use argus_server::http::{self, AppState};
@@ -161,6 +162,7 @@ async fn server(google_base: &str) -> Server {
     .unwrap();
     let calendar =
         Arc::new(Calendars::open(dir.path(), Google::new(&format!("{google_base}/cal"))).unwrap());
+    let assistants = Arc::new(Assistants::open(dir.path()).unwrap());
     let state = AppState {
         live: Arc::new(Live::default()),
         token: Some(Arc::from(TOKEN)),
@@ -186,6 +188,7 @@ async fn server(google_base: &str) -> Server {
         faces: None,
         voices: None,
         zones: None,
+        assistants: Some(assistants),
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -349,4 +352,124 @@ async fn family_calendar_round_trip() {
     let (_, st) = s.call(Method::GET, "/api/calendar", None).await;
     assert_eq!(st["connected"], false);
     assert_eq!(st["calendars"].as_array().unwrap().len(), 0);
+}
+
+/// Another agent runs the calendar over MCP.
+#[tokio::test]
+async fn an_assistant_keeps_the_calendar() {
+    use reqwest::Method;
+    let (g, fake) = google().await;
+    let s = server(&g).await;
+    let key = json!({
+        "type": "service_account",
+        "client_email": "argus@argus-test.iam.gserviceaccount.com",
+        "private_key": TEST_KEY,
+        "token_uri": format!("{g}/token"),
+    });
+    s.call(Method::PUT, "/api/calendar/key", Some(key)).await;
+    for id in ["family@example.com", "school@example.com"] {
+        let (code, _) = s
+            .call(
+                Method::POST,
+                "/api/calendar/calendars",
+                Some(json!({ "id": id })),
+            )
+            .await;
+        assert_eq!(code, 201);
+    }
+    s.calendar.sync().await.unwrap();
+    let (_, bob) = s
+        .call(
+            Method::POST,
+            "/api/assistants",
+            Some(json!({"name": "Bob"})),
+        )
+        .await;
+    let bob = bob["key"].as_str().unwrap().to_owned();
+    let tool = async |name: &str, args: Value| -> (bool, Value) {
+        let r: Value = s
+            .client
+            .post(format!("{}/api/mcp", s.base))
+            .bearer_auth(&bob)
+            .json(&json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": name, "arguments": args}
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let t = r["result"]["content"][0]["text"].as_str().unwrap();
+        (
+            r["result"]["isError"] == false,
+            serde_json::from_str(t).unwrap_or(json!(t)),
+        )
+    };
+    let google_has = |id: &str| {
+        fake.events.lock().unwrap()["family@example.com"]
+            .iter()
+            .find(|e| e["id"] == id)
+            .cloned()
+    };
+
+    // The house's zone is UTC here.
+    let (ok, v) = tool("get_agenda", json!({"date": "2099-01-05"})).await;
+    assert!(ok, "{v}");
+    let bins = &v["events"][0];
+    assert_eq!(bins["title"], "Bin night");
+    assert_eq!(bins["start"], "2099-01-05T10:00");
+    assert_eq!(bins["whose"], "family");
+    assert!(!v.to_string().contains("example.com"), "no addresses: {v}");
+    assert!(v["note"].is_string(), "far beyond what Argus keeps");
+
+    // A new start keeps the length.
+    let id = bins["id"].clone();
+    let (ok, v) = tool(
+        "change_event",
+        json!({"event": id, "start": "2099-01-06T09:00"}),
+    )
+    .await;
+    assert!(ok, "{v}");
+    assert_eq!(v["now"]["end"], "2099-01-06T09:30");
+    assert_eq!(v["was"]["start"], "2099-01-05T10:00");
+    let (ok, _) = tool("change_event", json!({"event": id, "start": "2099-01-06"})).await;
+    assert!(!ok, "timed to all-day");
+    let (ok, _) = tool("change_event", json!({"event": id})).await;
+    assert!(!ok, "nothing to change");
+
+    // All day, over several days, signed in Google.
+    let (ok, v) = tool(
+        "add_event",
+        json!({"title": "Camping", "start": "2099-01-09", "last_day": "2099-01-11", "notes": "Bring rope"}),
+    )
+    .await;
+    assert!(ok, "{v}");
+    assert_eq!(v["added"]["end"], "2099-01-11");
+    let e = google_has("new1").unwrap();
+    assert_eq!(e["end"]["date"], "2099-01-12");
+    assert_eq!(
+        e["description"],
+        "Bring rope\n\nAdded by Bob through Argus."
+    );
+    // Found from its middle and last days, not the day after.
+    for (day, n) in [("2099-01-10", 1), ("2099-01-11", 1), ("2099-01-12", 0)] {
+        let (_, v) = tool("get_agenda", json!({ "date": day })).await;
+        assert_eq!(v["events"].as_array().unwrap().len(), n, "{day}");
+    }
+    let id = v["added"]["id"].clone();
+    let (ok, v) = tool("change_event", json!({"event": id, "start": "2099-01-16"})).await;
+    assert!(ok, "{v}");
+    assert_eq!(v["now"]["end"], "2099-01-18");
+
+    let (ok, _) = tool("remove_event", json!({ "event": id })).await;
+    assert!(ok);
+    assert!(google_has("new1").is_none());
+    let (ok, _) = tool("remove_event", json!({"event": "made:up"})).await;
+    assert!(!ok);
+    let (_, v) = s.call(Method::GET, "/api/assistants", None).await;
+    let log = v["assistants"][0]["log"].as_array().unwrap();
+    assert_eq!(log.len(), 4);
+    assert_eq!(log[0]["text"], "Removed \"Camping\", Fri 16 Jan, all day");
 }

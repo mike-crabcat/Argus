@@ -128,7 +128,7 @@ pub fn event_json(e: &EventRow, stills: &StillStore) -> Value {
 }
 
 /// Events read to make visits from: days of a busy camera.
-const GROUP_SCAN: usize = 2000;
+pub(crate) const GROUP_SCAN: usize = 2000;
 /// The longest gap that can join events, seconds.
 const MAX_GAP_S: i64 = 3600;
 
@@ -159,7 +159,7 @@ pub fn visits(rows: Vec<EventRow>, gap_ms: i64) -> Vec<Vec<EventRow>> {
 /// A visit for the API: its most telling event (a notable one, else the
 /// newest with a summary, else the first with a still), with the visit's
 /// times, labels and events.
-fn visit_json(visit: &[EventRow], stills: &StillStore) -> Value {
+pub(crate) fn visit_json(visit: &[EventRow], stills: &StillStore) -> Value {
     let events: Vec<Value> = visit.iter().map(|e| event_json(e, stills)).collect();
     let has_still = |v: &Value| v["stills"].as_array().is_some_and(|s| !s.is_empty());
     let best = events

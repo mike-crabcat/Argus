@@ -13,6 +13,7 @@ use eframe::egui::{
 use eframe::egui_wgpu::RenderState;
 
 use super::alerts::{AlertAction, Alerts};
+use super::assistants::Assistants;
 use super::family::{Family, Part};
 use super::fridge::{Fridge, FridgeAction};
 use super::garage::Garage;
@@ -133,6 +134,8 @@ pub struct App {
     palette: Palette,
     /// Phones added by QR code (admin only).
     phones: Phones,
+    /// Other agents that may use this house (admin only).
+    assistants: Assistants,
     /// Whether `phones` knows our role for the current sign-in.
     phones_loaded: bool,
     /// Argus's Zigbee network: pairing and devices (admin only).
@@ -244,6 +247,7 @@ impl App {
             sheet: false,
             palette: Palette::default(),
             phones: Phones::default(),
+            assistants: Assistants::default(),
             phones_loaded: false,
             zigbee: Zigbee::default(),
             spend: Spend::default(),
@@ -377,6 +381,7 @@ impl App {
         self.stills.forget(rs);
         self.focus = None;
         self.phones.forget();
+        self.assistants.forget();
         self.zigbee.forget();
         self.spend.forget();
         self.garage.forget();
@@ -597,6 +602,7 @@ impl App {
         self.zones.close();
         self.family.close();
         self.phones.open = false;
+        self.assistants.close();
     }
 
     /// Goes to `place`. Going to Cameras again goes back to the grid, live.
@@ -674,6 +680,7 @@ impl App {
             Setting::Calendar => self.family.show(self.token.clone(), ctx, Part::Calendar),
             Setting::Voice => self.family.show(self.token.clone(), ctx, Part::Voice),
             Setting::Phones => self.phones.show(self.token.clone(), ctx),
+            Setting::Assistants => self.assistants.show(self.token.clone(), ctx),
             Setting::Spend => self.spend.show(self.token.clone(), ctx),
             Setting::Detection => self
                 .zones
@@ -722,6 +729,8 @@ impl App {
             Some(Setting::Spend)
         } else if self.zones.is_open() {
             Some(Setting::Detection)
+        } else if self.assistants.is_open() {
+            Some(Setting::Assistants)
         } else if self.phones.open {
             Some(Setting::Phones)
         } else {
@@ -763,6 +772,9 @@ impl App {
                 if on { "on" } else { "off" }.into(),
                 TEXT_2,
             ));
+        }
+        if admin {
+            rows.push(row(Setting::Assistants, String::new(), TEXT_2));
         }
         if admin && self.spend.available() {
             let (v, c) = match self.spend.today() {
@@ -1085,6 +1097,8 @@ impl App {
                 "qr_rect": self.phones.qr_rect.map(|r| [r.min.x, r.min.y, r.width(), r.height()]),
                 "buttons": super::phones::buttons(),
             },
+            "assistants_open": self.assistants.is_open(),
+            "assistants_buttons": super::assistants::buttons(),
             "zigbee": self.zigbee.stats(),
             "spend": self.spend.stats(),
             "note": self.note.stats(),
@@ -2034,6 +2048,16 @@ impl eframe::App for App {
                 .show(ctx, |ui| {
                     ui.set_min_size(r.size());
                     self.zigbee.ui(ui, r, token.clone());
+                });
+        }
+        if self.assistants.is_open() {
+            let r = panel(super::assistants::WIDTH);
+            egui::Area::new(egui::Id::unique("argus-assistants"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(r.min)
+                .show(ctx, |ui| {
+                    ui.set_min_size(r.size());
+                    self.assistants.ui(ui, r, token.clone(), now_ms());
                 });
         }
         if self.spend.is_open() {

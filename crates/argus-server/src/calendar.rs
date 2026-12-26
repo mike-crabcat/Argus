@@ -52,8 +52,8 @@ const SCOPE: &str = "https://www.googleapis.com/auth/calendar";
 /// How often the calendars are read again.
 pub const SYNC_MS: i64 = 2 * 60 * 1000;
 /// The events kept: from a week ago to this far ahead.
-const BEHIND_MS: i64 = 7 * 86_400_000;
-const AHEAD_MS: i64 = 60 * 86_400_000;
+pub const BEHIND_MS: i64 = 7 * 86_400_000;
+pub const AHEAD_MS: i64 = 60 * 86_400_000;
 /// At most this many calendars.
 const MAX_CALENDARS: usize = 24;
 
@@ -116,6 +116,9 @@ pub struct EventEdit {
     pub title: Option<String>,
     #[serde(default)]
     pub location: Option<String>,
+    /// Notes on the event.
+    #[serde(default)]
+    pub description: Option<String>,
     #[serde(default)]
     pub all_day: Option<bool>,
     /// For timed events.
@@ -332,6 +335,9 @@ fn event_body(e: &EventEdit, full: bool) -> Result<Value> {
     }
     if let Some(l) = &e.location {
         body.insert("location".into(), json!(l.trim()));
+    }
+    if let Some(d) = &e.description {
+        body.insert("description".into(), json!(d.trim()));
     }
     let all_day = e.all_day.unwrap_or(false);
     if all_day {

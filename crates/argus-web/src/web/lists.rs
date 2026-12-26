@@ -487,6 +487,13 @@ impl ListsPanel {
             });
     }
 
+    /// The assistant with this id, if it's one of theirs.
+    fn helper(&self, id: &str) -> Option<String> {
+        let s = self.shared.borrow();
+        let all = s.lists.as_ref()?.assistants.as_ref()?;
+        Some(all.iter().find(|a| a.id == id)?.name.clone())
+    }
+
     /// One thing on a list. Some(true): ticked (or unticked); Some(false):
     /// removed.
     fn item_row(
@@ -532,6 +539,14 @@ impl ListsPanel {
                 &who.name,
                 theme::regular(12.5),
                 person_colour(Some(&who.id), people),
+            );
+        } else if let Some(name) = i.by.as_deref().and_then(|id| self.helper(id)) {
+            p.text(
+                pos(g.right() + 10.0, g.center().y),
+                Align2::LEFT_CENTER,
+                name,
+                theme::regular(12.5),
+                TEXT_2,
             );
         }
         let xr = ui.interact(x, ui.scope_id().with(("x", &i.id)), Sense::click());

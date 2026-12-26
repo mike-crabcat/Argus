@@ -336,6 +336,7 @@ async fn api(script: Value) -> Api {
         faces: None,
         voices: None,
         zones: None,
+        assistants: None,
     };
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", l.local_addr().unwrap());
