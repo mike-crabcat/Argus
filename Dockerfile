@@ -13,7 +13,7 @@ RUN rustup target add wasm32-unknown-unknown
 # OpenH264 (detection's decoder) is C++, built from source by its crate;
 # Opus (GPT-Live calls) is built from source with CMake.
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends g++ cmake \
+    && apt-get install -y --no-install-recommends g++ cmake make \
     && rm -rf /var/lib/apt/lists/*
 # wasm-bindgen's CLI must match the crate version in Cargo.lock exactly.
 COPY Cargo.lock /tmp/Cargo.lock
