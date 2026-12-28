@@ -301,9 +301,10 @@ impl AudioFormat {
         (self.length_per_encoder / 2) as usize
     }
 
-    /// Samples one block carries (the header holds the first one).
+    /// New samples one block carries: two a byte. (Its header repeats
+    /// the last sample before them; see [`crate::adpcm`].)
     pub fn block_samples(&self) -> usize {
-        self.block_bytes() * 2 + 1
+        self.block_bytes() * 2
     }
 
     pub fn config_xml(&self, channel: u8) -> String {
@@ -334,7 +335,8 @@ pub fn adpcm_frame(block: &[u8]) -> Vec<u8> {
     f.extend_from_slice(&len.to_le_bytes());
     f.extend_from_slice(&len.to_le_bytes());
     f.extend_from_slice(&MAGIC_ADPCM_DATA.to_le_bytes());
-    f.extend_from_slice(&(((block.len().saturating_sub(4)) / 2) as u16).to_le_bytes());
+    // What the Reolink client always sends here (reolink_aio PR 219).
+    f.extend_from_slice(&2u16.to_le_bytes());
     f.extend_from_slice(block);
     let pad = (8 - block.len() % 8) % 8;
     f.resize(f.len() + pad, 0);
@@ -755,7 +757,7 @@ mod tests {
         assert_eq!(f.audio_type, "adpcm");
         assert_eq!(f.sample_rate, 16000);
         assert_eq!(f.block_bytes(), 512);
-        assert_eq!(f.block_samples(), 1025);
+        assert_eq!(f.block_samples(), 1024);
         let c = f.config_xml(0);
         assert!(c.contains("<lengthPerEncoder>1024</lengthPerEncoder>"));
         assert!(c.contains("<duplex>FDX</duplex>"));
@@ -768,7 +770,7 @@ mod tests {
         assert_eq!(&f[..4], b"01wb");
         assert_eq!(u16::from_le_bytes([f[4], f[5]]), 520);
         assert_eq!(u16::from_le_bytes([f[8], f[9]]), 0x0100);
-        assert_eq!(u16::from_le_bytes([f[10], f[11]]), 256);
+        assert_eq!(u16::from_le_bytes([f[10], f[11]]), 2);
         assert_eq!(f.len() % 8, 4); // 12-byte head + 516 + pad to 8 on the data
         assert_eq!(f.len(), 12 + 516 + 4);
     }
