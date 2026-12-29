@@ -119,6 +119,18 @@ pub struct ReplayChunk {
     pub init_remote: Option<String>,
 }
 
+/// What one stream's recordings take on local disk.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct StreamUsage {
+    pub camera: String,
+    pub stream: String,
+    pub bytes: u64,
+    /// When its oldest local chunk starts.
+    pub oldest_ms: i64,
+    /// Bytes of the local chunks that started in the period asked for.
+    pub recorded_since: u64,
+}
+
 /// A closed chunk, as the uploader and eviction see it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StoredChunk {
@@ -180,6 +192,11 @@ impl Index {
                 conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {ty}"))?;
             }
         }
+        // Kept small: only uploaded chunks (none without object storage).
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS chunk_uploaded ON chunk (bytes)
+              WHERE uploaded_at IS NOT NULL",
+        )?;
         Ok(Self { conn })
     }
 
@@ -397,6 +414,39 @@ impl Index {
             params![chunk_id, tier],
         )?;
         Ok(())
+    }
+
+    /// What each stream has on local disk, by camera and stream name.
+    /// `day_from_ms` starts the period `recorded_since` covers.
+    pub fn stream_usage(&self, day_from_ms: i64) -> Result<Vec<StreamUsage>> {
+        let mut st = self.conn.prepare_cached(
+            "SELECT camera, stream, SUM(bytes), MIN(start_ms),
+                    SUM(CASE WHEN start_ms >= ?1 THEN bytes ELSE 0 END)
+               FROM chunk WHERE tier = 'local'
+              GROUP BY camera, stream ORDER BY camera, stream",
+        )?;
+        let rows = st
+            .query_map([day_from_ms], |r| {
+                Ok(StreamUsage {
+                    camera: r.get(0)?,
+                    stream: r.get(1)?,
+                    bytes: r.get::<_, i64>(2)? as u64,
+                    oldest_ms: r.get(3)?,
+                    recorded_since: r.get::<_, i64>(4)? as u64,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Bytes of chunks uploaded to object storage.
+    pub fn uploaded_bytes(&self) -> Result<u64> {
+        let n: i64 = self.conn.query_row(
+            "SELECT COALESCE(SUM(bytes), 0) FROM chunk WHERE uploaded_at IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(n as u64)
     }
 
     /// Bytes of chunk files on local disk.
@@ -715,6 +765,16 @@ mod tests {
             (11_000, 100, 100)
         );
         assert_eq!(t.init_key, "init/drive/sub/x.mp4");
+        // What it takes: counted until it's evicted, uploads apart.
+        let u = idx.stream_usage(20_000).unwrap();
+        assert_eq!(u.len(), 1);
+        assert_eq!(
+            (u[0].camera.as_str(), u[0].bytes, u[0].oldest_ms),
+            ("drive", 300, 10_000)
+        );
+        assert_eq!(u[0].recorded_since, 0);
+        assert_eq!(idx.stream_usage(10_000).unwrap()[0].recorded_since, 300);
+        assert_eq!(idx.uploaded_bytes().unwrap(), 0);
         assert!(idx.seek("drive", "sub", 13_000).unwrap().is_none());
         assert_eq!(
             idx.chunks_between("drive", "sub", 0, 20_000).unwrap().len(),

@@ -200,7 +200,7 @@ impl Default for Search {
 }
 
 /// ("13:05", "Tue 18 Nov") in local time.
-fn when(ms: i64) -> (String, String) {
+pub(super) fn when(ms: i64) -> (String, String) {
     let d = js_sys::Date::new(&wasm_bindgen::JsValue::from_f64(ms as f64));
     const DAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
     const MONTHS: [&str; 12] = [

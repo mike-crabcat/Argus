@@ -51,6 +51,7 @@ async fn server() -> Server {
             index: index.clone(),
             root: Arc::new(root.to_owned()),
             remote: None,
+            local_budget: None,
         }),
         devices: Some(devices),
         public_url: Some(Arc::from("https://argus.example")),

@@ -27,6 +27,7 @@ use super::search::{Search, SearchAction};
 use super::signin::CodeSignIn;
 use super::spend::Spend;
 use super::stills::Stills;
+use super::storage::Storage;
 use super::theme::{self, ACCENT, ALERT, BG, LINE, SURFACE, TEXT, TEXT_2, TEXT_3};
 use super::tile::{Status, Tile};
 use super::zigbee::Zigbee;
@@ -142,6 +143,7 @@ pub struct App {
     zigbee: Zigbee,
     /// What the model costs, per day (admin only).
     spend: Spend,
+    storage: Storage,
     zones: super::zones::ZonesPanel,
     /// Opened from a spend notification: show the Spend panel once
     /// signed in.
@@ -251,6 +253,7 @@ impl App {
             phones_loaded: false,
             zigbee: Zigbee::default(),
             spend: Spend::default(),
+            storage: Storage::default(),
             zones: Default::default(),
             open_spend,
             garage: Garage::default(),
@@ -384,6 +387,7 @@ impl App {
         self.assistants.forget();
         self.zigbee.forget();
         self.spend.forget();
+        self.storage.forget();
         self.garage.forget();
         self.note.close();
         if let Some(mut t) = self.garage_tile.take() {
@@ -599,6 +603,7 @@ impl App {
         self.garage.close();
         self.zigbee.close();
         self.spend.close();
+        self.storage.close();
         self.zones.close();
         self.family.close();
         self.phones.open = false;
@@ -682,6 +687,7 @@ impl App {
             Setting::Phones => self.phones.show(self.token.clone(), ctx),
             Setting::Assistants => self.assistants.show(self.token.clone(), ctx),
             Setting::Spend => self.spend.show(self.token.clone(), ctx),
+            Setting::Storage => self.storage.show(self.token.clone(), ctx),
             Setting::Detection => self
                 .zones
                 .show(self.camera_names(), self.token.clone(), ctx),
@@ -727,6 +733,8 @@ impl App {
             })
         } else if self.spend.is_open() {
             Some(Setting::Spend)
+        } else if self.storage.is_open() {
+            Some(Setting::Storage)
         } else if self.zones.is_open() {
             Some(Setting::Detection)
         } else if self.assistants.is_open() {
@@ -786,6 +794,9 @@ impl App {
         if !admin && self.phones.person().is_some() {
             rows.push(row(Setting::Face, String::new(), TEXT_2));
             rows.push(row(Setting::VoicePrint, String::new(), TEXT_2));
+        }
+        if admin {
+            rows.push(row(Setting::Storage, String::new(), TEXT_2));
         }
         rows.push(row(
             Setting::Stats,
@@ -1101,6 +1112,7 @@ impl App {
             "assistants_buttons": super::assistants::buttons(),
             "zigbee": self.zigbee.stats(),
             "spend": self.spend.stats(),
+            "storage": self.storage.stats(),
             "note": self.note.stats(),
             "zones": self.zones.stats(),
             "garage": self.garage.stats(),
@@ -2068,6 +2080,16 @@ impl eframe::App for App {
                 .show(ctx, |ui| {
                     ui.set_min_size(r.size());
                     self.spend.ui(ui, r, token.clone());
+                });
+        }
+        if self.storage.is_open() {
+            let r = panel(super::storage::WIDTH);
+            egui::Area::new(egui::Id::unique("argus-storage"))
+                .order(egui::Order::Foreground)
+                .fixed_pos(r.min)
+                .show(ctx, |ui| {
+                    ui.set_min_size(r.size());
+                    self.storage.ui(ui, r);
                 });
         }
         if self.zones.is_open() {

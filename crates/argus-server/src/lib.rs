@@ -38,6 +38,7 @@ pub mod search;
 pub mod sensors;
 pub mod spend;
 pub mod stills;
+pub mod storage;
 pub mod summaries;
 pub mod timearg;
 pub mod triggers;

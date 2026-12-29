@@ -78,6 +78,7 @@ async fn server_with(
             index: index.clone(),
             root: Arc::new(dir.path().to_owned()),
             remote,
+            local_budget: Some(1_000_000),
         }),
         devices: None,
         public_url: None,
@@ -532,4 +533,30 @@ async fn plays_chunks_that_are_only_in_object_storage() {
     .await;
     assert_eq!((st, body.len() as u64), (206, seek.byte_len));
     assert_eq!(&body[4..8], b"moof");
+}
+
+#[tokio::test]
+async fn storage_adds_up_what_each_stream_takes() {
+    let s = server().await;
+    let url = format!("http://{}/api/storage", s.addr);
+    let (st, body) = get(&url, None).await;
+    assert_eq!(st, 200);
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let r = &v["recordings"];
+    let streams = r["streams"].as_array().unwrap();
+    let names: Vec<_> = streams
+        .iter()
+        .map(|x| (x["camera"].as_str().unwrap(), x["stream"].as_str().unwrap()))
+        .collect();
+    assert_eq!(names, [("a", "main"), ("a", "sub"), ("b", "sub")]);
+    let sum: u64 = streams.iter().map(|x| x["bytes"].as_u64().unwrap()).sum();
+    assert!(sum > 0);
+    assert_eq!(r["bytes"], sum);
+    assert_eq!(r["budget_bytes"], 1_000_000);
+    assert_eq!(r["oldest_ms"], s.t0);
+    assert!(v["disk"]["free_bytes"].as_u64().is_some());
+    assert_eq!(v["cloud"]["connected"], false);
+    assert_eq!(v["cloud"]["uploaded_bytes"], 0);
+    // The index's own file is counted apart from the recordings.
+    assert!(v["other_bytes"].as_u64().unwrap() > 0);
 }

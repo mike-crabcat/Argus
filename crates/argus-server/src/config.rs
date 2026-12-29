@@ -229,6 +229,12 @@ pub struct Storage {
     pub local_budget_gb: Option<f64>,
 }
 
+impl Storage {
+    pub fn local_budget_bytes(&self) -> Option<u64> {
+        self.local_budget_gb.map(|gb| (gb * 1e9) as u64)
+    }
+}
+
 fn default_chunk_seconds() -> u32 {
     60
 }

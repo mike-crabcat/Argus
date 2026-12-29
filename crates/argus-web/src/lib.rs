@@ -20,6 +20,7 @@ pub mod plandoc;
 pub mod sensormap;
 pub mod spend;
 pub mod stats;
+pub mod storage;
 pub mod zigbee;
 
 #[cfg(target_arch = "wasm32")]

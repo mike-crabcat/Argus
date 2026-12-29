@@ -437,6 +437,7 @@ async fn api(agent: Option<Arc<AgentHandle>>) -> (Api, Vec<i64>) {
             index: s.index.clone(),
             root: Arc::new(s.dir.path().to_owned()),
             remote: None,
+            local_budget: None,
         }),
         devices: Some(devices),
         public_url: None,

@@ -918,6 +918,7 @@ async fn run(cfg: Config) -> Result<()> {
                     Some(s3cfg) => Some(s3::connect(s3cfg)?),
                     None => None,
                 },
+                local_budget: cfg.storage.local_budget_bytes(),
             }),
             devices: Some(devices),
             plan: plan_store.clone(),
@@ -1073,8 +1074,7 @@ async fn run(cfg: Config) -> Result<()> {
             }
         }));
     }
-    if let Some(gb) = cfg.storage.local_budget_gb {
-        let budget = (gb * 1e9) as u64;
+    if let Some(budget) = cfg.storage.local_budget_bytes() {
         let (index, root, cfg) = (index.clone(), cfg.storage.root.clone(), Arc::new(cfg));
         background.push(tokio::spawn(async move {
             loop {

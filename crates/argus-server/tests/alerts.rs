@@ -315,6 +315,7 @@ async fn api(script: Value) -> Api {
             index: w.index.clone(),
             root: Arc::new(w.dir.path().to_owned()),
             remote: None,
+            local_budget: None,
         }),
         devices: Some(devices),
         public_url: None,
