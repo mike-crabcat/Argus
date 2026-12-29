@@ -8,10 +8,10 @@ use std::rc::Rc;
 use eframe::egui::{self, Align2, Color32, CornerRadius, Rect, Sense, Stroke, pos2, vec2};
 use serde_json::{Value, json};
 
-use super::phones::{Kind, draw_pill};
+use super::phones::{Kind, draw_pill, draw_switch};
 use super::theme::{self, ACCENT, ALERT, BG, LINE, TEXT, TEXT_2, TEXT_3};
-use super::{UNAUTHORIZED, get_text, sleep_ms};
-use crate::storage::{Storage as Data, size, span};
+use super::{UNAUTHORIZED, get_text, request, sleep_ms};
+use crate::storage::{MOST_FULL_DAYS, Storage as Data, size, span};
 
 pub const WIDTH: f32 = 480.0;
 /// The open panel is refreshed this often (ms).
@@ -24,8 +24,12 @@ struct Shared {
     open: bool,
     /// Bumped on each open and sign-out, so old loops stop.
     generation: u64,
-    /// The Close button this frame, [x, y, w, h], for scripts.
-    close: Option<[f32; 4]>,
+    /// Days at full resolution picked but not saved yet.
+    draft: Option<Option<u32>>,
+    saving: bool,
+    save_error: Option<String>,
+    /// Buttons drawn this frame, (key, [x, y, w, h]), for scripts.
+    buttons: Vec<(&'static str, [f32; 4])>,
 }
 
 #[derive(Default)]
@@ -39,7 +43,10 @@ impl Storage {
     }
 
     pub fn close(&mut self) {
-        self.shared.borrow_mut().open = false;
+        let mut s = self.shared.borrow_mut();
+        s.open = false;
+        s.draft = None;
+        s.save_error = None;
     }
 
     pub fn forget(&mut self) {
@@ -56,7 +63,9 @@ impl Storage {
             "open": s.open,
             "loaded": s.data.is_some(),
             "error": s.error,
-            "close": s.close,
+            "full_days": s.data.as_ref().map(|d| d.full_days),
+            "draft": s.draft,
+            "buttons": s.buttons,
         })
     }
 
@@ -100,8 +109,39 @@ impl Storage {
         });
     }
 
+    /// Saves the days picked.
+    fn save(&self, full_days: Option<u32>, token: Option<String>, ctx: &egui::Context) {
+        let generation = {
+            let mut s = self.shared.borrow_mut();
+            s.saving = true;
+            s.save_error = None;
+            s.generation
+        };
+        let (sh, ctx) = (self.shared.clone(), ctx.clone());
+        wasm_bindgen_futures::spawn_local(async move {
+            let body = json!({"full_days": full_days}).to_string();
+            let r = request("PUT", "/api/storage", Some(&body), token.as_deref())
+                .await
+                .and_then(|b| serde_json::from_str::<Data>(&b).map_err(|e| e.to_string()));
+            let mut s = sh.borrow_mut();
+            s.saving = false;
+            if s.generation != generation {
+                return;
+            }
+            match r {
+                Ok(d) => {
+                    s.data = Some(d);
+                    s.draft = None;
+                }
+                Err(e) => s.save_error = Some(format!("Couldn't save ({e}).")),
+            }
+            ctx.request_repaint();
+        });
+    }
+
     /// The panel, on the right (the whole screen on phones).
-    pub fn ui(&mut self, ui: &mut egui::Ui, panel: Rect) {
+    pub fn ui(&mut self, ui: &mut egui::Ui, panel: Rect, token: Option<String>) {
+        self.shared.borrow_mut().buttons.clear();
         let p = ui.painter().clone();
         p.rect_filled(panel, CornerRadius::ZERO, BG);
         p.vline(panel.left() + 0.5, panel.y_range(), Stroke::new(1.0, LINE));
@@ -127,9 +167,7 @@ impl Storage {
                         );
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let r = draw_pill(ui, "Close", Kind::Plain, true);
-                            let b = r.rect;
-                            self.shared.borrow_mut().close =
-                                Some([b.min.x, b.min.y, b.width(), b.height()]);
+                            self.remember("close", r.rect);
                             close |= r.clicked();
                         });
                     });
@@ -137,7 +175,7 @@ impl Storage {
                         note(ui, e, ALERT);
                     }
                     match &data {
-                        Some(d) => body(ui, d),
+                        Some(d) => self.body(ui, d, token.clone()),
                         None if error.is_none() => {
                             ui.horizontal(|ui| {
                                 ui.spinner();
@@ -154,12 +192,126 @@ impl Storage {
     }
 }
 
-fn body(ui: &mut egui::Ui, d: &Data) {
-    hero(ui, d);
-    card(ui, |ui| recordings(ui, d));
-    if let Some(w) = d.warning() {
-        note(ui, &w, ALERT);
+impl Storage {
+    fn remember(&self, key: &'static str, r: Rect) {
+        self.shared
+            .borrow_mut()
+            .buttons
+            .push((key, [r.min.x, r.min.y, r.width(), r.height()]));
     }
+
+    fn body(&self, ui: &mut egui::Ui, d: &Data, token: Option<String>) {
+        hero(ui, d);
+        card(ui, |ui| recordings(ui, d));
+        if let Some(w) = d.warning() {
+            note(ui, &w, ALERT);
+        }
+        section(ui, "What is kept", "");
+        card(ui, |ui| self.kept(ui, d, token));
+        details(ui, d);
+    }
+
+    /// For how long everything stays at full resolution.
+    fn kept(&self, ui: &mut egui::Ui, d: &Data, token: Option<String>) {
+        let (draft, saving, error) = {
+            let s = self.shared.borrow();
+            (s.draft, s.saving, s.save_error.clone())
+        };
+        let days = draft.unwrap_or(d.full_days);
+        let mut pick = days;
+        ui.horizontal(|ui| {
+            ui.set_min_height(32.0);
+            label(ui, "Thin out older footage");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let r = draw_switch(ui, days.is_some(), "storage-thin");
+                self.remember("thin", r.rect);
+                if r.clicked() {
+                    pick = match days {
+                        Some(_) => None,
+                        None => Some(d.full_days.unwrap_or(2)),
+                    };
+                }
+            });
+        });
+        if let Some(n) = days {
+            ui.horizontal(|ui| {
+                ui.set_min_height(32.0);
+                label(ui, "Keep everything for");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let r = draw_pill(ui, "+", Kind::Plain, n < MOST_FULL_DAYS);
+                    self.remember("more", r.rect);
+                    if r.clicked() {
+                        pick = Some(n + 1);
+                    }
+                    ui.label(
+                        egui::RichText::new(span(f64::from(n)))
+                            .font(theme::semibold(14.0))
+                            .color(TEXT),
+                    );
+                    let r = draw_pill(ui, "−", Kind::Plain, n > 1);
+                    self.remember("fewer", r.rect);
+                    if r.clicked() {
+                        pick = Some(n - 1);
+                    }
+                });
+            });
+        }
+        note(
+            ui,
+            if days.is_some() {
+                "After that, full resolution stays only around events, such as a person or a \
+                 vehicle. Low resolution stays around the clock."
+            } else {
+                "Everything stays at full resolution until the limit is reached."
+            },
+            TEXT_2,
+        );
+        if let Some(t) = d.fit_line(days) {
+            note(ui, &t, TEXT);
+        }
+        if pick != days {
+            let mut s = self.shared.borrow_mut();
+            s.draft = (pick != d.full_days).then_some(pick);
+            s.save_error = None;
+        }
+        if let Some(e) = &error {
+            note(ui, e, ALERT);
+        }
+        if draft.is_some() {
+            let warning = d.save_warning(days);
+            if let Some(w) = &warning {
+                note(ui, w, ALERT);
+            }
+            ui.horizontal(|ui| {
+                let kind = if warning.is_some() {
+                    Kind::Danger
+                } else {
+                    Kind::Primary
+                };
+                let r = draw_pill(ui, "Save", kind, !saving);
+                self.remember("save", r.rect);
+                if r.clicked() {
+                    self.save(days, token, ui.ctx());
+                }
+                let r = draw_pill(ui, "Cancel", Kind::Plain, !saving);
+                self.remember("cancel", r.rect);
+                if r.clicked() {
+                    self.shared.borrow_mut().draft = None;
+                }
+            });
+        }
+    }
+}
+
+fn label(ui: &mut egui::Ui, text: &str) {
+    ui.label(
+        egui::RichText::new(text)
+            .font(theme::regular(13.5))
+            .color(TEXT),
+    );
+}
+
+fn details(ui: &mut egui::Ui, d: &Data) {
     section(ui, "By camera", "full + low resolution");
     cameras(ui, d);
     section(ui, "This disk", "");

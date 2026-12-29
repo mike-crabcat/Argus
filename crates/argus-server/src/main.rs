@@ -600,6 +600,7 @@ async fn run(cfg: Config) -> Result<()> {
             )));
         }
     }
+    let keep = Arc::new(argus_server::storage::Keep::open(&cfg.storage.root)?);
     info!(streams = ingest.len(), root = %cfg.storage.root.display(), "recording");
     let live = Arc::new(live);
     // The floor plan: served over HTTP, and where detections are placed.
@@ -919,6 +920,7 @@ async fn run(cfg: Config) -> Result<()> {
                     None => None,
                 },
                 local_budget: cfg.storage.local_budget_bytes(),
+                keep: Some(keep.clone()),
             }),
             devices: Some(devices),
             plan: plan_store.clone(),
@@ -1074,14 +1076,39 @@ async fn run(cfg: Config) -> Result<()> {
             }
         }));
     }
-    if let Some(budget) = cfg.storage.local_budget_bytes() {
+    {
+        let budget = cfg.storage.local_budget_bytes();
         let (index, root, cfg) = (index.clone(), cfg.storage.root.clone(), Arc::new(cfg));
+        let cameras: Vec<String> = cfg.cameras.iter().map(|c| c.name.clone()).collect();
+        let thinner = Arc::new(Mutex::new(upload::Thinner::default()));
         background.push(tokio::spawn(async move {
             loop {
                 let (index, root, cfg) = (index.clone(), root.clone(), cfg.clone());
+                let (cameras, thinner, days) = (cameras.clone(), thinner.clone(), keep.full_days());
                 // Each step takes the index lock on its own, so recorders and
                 // the web UI wait for one step at most, never the whole pass.
                 let res = tokio::task::spawn_blocking(move || {
+                    // Full resolution without events first: it may make
+                    // enough room for everything else to stay longer.
+                    match thinner.lock().unwrap().pass(
+                        &index,
+                        &root,
+                        &cameras,
+                        days,
+                        |c, s| cfg.policy(c, s),
+                        upload::now_ms(),
+                    ) {
+                        Ok(ev) if ev.chunks > 0 => info!(
+                            chunks = ev.chunks,
+                            mb = ev.bytes / 1_000_000,
+                            "deleted full resolution footage without events"
+                        ),
+                        Ok(_) => {}
+                        Err(e) => warn!("thinning out full resolution: {e:#}"),
+                    }
+                    let Some(budget) = budget else {
+                        return Ok(upload::Evicted::default());
+                    };
                     let ev = upload::evict(
                         &index.lock().unwrap(),
                         &root,

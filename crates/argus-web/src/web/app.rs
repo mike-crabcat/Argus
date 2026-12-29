@@ -2089,7 +2089,7 @@ impl eframe::App for App {
                 .fixed_pos(r.min)
                 .show(ctx, |ui| {
                     ui.set_min_size(r.size());
-                    self.storage.ui(ui, r);
+                    self.storage.ui(ui, r, token.clone());
                 });
         }
         if self.zones.is_open() {

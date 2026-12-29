@@ -46,7 +46,8 @@
 //! * `GET /api/agent/spend?days=30&day=YYYY-MM-DD`: model spend per local
 //!   day, by feature and camera (main token only; see [`crate::spend`]).
 //! * `GET /api/storage`: what recordings take on disk and in object storage,
-//!   and the room left (main token only; see [`crate::storage`]).
+//!   and the room left; `PUT` (`{full_days}`) sets for how long everything
+//!   is kept at full resolution (main token only; see [`crate::storage`]).
 //! * `/api/zigbee/...`: Argus's Zigbee network (see [`crate::zigbee`]).
 //! * `/api/sensors/...`: sensor readings and history (see [`crate::sensors`]).
 //! * `/api/home/...`, `GET /api/weather`: the household and the forecast
@@ -198,6 +199,8 @@ pub struct Recordings {
     pub remote: Option<Arc<dyn object_store::ObjectStore>>,
     /// The cap on local recordings, in bytes (`[storage] local_budget_gb`).
     pub local_budget: Option<u64>,
+    /// How long everything is kept at full resolution.
+    pub keep: Option<Arc<crate::storage::Keep>>,
 }
 
 impl Recordings {
@@ -261,7 +264,10 @@ pub fn router(state: AppState) -> Router {
             axum::routing::put(crate::agent::put_plan_model),
         )
         .route("/api/agent/spend", get(crate::spend::get_spend))
-        .route("/api/storage", get(crate::storage::get_storage))
+        .route(
+            "/api/storage",
+            get(crate::storage::get_storage).put(crate::storage::put_storage),
+        )
         .route("/api/push/key", get(crate::alerts_api::push_key))
         .route(
             "/api/push/subscribe",

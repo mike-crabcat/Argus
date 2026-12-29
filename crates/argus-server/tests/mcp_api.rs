@@ -52,6 +52,7 @@ async fn server() -> Server {
             root: Arc::new(root.to_owned()),
             remote: None,
             local_budget: None,
+            keep: None,
         }),
         devices: Some(devices),
         public_url: Some(Arc::from("https://argus.example")),

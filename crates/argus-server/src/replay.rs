@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use argus_media::fmp4::{self, Sample};
 use argus_proto::{ReplayHeader, ServerText};
+use argus_store::index::{FULL, LOW};
 use argus_store::{Index, ReplayChunk};
 use bytes::{Bytes, BytesMut};
 use object_store::{ObjectStore, ObjectStoreExt};
@@ -121,16 +122,29 @@ impl Media {
     }
 }
 
-/// Reads one camera's recordings forward from a time, GOP by GOP.
+/// A chunk waiting to be played.
+struct Queued {
+    rc: ReplayChunk,
+    /// GOP to read next.
+    next_gop: usize,
+    /// Frames from here on (ms) come from the chunk after it.
+    until_ms: i64,
+}
+
+/// A hole in full resolution footage shorter than this is just the seam
+/// between two chunks.
+const SEAM_MS: i64 = 2_000;
+
+/// Reads one camera's recordings forward from a time, GOP by GOP. Where
+/// full resolution footage was deleted for having no events, the low
+/// resolution stream fills in.
 pub struct Cursor {
     pub index_in_list: u8,
     pub camera: String,
     pub stream: String,
     media: Media,
     index: Arc<Mutex<Index>>,
-    chunks: VecDeque<ReplayChunk>,
-    /// GOP to read next in the front chunk.
-    next_gop: usize,
+    chunks: VecDeque<Queued>,
     frames: VecDeque<Sample>,
     /// Where to look for more chunks (end of the last one queued).
     resume_ms: i64,
@@ -154,48 +168,73 @@ impl Cursor {
             media: media.clone(),
             index,
             chunks: VecDeque::new(),
-            next_gop: 0,
             frames: VecDeque::new(),
             resume_ms: t_ms,
             sent_init: None,
             last_refill: None,
         };
         c.refill()?;
-        // Start at the GOP containing t (or the first GOP of a later chunk).
-        if let Some(chunk) = c.chunks.front().map(|r| &r.chunk) {
-            if t_ms > chunk.start_ms {
-                let offset = u32::try_from(t_ms - chunk.start_ms).unwrap_or(u32::MAX);
-                c.next_gop = argus_store::gop_index::find(&chunk.gops, offset).unwrap_or(0);
-            }
-        }
         Ok(c)
     }
 
     fn refill(&mut self) -> Result<()> {
         self.last_refill = Some(Instant::now());
-        let more = self.index.lock().unwrap().replay_chunks_from(
-            &self.camera,
-            &self.stream,
-            self.resume_ms,
-            4,
-        )?;
-        for rc in more {
-            if self
-                .chunks
-                .iter()
-                .any(|c| c.chunk.object_key == rc.chunk.object_key)
+        let index = self.index.clone();
+        let index = index.lock().unwrap();
+        let more = index.replay_chunks_from(&self.camera, &self.stream, self.resume_ms, 4)?;
+        // Where the footage of our stream goes on, if it does.
+        let mut nexts: Vec<Option<ReplayChunk>> = more.into_iter().map(Some).collect();
+        if nexts.is_empty() {
+            nexts.push(None);
+        }
+        for next in nexts {
+            let goes_on = next.as_ref().map_or(i64::MAX, |rc| rc.chunk.start_ms);
+            if self.stream == FULL
+                && goes_on.saturating_sub(self.resume_ms) > SEAM_MS
+                && index.full_was_deleted(&self.camera, self.resume_ms, goes_on)?
             {
-                continue;
+                let mut filled = false;
+                for rc in index.replay_chunks_from(&self.camera, LOW, self.resume_ms, 4)? {
+                    if rc.chunk.start_ms >= goes_on {
+                        break;
+                    }
+                    if !rc.local && self.media.remote.is_none() {
+                        continue;
+                    }
+                    self.queue(rc, goes_on);
+                    filled = true;
+                }
+                if filled {
+                    return Ok(()); // the rest on the next refill
+                }
             }
+            let Some(rc) = next else { break };
             // Only in object storage, and no store configured: skip it.
             if !rc.local && self.media.remote.is_none() {
                 self.resume_ms = rc.chunk.end_ms;
                 continue;
             }
-            self.resume_ms = rc.chunk.end_ms;
-            self.chunks.push_back(rc);
+            self.queue(rc, i64::MAX);
         }
         Ok(())
+    }
+
+    /// Adds a chunk to play up to `until_ms`, from the GOP containing where
+    /// the one before it ends (or its first, if it starts later).
+    fn queue(&mut self, rc: ReplayChunk, until_ms: i64) {
+        let chunk = &rc.chunk;
+        let next_gop = if self.resume_ms > chunk.start_ms {
+            let offset = u32::try_from(self.resume_ms - chunk.start_ms).unwrap_or(u32::MAX);
+            argus_store::gop_index::find(&chunk.gops, offset).unwrap_or(0)
+        } else {
+            0
+        };
+        self.resume_ms = chunk.end_ms.min(until_ms);
+        self.chunks.push_back(Queued {
+            rc,
+            next_gop,
+            until_ms,
+        });
     }
 
     /// Wall time (ms) of the next frame, loading the next GOP if needed.
@@ -212,7 +251,7 @@ impl Cursor {
     /// Reads the next GOP into `frames`. False if there is none yet.
     async fn load_gop(&mut self) -> Result<bool> {
         loop {
-            let Some(rc) = self.chunks.front() else {
+            let Some(q) = self.chunks.front_mut() else {
                 // At the end of what's recorded: look again now and then,
                 // since recording continues while we play.
                 let due = self
@@ -227,17 +266,21 @@ impl Cursor {
                 }
                 continue;
             };
-            let chunk = &rc.chunk;
-            let Some(gop) = chunk.gops.get(self.next_gop).copied() else {
+            let (chunk, until_ms) = (&q.rc.chunk, q.until_ms);
+            let gop = chunk
+                .gops
+                .get(q.next_gop)
+                .copied()
+                .filter(|g| chunk.start_ms + i64::from(g.start_offset_ms) < until_ms);
+            let Some(gop) = gop else {
                 self.chunks.pop_front();
-                self.next_gop = 0;
                 if self.chunks.is_empty() {
                     self.refill()?;
                 }
                 continue;
             };
-            let (key, remote) = (chunk.object_key.clone(), rc.remote.clone());
-            self.next_gop += 1;
+            let (key, remote) = (chunk.object_key.clone(), q.rc.remote.clone());
+            q.next_gop += 1;
             let bytes = self
                 .media
                 .read(
@@ -247,8 +290,14 @@ impl Cursor {
                 )
                 .await?;
             if let Some(samples) = fmp4::read_video_samples(&bytes) {
-                self.frames.extend(samples);
-                return Ok(true);
+                self.frames.extend(
+                    samples
+                        .into_iter()
+                        .filter(|s| ((s.dts_90k / 90) as i64) < until_ms),
+                );
+                if !self.frames.is_empty() {
+                    return Ok(true);
+                }
             }
         }
     }
@@ -257,17 +306,19 @@ impl Cursor {
     /// its init segment differs from the last one sent.
     pub async fn next_items(&mut self) -> Result<Vec<Item>> {
         let mut out = Vec::new();
-        let init = self
-            .chunks
-            .front()
-            .map(|c| (c.init_key.clone(), c.init_remote.clone()));
+        let init = self.chunks.front().map(|q| {
+            (
+                (q.rc.init_key.clone(), q.rc.init_remote.clone()),
+                q.rc.chunk.stream.clone(),
+            )
+        });
         let Some(sample) = self.frames.pop_front() else {
             return Ok(out);
         };
-        if let Some((init, init_remote)) = init {
+        if let Some(((init, init_remote), stream)) = init {
             if self.sent_init.as_ref() != Some(&init) {
                 out.push(Item::Config(
-                    self.config(&init, init_remote.as_deref()).await?,
+                    self.config(&stream, &init, init_remote.as_deref()).await?,
                 ));
                 self.sent_init = Some(init);
             }
@@ -285,7 +336,12 @@ impl Cursor {
         Ok(out)
     }
 
-    async fn config(&self, init_key: &str, init_remote: Option<&str>) -> Result<ServerText> {
+    async fn config(
+        &self,
+        stream: &str,
+        init_key: &str,
+        init_remote: Option<&str>,
+    ) -> Result<ServerText> {
         let init = self.media.read(init_key, init_remote, None).await?;
         let record =
             fmp4::decoder_record_from_init(&init).context("init segment has no avcC/hvcC")?;
@@ -297,7 +353,7 @@ impl Cursor {
             .context("init segment not in index")?;
         Ok(ServerText::Config {
             camera: self.camera.clone(),
-            stream: self.stream.clone(),
+            stream: stream.to_owned(),
             codec,
             width,
             height,

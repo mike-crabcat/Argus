@@ -119,6 +119,25 @@ pub struct ReplayChunk {
     pub init_remote: Option<String>,
 }
 
+/// The full resolution stream, which can be thinned out to events.
+pub const FULL: &str = "main";
+/// The low resolution stream, kept around the clock.
+pub const LOW: &str = "sub";
+/// No chunk is longer than this (they are a minute or so). Lets lookups by
+/// time start near the time instead of at the first recording.
+const LONGEST_CHUNK_MS: i64 = 3_600_000;
+
+/// What one camera recorded over some time, in bytes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Recorded {
+    pub full: u64,
+    /// The part of `full` that thinning keeps.
+    pub full_at_events: u64,
+    pub low: u64,
+    /// When the oldest of it starts.
+    pub first_ms: Option<i64>,
+}
+
 /// What one stream's recordings take on local disk.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StreamUsage {
@@ -437,6 +456,120 @@ impl Index {
             })?
             .collect::<Result<Vec<_>, _>>()?;
         Ok(rows)
+    }
+
+    /// Whether anything happened on `camera` since `from_ms`.
+    pub fn has_events_since(&self, camera: &str, from_ms: i64) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM event WHERE camera = ?1 AND start_ms >= ?2)",
+            params![camera, from_ms],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// Local full resolution chunks of `camera` that started before
+    /// `before_ms`, oldest first after `after` (start_ms, id), each with
+    /// whether it can go: no event within `pad_ms` of it, and playable low
+    /// resolution footage over (nearly) all of it.
+    pub fn thin_candidates(
+        &self,
+        camera: &str,
+        after: (i64, i64),
+        before_ms: i64,
+        pad_ms: i64,
+        limit: usize,
+    ) -> Result<Vec<(StoredChunk, bool)>> {
+        let mut st = self.conn.prepare_cached(&format!(
+            "SELECT {STORED_CHUNK_COLUMNS},
+                    NOT {EVENT_OVERLAP} AND
+                    (SELECT COALESCE(SUM(MIN(s.end_ms, c.end_ms) - MAX(s.start_ms, c.start_ms)), 0)
+                       FROM chunk s
+                      WHERE s.camera = c.camera AND s.stream = '{LOW}' AND s.tier != 'discarded'
+                        AND s.start_ms < c.end_ms AND s.start_ms > c.start_ms - {LONGEST_CHUNK_MS}
+                        AND s.end_ms > c.start_ms) >= 0.9 * (c.end_ms - c.start_ms)
+               FROM chunk c
+              WHERE c.camera = :camera AND c.tier = 'local' AND c.stream = '{FULL}'
+                AND (c.start_ms, c.id) > (:t, :id) AND c.start_ms < :before
+              ORDER BY c.start_ms, c.id LIMIT :limit"
+        ))?;
+        let rows = st
+            .query_map(
+                rusqlite::named_params! {
+                    ":camera": camera, ":pad": pad_ms, ":t": after.0, ":id": after.1,
+                    ":before": before_ms, ":limit": i64::try_from(limit).unwrap_or(i64::MAX),
+                },
+                |r| Ok((stored_chunk(r)?, r.get(9)?)),
+            )?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// Whether full resolution footage of `camera` between the times was
+    /// recorded but has been deleted.
+    pub fn full_was_deleted(&self, camera: &str, from_ms: i64, to_ms: i64) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM chunk
+              WHERE camera = ?1 AND stream = ?2 AND start_ms > ?3 AND start_ms < ?4
+                AND end_ms > ?5 AND tier = 'discarded')",
+            params![
+                camera,
+                FULL,
+                from_ms.saturating_sub(LONGEST_CHUNK_MS),
+                to_ms,
+                from_ms
+            ],
+            |r| r.get(0),
+        )?)
+    }
+
+    /// What `camera` recorded since `from_ms`, deleted since or not.
+    /// `pad_ms` is as in [`Index::thin_candidates`].
+    pub fn recorded_since(&self, camera: &str, from_ms: i64, pad_ms: i64) -> Result<Recorded> {
+        // Events, padded and merged, oldest first.
+        let mut events: Vec<(i64, i64)> = Vec::new();
+        let mut st = self.conn.prepare_cached(
+            "SELECT start_ms - ?3, end_ms + ?3 FROM event
+              WHERE camera = ?1 AND end_ms > ?2 - ?3 ORDER BY start_ms",
+        )?;
+        for row in st.query_map(params![camera, from_ms, pad_ms], |r| {
+            Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))
+        })? {
+            let (a, b) = row?;
+            match events.last_mut() {
+                Some(last) if a <= last.1 => last.1 = last.1.max(b),
+                _ => events.push((a, b)),
+            }
+        }
+        let mut out = Recorded::default();
+        let mut st = self.conn.prepare_cached(
+            "SELECT start_ms, end_ms, bytes FROM chunk
+              WHERE camera = ?1 AND stream = ?2 AND start_ms >= ?3 ORDER BY start_ms",
+        )?;
+        for stream in [FULL, LOW] {
+            let mut next = 0;
+            for row in st.query_map(params![camera, stream, from_ms], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })? {
+                let (start, end, bytes) = row?;
+                out.first_ms = Some(out.first_ms.map_or(start, |f| f.min(start)));
+                if stream == LOW {
+                    out.low += bytes as u64;
+                    continue;
+                }
+                out.full += bytes as u64;
+                while events.get(next).is_some_and(|e| e.1 <= start) {
+                    next += 1;
+                }
+                if events.get(next).is_some_and(|e| e.0 < end) {
+                    out.full_at_events += bytes as u64;
+                }
+            }
+        }
+        Ok(out)
     }
 
     /// Bytes of chunks uploaded to object storage.

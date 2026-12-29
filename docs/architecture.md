@@ -62,6 +62,13 @@ An average rate cap (token bucket, `max_upload_mbps`, default 50) keeps
 catch-up after an outage from filling the uplink; each chunk still goes out
 at line rate once its turn comes.
 
+**Full resolution is thinned out.** `main` chunks older than `full_days`
+(2 unless changed in Settings > Storage; kept in `storage.json`) are deleted
+unless an event on the camera is within 10 s of them, and only where the
+`sub` stream covers the same time. A camera with no events at all in the
+last week is left alone, as its events probably don't work. Replaying
+`main` plays `sub` across the holes.
+
 **Local disk** is capped by `storage.local_budget_gb`. Above it, the oldest
 chunk files that are safe to lose locally are deleted: already uploaded
 (`tier = remote`), `never` streams, or `events` chunks with no event nearby

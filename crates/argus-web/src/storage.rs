@@ -15,7 +15,24 @@ pub struct Storage {
     pub disk: Option<Disk>,
     pub cloud: Cloud,
     pub now_ms: f64,
+    /// Days everything is kept at full resolution (None: always).
+    #[serde(default)]
+    pub full_days: Option<u32>,
+    #[serde(default)]
+    pub daily_bytes: Option<Daily>,
 }
+
+/// What the cameras record a day.
+#[derive(Clone, Debug, Default, PartialEq, Deserialize)]
+pub struct Daily {
+    pub full: u64,
+    /// The part of `full` around events.
+    pub full_at_events: u64,
+    pub low: u64,
+}
+
+/// The days that can be picked in the app.
+pub const MOST_FULL_DAYS: u32 = 30;
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]
 pub struct Recordings {
@@ -95,6 +112,47 @@ impl Storage {
         Some(((self.now_ms - oldest) / DAY_MS).max(0.0))
     }
 
+    /// How many days of footage fit in the limit with `full_days`, at the
+    /// rate the cameras have been recording.
+    pub fn days_that_fit(&self, full_days: Option<u32>) -> Option<f64> {
+        let d = self.daily_bytes.as_ref()?;
+        let limit = self.recordings.budget_bytes? as f64;
+        let all = (d.full + d.low) as f64;
+        let after = (d.full_at_events + d.low) as f64;
+        if all <= 0.0 || after <= 0.0 {
+            return None;
+        }
+        let whole = limit / all;
+        Some(match full_days.map(f64::from) {
+            Some(n) if n < whole => n + (limit - n * all) / after,
+            _ => whole,
+        })
+    }
+
+    /// What `full_days` means for how far back the footage goes.
+    pub fn fit_line(&self, full_days: Option<u32>) -> Option<String> {
+        let fits = self.days_that_fit(full_days)?;
+        let limit = size(self.recordings.budget_bytes?);
+        let mut t = format!("About {} of footage fit in {limit}", span(fits.round()));
+        if full_days.is_some_and(|n| f64::from(n) >= fits) {
+            t.push_str(", so nothing gets old enough to be thinned out");
+        }
+        t.push('.');
+        Some(t)
+    }
+
+    /// What saving `draft` would delete, if anything.
+    pub fn save_warning(&self, draft: Option<u32>) -> Option<String> {
+        let n = draft?;
+        self.full_days.is_none_or(|now| n < now).then(|| {
+            format!(
+                "Saving deletes full resolution footage older than {} that has no events near \
+                 it. This can't be undone.",
+                span(f64::from(n))
+            )
+        })
+    }
+
     /// Full enough that eviction is running. It works in whole chunks, so
     /// usage sits a little either side of the limit.
     pub fn at_limit(&self) -> bool {
@@ -109,7 +167,7 @@ impl Storage {
             (Some(_), true) => {
                 "At the limit, so the oldest footage is deleted as new footage comes in."
             }
-            (Some(_), false) => "Below the limit, so nothing is being deleted yet.",
+            (Some(_), false) => "Below the limit, so the oldest footage isn't being deleted yet.",
             (None, _) => "No limit is set, so footage is kept until the disk is full.",
         }
         .to_string();
@@ -210,6 +268,40 @@ mod tests {
         assert!(s.at_limit() && s.warning().is_none());
         assert!(s.retention().contains("200 GB in the last 24 hours"));
         assert!(s.cloud_line().contains("only on this disk"));
+    }
+
+    #[test]
+    fn tells_how_many_days_fit() {
+        let mut s = example();
+        assert_eq!(s.days_that_fit(Some(2)), None);
+        s.daily_bytes = Some(Daily {
+            full: 190_000_000_000,
+            full_at_events: 10_000_000_000,
+            low: 40_000_000_000,
+        });
+        // Everything: 850 / 230. Two days of 230, then 50 a day.
+        assert!((s.days_that_fit(None).unwrap() - 3.696).abs() < 0.001);
+        assert!((s.days_that_fit(Some(2)).unwrap() - 9.8).abs() < 0.001);
+        assert_eq!(s.days_that_fit(Some(5)), s.days_that_fit(None));
+        assert_eq!(
+            s.fit_line(Some(2)).unwrap(),
+            "About 10 days of footage fit in 850 GB."
+        );
+        assert!(s.fit_line(Some(5)).unwrap().contains("nothing gets old"));
+        assert_eq!(
+            s.fit_line(None).unwrap(),
+            "About 4 days of footage fit in 850 GB."
+        );
+        // Only a change that deletes footage warns.
+        s.full_days = Some(3);
+        assert!(
+            s.save_warning(Some(2))
+                .unwrap()
+                .contains("older than 2 days")
+        );
+        assert!(s.save_warning(Some(4)).is_none() && s.save_warning(None).is_none());
+        s.full_days = None;
+        assert!(s.save_warning(Some(9)).is_some());
     }
 
     #[test]

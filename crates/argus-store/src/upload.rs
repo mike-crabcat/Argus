@@ -331,12 +331,7 @@ pub fn evict(
                     }
                 }
             };
-            match std::fs::remove_file(root.join(&c.object_key)) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(e).with_context(|| format!("deleting {}", c.object_key)),
-            }
-            index.set_tier(c.id, new_tier)?;
+            drop_local(index, root, &c, new_tier)?;
             local = local.saturating_sub(c.bytes);
             out.chunks += 1;
             out.bytes += c.bytes;
@@ -344,6 +339,89 @@ pub fn evict(
     }
     out.over_budget = local.saturating_sub(budget_bytes);
     Ok(out)
+}
+
+/// Chunks looked at while the index is held, so recorders and viewers wait
+/// for a moment at most.
+const THIN_PAGE: usize = 64;
+/// A camera with no event at all for this long isn't thinned: more likely
+/// its events aren't set up, or have stopped working, than nothing passed.
+pub const QUIET_MS: i64 = 7 * 86_400_000;
+
+/// Deletes full resolution footage that is past its days and has no event
+/// near it, leaving the low resolution stream to cover that time.
+#[derive(Debug, Default)]
+pub struct Thinner {
+    /// How far each camera has been gone through, as (start_ms, id).
+    done: std::collections::HashMap<String, (i64, i64)>,
+    days: Option<u32>,
+}
+
+impl Thinner {
+    /// One pass over `cameras`, thinning what is older than `days` days
+    /// (None: nothing). Chunks waiting to upload stay, as do those without
+    /// low resolution footage of the same time.
+    pub fn pass(
+        &mut self,
+        index: &Mutex<Index>,
+        root: &Path,
+        cameras: &[String],
+        days: Option<u32>,
+        policy: impl Fn(&str, &str) -> Policy,
+        now_ms: i64,
+    ) -> Result<Evicted> {
+        if self.days != days {
+            self.done.clear();
+            self.days = days;
+        }
+        let mut out = Evicted::default();
+        let Some(days) = days else { return Ok(out) };
+        // Never sooner than an event could still be added for it.
+        let before = now_ms - (i64::from(days) * 86_400_000).max(EVENT_GRACE_MS);
+        for camera in cameras {
+            if !index
+                .lock()
+                .unwrap()
+                .has_events_since(camera, now_ms - QUIET_MS)?
+            {
+                continue;
+            }
+            'camera: loop {
+                let after = self.done.get(camera).copied().unwrap_or((i64::MIN, 0));
+                let index = index.lock().unwrap();
+                let page = index.thin_candidates(camera, after, before, EVENT_PAD_MS, THIN_PAGE)?;
+                if page.is_empty() {
+                    break;
+                }
+                for (c, can_go) in page {
+                    if can_go {
+                        let new_tier = if c.uploaded {
+                            tier::REMOTE
+                        } else if policy(&c.camera, &c.stream) == Policy::Always {
+                            break 'camera; // waiting to upload: again next pass
+                        } else {
+                            tier::DISCARDED
+                        };
+                        drop_local(&index, root, &c, new_tier)?;
+                        out.chunks += 1;
+                        out.bytes += c.bytes;
+                    }
+                    self.done.insert(camera.clone(), (c.start_ms, c.id));
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Deletes a chunk's local file and records where it is now.
+fn drop_local(index: &Index, root: &Path, c: &StoredChunk, new_tier: &str) -> Result<()> {
+    match std::fs::remove_file(root.join(&c.object_key)) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e).with_context(|| format!("deleting {}", c.object_key)),
+    }
+    index.set_tier(c.id, new_tier)
 }
 
 pub fn now_ms() -> i64 {
@@ -658,6 +736,87 @@ mod tests {
         let index = f.index.lock().unwrap();
         assert!(index.seek("door", "main", T0 + 30_000).unwrap().is_none());
         assert!(index.seek("door", "sub", T0 + 30_000).unwrap().is_some());
+    }
+
+    #[test]
+    fn thinning_keeps_full_resolution_only_around_events() {
+        const DAY: i64 = 1440;
+        let f = Fixture::new();
+        let mut thin = Thinner::default();
+        let cams = ["door".to_string(), "quiet".to_string()];
+        let none = |_: &str, _: &str| Policy::Never;
+        for m in 0..5 {
+            f.chunk("door", "main", m, 1000);
+            f.chunk("quiet", "main", m, 1000);
+            f.chunk("quiet", "sub", m, 10);
+            // The low resolution stream was down in minute 4.
+            if m != 4 {
+                f.chunk("door", "sub", m, 10);
+            }
+        }
+        // Newer than the two days: stays.
+        let recent = f.chunk("door", "main", DAY, 1000);
+        f.chunk("door", "sub", DAY, 10);
+        // 5 s into minute 2, so its padding reaches minute 1.
+        f.index
+            .lock()
+            .unwrap()
+            .add_event(
+                "door",
+                T0 + 2 * MIN + 5_000,
+                T0 + 2 * MIN + 9_000,
+                "t",
+                "person",
+            )
+            .unwrap();
+        let now = T0 + 2 * DAY * MIN + 10 * MIN;
+        let root = f.dir.path();
+        // Off: nothing goes.
+        let ev = thin.pass(&f.index, root, &cams, None, none, now).unwrap();
+        assert_eq!(ev, Evicted::default());
+        // Waiting to upload: nothing goes yet either.
+        let always = |_: &str, _: &str| Policy::Always;
+        let ev = thin
+            .pass(&f.index, root, &cams, Some(2), always, now)
+            .unwrap();
+        assert_eq!(ev, Evicted::default());
+        let ev = thin
+            .pass(&f.index, root, &cams, Some(2), none, now)
+            .unwrap();
+        assert_eq!((ev.chunks, ev.bytes), (2, 2000));
+        let left = |cam: &str, s: &str| -> Vec<i64> {
+            (0..5)
+                .filter(|m| root.join(format!("rec/{cam}/{s}/{m}.m4s")).exists())
+                .collect()
+        };
+        assert_eq!(left("door", "main"), [1, 2, 4]);
+        assert_eq!(left("door", "sub"), [0, 1, 2, 3]);
+        assert!(root.join(&recent).exists());
+        // No events at all on this camera: left alone.
+        assert_eq!(left("quiet", "main"), [0, 1, 2, 3, 4]);
+        // The index knows, and a second pass finds nothing more.
+        {
+            let index = f.index.lock().unwrap();
+            assert!(index.full_was_deleted("door", T0, T0 + MIN).unwrap());
+            assert!(
+                !index
+                    .full_was_deleted("door", T0 + MIN, T0 + 2 * MIN)
+                    .unwrap()
+            );
+            let r = index.recorded_since("door", T0, EVENT_PAD_MS).unwrap();
+            assert_eq!((r.full, r.full_at_events, r.low), (6000, 2000, 50));
+            assert_eq!(r.first_ms, Some(T0));
+        }
+        let ev = thin
+            .pass(&f.index, root, &cams, Some(2), none, now)
+            .unwrap();
+        assert_eq!(ev.chunks, 0);
+        // One day instead goes through it all again.
+        let ev = thin
+            .pass(&f.index, root, &cams, Some(1), none, now)
+            .unwrap();
+        assert_eq!(ev.chunks, 1);
+        assert!(!root.join(&recent).exists());
     }
 
     #[test]
