@@ -19,6 +19,7 @@ mod search;
 mod signin;
 mod spend;
 mod stills;
+mod storage;
 mod theme;
 mod tile;
 mod voice;

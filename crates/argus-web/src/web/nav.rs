@@ -136,6 +136,8 @@ pub enum Setting {
     Spend,
     /// Other agents that may use this house.
     Assistants,
+    /// What the recordings take, and the room left.
+    Storage,
     Stats,
     SignOut,
     /// Teach Argus this phone's person's face.
@@ -158,6 +160,7 @@ impl Setting {
             Setting::Phones => "Phones & tablets",
             Setting::Spend => "Agent spend",
             Setting::Assistants => "Assistants",
+            Setting::Storage => "Storage",
             Setting::Stats => "Video stats",
             Setting::SignOut => "Sign out",
             Setting::Face => "Your face",
@@ -177,6 +180,7 @@ impl Setting {
             Setting::Phones => "set-phones",
             Setting::Spend => "set-spend",
             Setting::Assistants => "set-assistants",
+            Setting::Storage => "set-storage",
             Setting::Stats => "set-stats",
             Setting::SignOut => "sign-out",
             Setting::Face => "set-face",
@@ -196,6 +200,7 @@ impl Setting {
             Setting::Phones => Icon::Phone,
             Setting::Spend => Icon::Coin,
             Setting::Assistants => Icon::Robot,
+            Setting::Storage => Icon::Disk,
             Setting::Stats => Icon::Chip,
             Setting::SignOut => Icon::Exit,
             Setting::Face => Icon::People,
@@ -214,7 +219,7 @@ impl Setting {
             | Setting::Face
             | Setting::VoicePrint => "FAMILY",
             Setting::Voice | Setting::Assistants | Setting::Spend => "AGENT",
-            Setting::Stats | Setting::SignOut => "SYSTEM",
+            Setting::Storage | Setting::Stats | Setting::SignOut => "SYSTEM",
         }
     }
 }
@@ -280,6 +285,7 @@ enum Icon {
     Phone,
     Coin,
     Chip,
+    Disk,
     Exit,
     Mic,
     Robot,
@@ -412,6 +418,12 @@ fn icon(p: &Painter, which: Icon, c: Pos2, s: f32, col: Color32) {
                 line(&[(2.5, v), (5.0, v)]);
                 line(&[(19.0, v), (21.5, v)]);
             }
+        }
+        Icon::Disk => {
+            rect(3.5, 5.0, 20.5, 19.0, 2.5);
+            line(&[(3.5, 13.0), (20.5, 13.0)]);
+            line(&[(7.0, 16.0), (12.0, 16.0)]);
+            p.circle_filled(pt(16.8, 16.0), 1.2 * k, col);
         }
         Icon::Exit => {
             line(&[(9.0, 3.5), (4.5, 3.5), (4.5, 20.5), (9.0, 20.5)]);
@@ -550,6 +562,16 @@ pub fn rail(
         act = Some(NavAction::Palette);
     }
 
+    // On shorter screens the rows close up, so that the foot still fits.
+    let foot_h = 20.0 * status.rows.len() as f32 + 58.0;
+    let shown = settings
+        .iter()
+        .filter(|s| s.setting != Setting::SignOut)
+        .count();
+    let gap = if settings.is_empty() { 0.0 } else { 50.0 };
+    let room = area.bottom() - foot_h - 9.0 - gap - (sr.bottom() + 14.0);
+    let row_h = (room / (Place::ALL.len() + shown) as f32 - 2.0).clamp(27.0, 36.0);
+
     let row = |ui: &mut egui::Ui,
                y: f32,
                key: &str,
@@ -558,7 +580,7 @@ pub fn rail(
                on: bool,
                right: Option<(String, Color32)>|
      -> (bool, f32) {
-        let r = Rect::from_min_size(pos2(x0, y), vec2(w, 36.0));
+        let r = Rect::from_min_size(pos2(x0, y), vec2(w, row_h));
         let resp = ui.interact(r, id.with(key), Sense::click());
         remember(key, r);
         if on {
@@ -650,7 +672,6 @@ pub fn rail(
     }
 
     // The foot: status, then who's signed in.
-    let foot_h = 20.0 * status.rows.len() as f32 + 58.0;
     let mut fy = area.bottom() - foot_h;
     if fy > y + 8.0 {
         p.hline(pos2(x0, fy).x..=x0 + w, fy - 0.5, Stroke::new(1.0, LINE));

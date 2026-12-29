@@ -78,6 +78,10 @@ async fn server_with(
             index: index.clone(),
             root: Arc::new(dir.path().to_owned()),
             remote,
+            local_budget: Some(1_000_000),
+            keep: Some(Arc::new(
+                argus_server::storage::Keep::open(dir.path()).unwrap(),
+            )),
         }),
         devices: None,
         public_url: None,
@@ -532,4 +536,101 @@ async fn plays_chunks_that_are_only_in_object_storage() {
     .await;
     assert_eq!((st, body.len() as u64), (206, seek.byte_len));
     assert_eq!(&body[4..8], b"moof");
+}
+
+#[tokio::test]
+async fn storage_adds_up_what_each_stream_takes() {
+    let s = server().await;
+    let url = format!("http://{}/api/storage", s.addr);
+    let (st, body) = get(&url, None).await;
+    assert_eq!(st, 200);
+    let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    let r = &v["recordings"];
+    let streams = r["streams"].as_array().unwrap();
+    let names: Vec<_> = streams
+        .iter()
+        .map(|x| (x["camera"].as_str().unwrap(), x["stream"].as_str().unwrap()))
+        .collect();
+    assert_eq!(names, [("a", "main"), ("a", "sub"), ("b", "sub")]);
+    let sum: u64 = streams.iter().map(|x| x["bytes"].as_u64().unwrap()).sum();
+    assert!(sum > 0);
+    assert_eq!(r["bytes"], sum);
+    assert_eq!(r["budget_bytes"], 1_000_000);
+    assert_eq!(r["oldest_ms"], s.t0);
+    assert!(v["disk"]["free_bytes"].as_u64().is_some());
+    assert_eq!(v["cloud"]["connected"], false);
+    assert_eq!(v["cloud"]["uploaded_bytes"], 0);
+    // The index's own file is counted apart from the recordings.
+    assert!(v["other_bytes"].as_u64().unwrap() > 0);
+}
+
+#[tokio::test]
+async fn days_at_full_resolution_can_be_set() {
+    let s = server().await;
+    let c = reqwest::Client::new();
+    let put = |body: serde_json::Value| {
+        c.put(format!("http://{}/api/storage", s.addr))
+            .bearer_auth(TOKEN)
+            .json(&body)
+            .send()
+    };
+    for bad in [
+        serde_json::json!({}),
+        serde_json::json!({"full_days": 0}),
+        serde_json::json!({"full_days": "3"}),
+    ] {
+        assert_eq!(put(bad).await.unwrap().status(), 400);
+    }
+    let r = put(serde_json::json!({"full_days": 3})).await.unwrap();
+    let v: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(v["full_days"], 3);
+    let r = put(serde_json::json!({"full_days": null})).await.unwrap();
+    let v: serde_json::Value = r.json().await.unwrap();
+    assert!(v["full_days"].is_null());
+}
+
+/// Camera "a" recorded 0-30 s in 10 s chunks. With its middle main chunk
+/// deleted, focusing it plays main, then sub, then main again.
+#[tokio::test(flavor = "multi_thread")]
+async fn low_resolution_fills_in_where_full_was_deleted() {
+    let s = server_with(None, |_, index| {
+        let index = index.lock().unwrap();
+        let chunks: Vec<_> = index
+            .local_chunks_oldest_first(None, 100)
+            .unwrap()
+            .into_iter()
+            .filter(|c| c.camera == "a" && c.stream == "main")
+            .collect();
+        assert_eq!(chunks.len(), 3);
+        index.set_tier(chunks[1].id, "discarded").unwrap();
+    })
+    .await;
+    let play = async |from: i64, secs: u64| {
+        let url = format!(
+            "ws://{}/api/replay?t={}&stream=main&cameras=a&token={TOKEN}",
+            s.addr,
+            s.t0 + from
+        );
+        let (mut ws, _) = tokio_tungstenite::connect_async(url).await.unwrap();
+        let (texts, frames) = drain(&mut ws, Duration::from_secs(secs)).await;
+        let streams: Vec<String> = texts
+            .iter()
+            .filter(|t| t["type"] == "config")
+            .map(|t| t["stream"].as_str().unwrap().to_owned())
+            .collect();
+        (streams, frames)
+    };
+    // Into the hole, across it, and out again.
+    let (streams, frames) = play(8_500, 2).await;
+    assert_eq!(streams, ["main", "sub"]);
+    assert!(frames.iter().any(|h| ms(h) > s.t0 + 10_500));
+    let (streams, frames) = play(15_000, 1).await;
+    assert_eq!(streams, ["sub"]);
+    assert_eq!(ms(&frames[0]), s.t0 + 15_000);
+    let (streams, frames) = play(17_500, 3).await;
+    assert_eq!(streams, ["sub", "main"]);
+    // No frame twice, and none missing at either seam.
+    let times: Vec<i64> = frames.iter().map(ms).collect();
+    assert!(times.windows(2).all(|w| w[1] - w[0] == 100), "{times:?}");
+    assert!(*times.last().unwrap() > s.t0 + 20_000);
 }
